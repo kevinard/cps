@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::File,
     io::{self, IsTerminal, PipeReader, Read, Seek, Write},
@@ -19,12 +19,81 @@ use rustix::{
 };
 
 use super::{
-    BuildWorker,
+    BuildRecipe, BuildWorker,
     cgroup::{self, Cgroup},
 };
 
-pub(crate) fn filter(terminal: bool) -> Result<File> {
-    policy(terminal, true)
+/// Socket families that a recipe can allow by name. UNIX sockets are always
+/// allowed. The build's network namespace has only a loopback interface, so
+/// none of these reaches anything outside the sandbox.
+const SOCKETS: [(&str, libc::c_int, Option<libc::c_int>); 3] = [
+    ("inet", libc::AF_INET, None),
+    ("inet6", libc::AF_INET6, None),
+    ("netlink-route", libc::AF_NETLINK, Some(libc::NETLINK_ROUTE)),
+];
+
+/// System calls that a build cannot make unless its recipe allows them.
+const SYSCALLS: [&str; 13] = [
+    "bpf",
+    "perf_event_open",
+    "userfaultfd",
+    "add_key",
+    "keyctl",
+    "request_key",
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "pidfd_getfd",
+    // io_uring can create sockets without going through the socket system
+    // call. Denied, it fails with ENOSYS so that programs fall back.
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+];
+
+/// A default restriction of the build sandbox that a recipe lifts by naming
+/// it in its `sandbox` block: `socket:FAMILY`, `syscall:NAME`, or
+/// `user-namespaces`. The isolation boundary itself cannot be lifted: the
+/// private namespaces with a loopback-only network, the read-only toolchain
+/// and sources, the dropped capabilities, and the unprivileged user.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Allowance {
+    Socket(&'static str),
+    Syscall(&'static str),
+    UserNamespaces,
+}
+
+impl std::str::FromStr for Allowance {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        let known = if let Some(family) = name.strip_prefix("socket:") {
+            SOCKETS
+                .iter()
+                .find(|(known, ..)| *known == family)
+                .map(|(known, ..)| Self::Socket(known))
+        } else if let Some(call) = name.strip_prefix("syscall:") {
+            SYSCALLS
+                .iter()
+                .find(|known| **known == call)
+                .map(|known| Self::Syscall(known))
+        } else {
+            (name == "user-namespaces").then_some(Self::UserNamespaces)
+        };
+        known.with_context(|| {
+            format!(
+                "unknown sandbox allowance {name:?}; expected socket:{{{}}}, syscall:{{{}}}, or user-namespaces",
+                SOCKETS.map(|(name, ..)| name).join(","),
+                SYSCALLS.join(",")
+            )
+        })
+    }
+}
+
+/// The seccomp policy of a build, with the default restrictions that its
+/// recipe does not lift.
+pub(crate) fn filter(terminal: bool, allowed: &BTreeSet<Allowance>) -> Result<File> {
+    policy(terminal, Some(allowed))
 }
 
 /// The seccomp policy of trigger handlers. A live handler runs as root
@@ -32,43 +101,43 @@ pub(crate) fn filter(terminal: bool) -> Result<File> {
 /// connect() to a UNIX socket, so handlers cannot create a socket that
 /// could address one. Connected stream and sequenced-packet pairs remain.
 pub(crate) fn trigger_filter() -> Result<File> {
-    policy(false, false)
+    policy(false, None)
 }
 
-/// Builds may create UNIX sockets, IP sockets, and route netlink sockets.
-/// The sandbox has its own network namespace with only a loopback interface,
-/// so an IP socket reaches nothing outside it, test suites can still serve on
-/// 127.0.0.1 and ::1, and getifaddrs() lists only that interface. Every other
-/// socket family and netlink protocol is denied.
-fn policy(terminal: bool, local_sockets: bool) -> Result<File> {
+/// A build (`Some` allowances) may create UNIX sockets and the families its
+/// recipe allows; a trigger handler (`None`) may create no socket. Both are
+/// denied the system calls in `SYSCALLS`, except those a build's recipe
+/// allows.
+fn policy(terminal: bool, build: Option<&BTreeSet<Allowance>>) -> Result<File> {
     let mut rules = ScmpFilterContext::new(ScmpAction::Allow)?;
     let denied = ScmpAction::Errno(libc::EPERM);
-    if local_sockets {
-        // A rule compares an argument once, so deny the other families below
-        // AF_NETLINK, the largest one allowed, one by one, and every one above.
+    let none = BTreeSet::new();
+    if let Some(allowed) = build {
         let socket = ScmpSyscall::from_name("socket")?;
-        let allowed = [
-            libc::AF_UNIX,
-            libc::AF_INET,
-            libc::AF_INET6,
-            libc::AF_NETLINK,
-        ];
-        for family in (0..libc::AF_NETLINK).filter(|family| !allowed.contains(family)) {
+        let lifted = SOCKETS
+            .iter()
+            .filter(|(name, ..)| allowed.contains(&Allowance::Socket(name)));
+        let mut families = vec![libc::AF_UNIX];
+        families.extend(lifted.clone().map(|(_, family, _)| *family));
+        // A rule compares an argument once, so deny the families below the
+        // largest one allowed one by one, and every family above it.
+        let largest = *families.iter().max().unwrap_or(&libc::AF_UNIX);
+        for family in (0..largest).filter(|family| !families.contains(family)) {
             rules.add_rule_conditional(denied, socket, &[scmp_cmp!($arg0 == family as u64)])?;
         }
-        rules.add_rule_conditional(
-            denied,
-            socket,
-            &[scmp_cmp!($arg0 > libc::AF_NETLINK as u64)],
-        )?;
-        rules.add_rule_conditional(
-            denied,
-            socket,
-            &[
-                scmp_cmp!($arg0 == libc::AF_NETLINK as u64),
-                scmp_cmp!($arg2 != libc::NETLINK_ROUTE as u64),
-            ],
-        )?;
+        rules.add_rule_conditional(denied, socket, &[scmp_cmp!($arg0 > largest as u64)])?;
+        for (_, family, protocol) in lifted {
+            if let Some(protocol) = protocol {
+                rules.add_rule_conditional(
+                    denied,
+                    socket,
+                    &[
+                        scmp_cmp!($arg0 == *family as u64),
+                        scmp_cmp!($arg2 != *protocol as u64),
+                    ],
+                )?;
+            }
+        }
     } else {
         rules.add_rule(denied, ScmpSyscall::from_name("socket")?)?;
         // A datagram socket from a pair can still send to any address.
@@ -83,26 +152,17 @@ fn policy(terminal: bool, local_sockets: bool) -> Result<File> {
         ScmpSyscall::from_name("socketpair")?,
         &[scmp_cmp!($arg0 != libc::AF_UNIX as u64)],
     )?;
-    for syscall in [
-        "bpf",
-        "perf_event_open",
-        "userfaultfd",
-        "add_key",
-        "keyctl",
-        "request_key",
-        "ptrace",
-        "process_vm_readv",
-        "process_vm_writev",
-        "pidfd_getfd",
-    ] {
-        rules.add_rule(denied, ScmpSyscall::from_name(syscall)?)?;
-    }
-    // io_uring can create sockets without going through the socket system call.
-    for syscall in ["io_uring_setup", "io_uring_enter", "io_uring_register"] {
-        rules.add_rule(
-            ScmpAction::Errno(libc::ENOSYS),
-            ScmpSyscall::from_name(syscall)?,
-        )?;
+    let allowed = build.unwrap_or(&none);
+    for syscall in SYSCALLS
+        .iter()
+        .filter(|syscall| !allowed.contains(&Allowance::Syscall(syscall)))
+    {
+        let action = if syscall.starts_with("io_uring_") {
+            ScmpAction::Errno(libc::ENOSYS)
+        } else {
+            denied
+        };
+        rules.add_rule(action, ScmpSyscall::from_name(syscall)?)?;
     }
     if terminal {
         // The developer shell can share the user's controlling terminal.
@@ -133,27 +193,34 @@ pub(super) enum Mode<'a> {
     },
 }
 
+/// Run MODE in the sandbox of RECIPE, with the restrictions in ALLOWED
+/// lifted: the recipe's own allowances for its script, none for steps that
+/// CPS adds, such as stripping.
 pub(super) fn run(
     work: &Path,
     output: &Path,
-    epoch: u32,
-    options: &BTreeMap<String, String>,
+    recipe: &BuildRecipe,
+    allowed: &BTreeSet<Allowance>,
     worker: &BuildWorker,
     jobs: u32,
     mode: Mode<'_>,
 ) -> Result<ExitStatus> {
+    let epoch = recipe.epoch;
     let terminal = matches!(mode, Mode::Develop { .. }) && io::stdin().is_terminal();
     let group = worker.cgroup.as_ref().map(Cgroup::create).transpose()?;
     let enter = group.as_ref().map(Cgroup::processes).transpose()?;
     let killer = group.as_ref().map(Cgroup::killer).transpose()?;
-    let filter = filter(terminal).context("creating seccomp build policy")?;
+    let filter = filter(terminal, allowed).context("creating seccomp build policy")?;
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .env_clear()
+        .args(["--unshare-all", "--unshare-user"])
+        .args(
+            (!allowed.contains(&Allowance::UserNamespaces))
+                .then_some("--disable-userns")
+                .as_slice(),
+        )
         .args([
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
             "--cap-drop",
             "ALL",
             "--die-with-parent",
@@ -215,7 +282,7 @@ pub(super) fn run(
     // and --check-reproducible repeats the build with a different count.
     let jobs = jobs.to_string();
     let makeflags = format!("-j{jobs}");
-    for (key, value) in [
+    let fixed = [
         ("PATH", "/usr/bin:/bin"),
         ("HOME", "/build/home"),
         ("USER", "builder"),
@@ -230,10 +297,15 @@ pub(super) fn run(
         ("DESTDIR", "/out"),
         ("CPS_BUILD_JOBS", &jobs),
         ("MAKEFLAGS", &makeflags),
-    ] {
+    ];
+    let reserved: Vec<&str> = fixed.iter().map(|(key, _)| *key).collect();
+    for (key, value) in environment(&work.join("toolchain"), &reserved)? {
+        command.arg("--setenv").arg(key).arg(value);
+    }
+    for (key, value) in fixed {
         command.args(["--setenv", key, value]);
     }
-    for (name, value) in options {
+    for (name, value) in &recipe.options {
         command
             .arg("--setenv")
             .arg(format!("CPS_BUILD_{name}"))
@@ -325,6 +397,52 @@ pub(super) fn run(
     result
 }
 
+/// The toolchain file that sets defaults for the build environment.
+pub(crate) const ENVIRONMENT: &str = "usr/lib/cps/build-environment";
+
+/// The variables that the toolchain's `usr/lib/cps/build-environment` sets,
+/// one `NAME=value` per line, taken literally; blank lines and lines that
+/// start with `#` are ignored. The toolchain decides these defaults, such as
+/// a `QUOTING_STYLE` for the coreutils it ships. CPS's own variables and
+/// `CPS_BUILD_*` options cannot be set this way.
+fn environment(toolchain: &Path, reserved: &[&str]) -> Result<Vec<(String, String)>> {
+    let path = toolchain.join(ENVIRONMENT);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {ENVIRONMENT}")),
+    };
+    let mut variables = BTreeMap::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let context = || format!("{ENVIRONMENT} line {}", number + 1);
+        let (name, value) = line
+            .split_once('=')
+            .with_context(|| format!("{}: expected NAME=value", context()))?;
+        ensure!(
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "{}: invalid variable name {name:?}",
+            context()
+        );
+        ensure!(
+            !reserved.contains(&name) && !name.starts_with("CPS_BUILD_"),
+            "{}: {name} is set by CPS",
+            context()
+        );
+        ensure!(
+            variables
+                .insert(name.to_owned(), value.to_owned())
+                .is_none(),
+            "{}: {name} is set twice",
+            context()
+        );
+    }
+    Ok(variables.into_iter().collect())
+}
+
 fn monitor(
     mut child: Child,
     logs: Option<PipeReader>,
@@ -409,5 +527,41 @@ fn relay_logs(
             output.write_all(b"\n[cps: build log limit reached]\n")?;
             truncated = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Result<Vec<(String, String)>> {
+        let toolchain = tempfile::tempdir()?;
+        let path = toolchain.path().join(ENVIRONMENT);
+        std::fs::create_dir_all(path.parent().context("no parent")?)?;
+        std::fs::write(&path, text)?;
+        environment(toolchain.path(), &["PATH", "DESTDIR"])
+    }
+
+    #[test]
+    fn toolchain_environment_sets_literal_defaults() -> Result<()> {
+        assert!(environment(tempfile::tempdir()?.path(), &[])?.is_empty());
+        assert_eq!(
+            read("# Coreutils\nQUOTING_STYLE=literal\n\nGREETING=a = b\n")?,
+            [
+                ("GREETING".to_owned(), "a = b".to_owned()),
+                ("QUOTING_STYLE".to_owned(), "literal".to_owned()),
+            ]
+        );
+        for invalid in [
+            "PATH=/opt/bin",
+            "CPS_BUILD_JOBS=1",
+            "1NAME=x",
+            "NAME",
+            "A-B=x",
+            "NAME=1\nNAME=2",
+        ] {
+            assert!(read(invalid).is_err(), "accepted {invalid:?}");
+        }
+        Ok(())
     }
 }
