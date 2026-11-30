@@ -9,7 +9,7 @@ use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::build::pattern;
+use crate::build::{pattern, sandbox::Allowance};
 use crate::image::accounts;
 use crate::model::{
     Dependency, FileDigest, MANIFEST_FORMAT, Manifest, PackageSpec, Version, parse_mode,
@@ -124,6 +124,8 @@ pub(crate) struct BuildRecipe {
     pub manifests: Vec<TemplatePin>,
     pub discard: Vec<String>,
     pub strip: bool,
+    /// The default sandbox restrictions that the recipe lifts.
+    pub sandbox: BTreeSet<Allowance>,
     pub sources: BTreeMap<String, Source>,
     pub options: BTreeMap<String, String>,
     pub script: String,
@@ -560,6 +562,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
     let mut discard = Vec::new();
     let mut version = None;
     let mut strip = None;
+    let mut sandbox = None;
     for node in children.nodes() {
         match node.name().value() {
             "toolchain" | "script" => {}
@@ -601,6 +604,31 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
                         .as_bool()
                         .context("strip must be #true or #false")?,
                 );
+            }
+            "sandbox" => {
+                ensure!(sandbox.is_none(), "duplicate sandbox node");
+                Fields::read(node, 0, &[], true)?;
+                let mut allowed = BTreeSet::new();
+                for child in node.iter_children() {
+                    ensure!(
+                        child.name().value() == "allow",
+                        "unknown sandbox child {}",
+                        child.name().value()
+                    );
+                    let fields = Fields::read(child, child.entries().len(), &[], false)?;
+                    ensure!(
+                        !fields.args.is_empty(),
+                        "allow names at least one restriction"
+                    );
+                    for index in 0..fields.args.len() {
+                        let name = fields.string_arg(index)?;
+                        ensure!(
+                            allowed.insert(name.parse::<Allowance>()?),
+                            "duplicate sandbox allowance {name}"
+                        );
+                    }
+                }
+                sandbox = Some(allowed);
             }
             "option" => {
                 let fields = Fields::read(node, 2, &[], false)?;
@@ -684,6 +712,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
         manifests,
         discard,
         strip: strip.unwrap_or(true),
+        sandbox: sandbox.unwrap_or_default(),
         sources,
         options,
         script,
@@ -898,5 +927,54 @@ build architecture="x86_64" epoch=1700000000 {{
         ] {
             assert!(source_url(invalid).is_err(), "accepted {invalid}");
         }
+    }
+
+    fn recipe_with(extra: &str) -> Result<BuildRecipe> {
+        let digest = "0".repeat(64);
+        parse(&format!(
+            r#"schema-version 1 kind="build-recipe"
+build architecture="x86_64" epoch=1700000000 {{
+    toolchain solver="sat-v2" {{
+        publisher "canopa" catalog-sha256="{digest}" key-sha256="{digest}"
+        package "devel/base"
+    }}
+    manifest "hello.kdl" sha256="{digest}"
+{extra}
+    script "true"
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn sandbox_lifts_named_restrictions() -> Result<()> {
+        assert!(recipe_with("")?.sandbox.is_empty());
+        let recipe = recipe_with(
+            r#"    sandbox {
+        allow "socket:inet" "socket:netlink-route"
+        allow "syscall:ptrace" "user-namespaces"
+    }"#,
+        )?;
+        assert_eq!(
+            recipe.sandbox,
+            BTreeSet::from([
+                Allowance::Socket("inet"),
+                Allowance::Socket("netlink-route"),
+                Allowance::Syscall("ptrace"),
+                Allowance::UserNamespaces,
+            ])
+        );
+        for invalid in [
+            r#"sandbox { allow "network" }"#,
+            r#"sandbox { allow "syscall:mount" }"#,
+            r#"sandbox { allow "socket:packet" }"#,
+            r#"sandbox { allow "socket:inet" "socket:inet" }"#,
+            r#"sandbox { allow }"#,
+            r#"sandbox { deny "socket:inet" }"#,
+            "sandbox {}\n    sandbox {}",
+        ] {
+            assert!(recipe_with(invalid).is_err(), "accepted {invalid}");
+        }
+        Ok(())
     }
 }

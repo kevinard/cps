@@ -91,6 +91,7 @@ node. `architecture` names the target, and `epoch` sets
 | `discard PATTERN` | Installed paths that no package claims and the build may drop. See [collecting](#collecting-installed-files). |
 | `strip #false` | Ship ELF objects unstripped. See [debug information](#stripping-and-debug-information). |
 | `option NAME DEFAULT` | A [build option](#setting-build-options). |
+| `sandbox { allow ... }` | Default sandbox restrictions that the build lifts. See [the sandbox](#the-build-sandbox). |
 
 The script runs with the toolchain as its root filesystem, read-only, and
 this environment:
@@ -107,14 +108,45 @@ this environment:
 | `USER`, `LOGNAME`, `HOSTNAME` | `builder`, `builder`, and `cps-build` |
 | `LC_ALL`, `LANG`, `TZ` | `C`, `C`, and `UTC` |
 
-The script runs as user and group `builder`, ID 1000. The sandbox provides
-`/etc/passwd` and `/etc/group` with `root`, `builder`, and `nobody`, the
-owner the read-only files appear to have, so test suites that look up the
-current user find it. Its `/etc/hosts` resolves `localhost` and
-`cps-build` to loopback. A toolchain package cannot ship any of these
-files. The network namespace has only a loopback interface: tests can
-serve and connect on `127.0.0.1` and `::1`, and list interfaces through
-route netlink, and nothing outside the sandbox is reachable.
+The toolchain can add defaults to this environment in
+`usr/lib/cps/build-environment`: one `NAME=value` per line, taken
+literally, with blank lines and `#` comments ignored. It cannot redefine
+the variables above or `CPS_BUILD_*`. A toolchain whose coreutils quote
+`env` output, for example, can set `QUOTING_STYLE=literal` there for every
+build.
+
+### The build sandbox
+
+The script runs as user and group ID 1000, named `builder`, on the host
+`cps-build`. Everything else in its root filesystem comes from the
+toolchain, including `/etc/passwd`, `/etc/group`, and `/etc/hosts`: a
+toolchain that wants test suites to find the current user or resolve
+`localhost` ships them for that identity.
+
+The isolation boundary is the same for every build and no recipe can
+change it: private namespaces, a network namespace with only a loopback
+interface, a read-only toolchain and read-only sources, no capabilities,
+and the worker's [limits](#worker-limits). Inside it, a build also has
+default restrictions that a recipe can lift by name when its tests need
+them:
+
+| Allowance | Lifts |
+| --- | --- |
+| `socket:inet`, `socket:inet6` | The IPv4 or IPv6 socket family. Only loopback is reachable. |
+| `socket:netlink-route` | Route netlink sockets, which `getifaddrs()` uses. Other netlink protocols stay denied. |
+| `syscall:NAME` | One of `bpf`, `perf_event_open`, `userfaultfd`, `add_key`, `keyctl`, `request_key`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`. Denied, the `io_uring` calls fail with `ENOSYS`, the others with `EPERM`. |
+| `user-namespaces` | Creating nested user namespaces, as sandboxing tools do in their tests. |
+
+```kdl
+sandbox {
+    allow "socket:inet" "socket:inet6"
+    allow "syscall:ptrace"
+}
+```
+
+The `sandbox` block is part of the recipe, so the recipe digest that a
+publisher approves and that the build attestation names covers it. UNIX
+sockets are always allowed.
 
 A template is a package manifest whose file list can be patterns. It may
 omit `version` when the recipe has a `version` node, and it may contain
@@ -660,8 +692,8 @@ CPS resolves build dependencies against the pinned catalog and verifies
 their payloads. The toolchain and source mounts are read-only. The recipe
 gets a fixed user, hostname, locale, timezone, umask, paths, and
 `SOURCE_DATE_EPOCH` with fresh writable scratch space. Bubblewrap isolates
-namespaces, including the network, and seccomp limits sockets to Unix, IP,
-and route netlink sockets. Package signing
+namespaces, including the network, and seccomp denies the system calls and
+socket families that [the recipe does not allow](#the-build-sandbox). Package signing
 is a separate step with its own inputs.
 [Bubblewrap sandboxing](https://github.com/containers/bubblewrap/blob/main/README.md) ·
 [SOURCE_DATE_EPOCH](https://reproducible-builds.org/docs/source-date-epoch/)

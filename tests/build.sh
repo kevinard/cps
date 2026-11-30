@@ -50,18 +50,6 @@ cat > probe.c <<'C'
 #include <time.h>
 #include <unistd.h>
 
-/* Whether PATH has a line that is exactly LINE. */
-static int has_line(const char *path, const char *line) {
-    char buffer[256];
-    int found = 0;
-    FILE *file = fopen(path, "r");
-    assert(file != NULL);
-    while (fgets(buffer, sizeof(buffer), file))
-        found |= strcmp(buffer, line) == 0;
-    fclose(file);
-    return found;
-}
-
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "cgroup-tasks") == 0) {
         pid_t children[32];
@@ -128,6 +116,29 @@ int main(int argc, char **argv) {
         printf("%lld.%09ld\n", (long long)now.tv_sec, now.tv_nsec);
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "lifted") == 0) {
+        /* Allowed IP sockets work on loopback and reach nothing else. */
+        int server = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in loopback = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        assert(server >= 0 && bind(server, (struct sockaddr *)&loopback, sizeof(loopback)) == 0);
+        assert(listen(server, 1) == 0);
+        int datagram = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in outside = {.sin_family = AF_INET, .sin_port = htons(53),
+                                      .sin_addr.s_addr = htonl(0xc0000201)};
+        assert(datagram >= 0 && connect(datagram, (struct sockaddr *)&outside, sizeof(outside)) < 0 &&
+               errno == ENETUNREACH);
+        /* Route netlink is allowed; other netlink protocols and families are not. */
+        assert(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) >= 0);
+        assert(socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT) < 0 && errno == EPERM);
+        assert(socket(AF_INET6, SOCK_STREAM, 0) < 0 && errno == EPERM);
+        assert(socket(AF_PACKET, SOCK_RAW, 0) < 0 && errno == EPERM);
+        /* The lifted syscall reaches the kernel; the others stay denied. */
+        assert(syscall(SYS_io_uring_setup, 0, NULL) < 0 && errno != ENOSYS);
+        assert(syscall(SYS_ptrace, 0, 0, NULL, NULL) < 0 && errno == EPERM);
+        assert(unshare(CLONE_NEWUSER) == 0);
+        puts("lifted restrictions verified");
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "symlink") == 0) {
         assert(symlink("/sources/input", "/out/hello") == 0);
         return 0;
@@ -136,24 +147,8 @@ int main(int argc, char **argv) {
     struct utsname names;
     assert(uname(&names) == 0 && strcmp(names.nodename, "cps-build") == 0);
     assert(getuid() == 1000 && getgid() == 1000);
-    assert(has_line("/etc/passwd", "builder:x:1000:1000:builder:/build/home:/bin/sh\n"));
-    assert(has_line("/etc/group", "builder:x:1000:\n"));
-    /* IP sockets work on loopback and reach nothing else. */
-    int server = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in loopback = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    assert(server >= 0 && bind(server, (struct sockaddr *)&loopback, sizeof(loopback)) == 0);
-    assert(listen(server, 1) == 0);
-    int datagram = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in outside = {.sin_family = AF_INET, .sin_port = htons(53),
-                                  .sin_addr.s_addr = htonl(0xc0000201)};
-    assert(datagram >= 0 && connect(datagram, (struct sockaddr *)&outside, sizeof(outside)) < 0 &&
-           errno == ENETUNREACH);
-    assert(has_line("/etc/hosts", "127.0.0.1 localhost cps-build\n"));
-    /* Route netlink lists the interfaces; other netlink protocols are denied. */
-    int route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    assert(route >= 0);
-    assert(socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT) < 0 && errno == EPERM);
-    assert(socket(AF_PACKET, SOCK_RAW, 0) < 0 && errno == EPERM);
+    assert(socket(AF_INET, SOCK_STREAM, 0) < 0 && errno == EPERM);
+    assert(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) < 0 && errno == EPERM);
     assert(socket(AF_VSOCK, SOCK_STREAM, 0) < 0 && errno == EPERM);
     assert(syscall(SYS_io_uring_setup, 0, NULL) < 0 && errno == ENOSYS);
     assert(unshare(CLONE_NEWUSER) < 0);
@@ -197,6 +192,11 @@ shell=$(command -v bash)
     install -D -m755 probe proto/usr/bin/probe
     printf '    file "usr/bin/probe" mode="0755" capabilities="cap_net_raw=ep"\n'
     printf '    hardlink "usr/bin/probe-alias" target="usr/bin/probe"\n'
+    install -D -m644 /dev/stdin proto/usr/lib/cps/build-environment <<'ENVIRONMENT'
+# Defaults that the toolchain sets for every build.
+PROBE_GREETING=hello from the toolchain
+ENVIRONMENT
+    printf '    file "usr/lib/cps/build-environment" mode="0644"\n'
     printf '}\n'
 } > probe.kdl
 "$cps" publish manifests --repo repo --proto proto --key signing.der probe.kdl
@@ -241,6 +241,7 @@ recipe '    test /usr/bin/probe -ef /usr/bin/probe-alias
     test "$HOME" = /build/home
     test "$LC_ALL" = C
     test "$TZ" = UTC
+    test "$PROBE_GREETING" = "hello from the toolchain"
     test "$SOURCE_DATE_EPOCH" = 1700000000
     test -z "${CPS_TEST_SECRET:-}"
     test ! -e "'"$work"'/host-only"
@@ -424,6 +425,12 @@ cat > limits.kdl <<'KDL'
 schema-version 1 kind="build-worker"
 worker timeout-seconds=2 scratch-bytes=1048576 file-bytes=4096 output-bytes=4 log-bytes=128
 KDL
+recipe '    probe lifted
+    printf "hello" > "$DESTDIR/hello"' |
+    sed '/^    discard "unlisted"$/a\    sandbox { allow "socket:inet" "socket:netlink-route" "syscall:io_uring_setup" "user-namespaces"; }' > lifted.build.kdl
+build_package --sources sources --output lifted-build lifted.build.kdl 2> lifted.log
+grep -F 'lifted restrictions verified' lifted.log
+
 recipe '    probe limits
     printf "%2048s\n" "log output"
     printf "hello" > "$DESTDIR/hello"' | sed '/^    discard "unlisted"$/a\    discard "too-large"' > limits.build.kdl
