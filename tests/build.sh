@@ -32,6 +32,8 @@ cat > probe.c <<'C'
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -47,6 +49,18 @@ cat > probe.c <<'C'
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Whether PATH has a line that is exactly LINE. */
+static int has_line(const char *path, const char *line) {
+    char buffer[256];
+    int found = 0;
+    FILE *file = fopen(path, "r");
+    assert(file != NULL);
+    while (fgets(buffer, sizeof(buffer), file))
+        found |= strcmp(buffer, line) == 0;
+    fclose(file);
+    return found;
+}
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "cgroup-tasks") == 0) {
@@ -122,7 +136,24 @@ int main(int argc, char **argv) {
     struct utsname names;
     assert(uname(&names) == 0 && strcmp(names.nodename, "cps-build") == 0);
     assert(getuid() == 1000 && getgid() == 1000);
-    assert(socket(AF_INET, SOCK_STREAM, 0) < 0 && errno == EPERM);
+    assert(has_line("/etc/passwd", "builder:x:1000:1000:builder:/build/home:/bin/sh\n"));
+    assert(has_line("/etc/group", "builder:x:1000:\n"));
+    /* IP sockets work on loopback and reach nothing else. */
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in loopback = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(server >= 0 && bind(server, (struct sockaddr *)&loopback, sizeof(loopback)) == 0);
+    assert(listen(server, 1) == 0);
+    int datagram = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in outside = {.sin_family = AF_INET, .sin_port = htons(53),
+                                  .sin_addr.s_addr = htonl(0xc0000201)};
+    assert(datagram >= 0 && connect(datagram, (struct sockaddr *)&outside, sizeof(outside)) < 0 &&
+           errno == ENETUNREACH);
+    assert(has_line("/etc/hosts", "127.0.0.1 localhost cps-build\n"));
+    /* Route netlink lists the interfaces; other netlink protocols are denied. */
+    int route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    assert(route >= 0);
+    assert(socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT) < 0 && errno == EPERM);
+    assert(socket(AF_PACKET, SOCK_RAW, 0) < 0 && errno == EPERM);
     assert(socket(AF_VSOCK, SOCK_STREAM, 0) < 0 && errno == EPERM);
     assert(syscall(SYS_io_uring_setup, 0, NULL) < 0 && errno == ENOSYS);
     assert(unshare(CLONE_NEWUSER) < 0);

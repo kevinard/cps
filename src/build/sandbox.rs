@@ -35,14 +35,39 @@ pub(crate) fn trigger_filter() -> Result<File> {
     policy(false, false)
 }
 
-fn policy(terminal: bool, unix_sockets: bool) -> Result<File> {
+/// Builds may create UNIX sockets, IP sockets, and route netlink sockets.
+/// The sandbox has its own network namespace with only a loopback interface,
+/// so an IP socket reaches nothing outside it, test suites can still serve on
+/// 127.0.0.1 and ::1, and getifaddrs() lists only that interface. Every other
+/// socket family and netlink protocol is denied.
+fn policy(terminal: bool, local_sockets: bool) -> Result<File> {
     let mut rules = ScmpFilterContext::new(ScmpAction::Allow)?;
     let denied = ScmpAction::Errno(libc::EPERM);
-    if unix_sockets {
+    if local_sockets {
+        // A rule compares an argument once, so deny the other families below
+        // AF_NETLINK, the largest one allowed, one by one, and every one above.
+        let socket = ScmpSyscall::from_name("socket")?;
+        let allowed = [
+            libc::AF_UNIX,
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_NETLINK,
+        ];
+        for family in (0..libc::AF_NETLINK).filter(|family| !allowed.contains(family)) {
+            rules.add_rule_conditional(denied, socket, &[scmp_cmp!($arg0 == family as u64)])?;
+        }
         rules.add_rule_conditional(
             denied,
-            ScmpSyscall::from_name("socket")?,
-            &[scmp_cmp!($arg0 != libc::AF_UNIX as u64)],
+            socket,
+            &[scmp_cmp!($arg0 > libc::AF_NETLINK as u64)],
+        )?;
+        rules.add_rule_conditional(
+            denied,
+            socket,
+            &[
+                scmp_cmp!($arg0 == libc::AF_NETLINK as u64),
+                scmp_cmp!($arg2 != libc::NETLINK_ROUTE as u64),
+            ],
         )?;
     } else {
         rules.add_rule(denied, ScmpSyscall::from_name("socket")?)?;

@@ -107,6 +107,15 @@ this environment:
 | `USER`, `LOGNAME`, `HOSTNAME` | `builder`, `builder`, and `cps-build` |
 | `LC_ALL`, `LANG`, `TZ` | `C`, `C`, and `UTC` |
 
+The script runs as user and group `builder`, ID 1000. The sandbox provides
+`/etc/passwd` and `/etc/group` with `root`, `builder`, and `nobody`, the
+owner the read-only files appear to have, so test suites that look up the
+current user find it. Its `/etc/hosts` resolves `localhost` and
+`cps-build` to loopback. A toolchain package cannot ship any of these
+files. The network namespace has only a loopback interface: tests can
+serve and connect on `127.0.0.1` and `::1`, and list interfaces through
+route netlink, and nothing outside the sandbox is reachable.
+
 A template is a package manifest whose file list can be patterns. It may
 omit `version` when the recipe has a `version` node, and it may contain
 `collect` rules. The manifests the build publishes are always explicit and
@@ -651,7 +660,8 @@ CPS resolves build dependencies against the pinned catalog and verifies
 their payloads. The toolchain and source mounts are read-only. The recipe
 gets a fixed user, hostname, locale, timezone, umask, paths, and
 `SOURCE_DATE_EPOCH` with fresh writable scratch space. Bubblewrap isolates
-namespaces and seccomp limits sockets to local Unix sockets. Package signing
+namespaces, including the network, and seccomp limits sockets to Unix, IP,
+and route netlink sockets. Package signing
 is a separate step with its own inputs.
 [Bubblewrap sandboxing](https://github.com/containers/bubblewrap/blob/main/README.md) ·
 [SOURCE_DATE_EPOCH](https://reproducible-builds.org/docs/source-date-epoch/)
