@@ -48,6 +48,25 @@ const MOUNTS: &[&str] = &[
     "build", "dev", "out", "proc", "recipe", "run", "sources", "tmp",
 ];
 
+/// The files every build sandbox gets in its `etc`. The script runs as uid
+/// and gid 1000, named `builder` as in `USER` and `LOGNAME`, so programs and
+/// test suites that look up the current user or group find it. The files of
+/// the read-only root appear owned by the overflow ID, `nobody`. `localhost`
+/// and the sandbox hostname resolve to loopback, the only interface.
+const SANDBOX_FILES: [(&str, &str); 3] = [
+    (
+        "etc/passwd",
+        "root:x:0:0:root:/root:/bin/sh\n\
+         builder:x:1000:1000:builder:/build/home:/bin/sh\n\
+         nobody:x:65534:65534:nobody:/:/bin/false\n",
+    ),
+    ("etc/group", "root:x:0:\nbuilder:x:1000:\nnobody:x:65534:\n"),
+    (
+        "etc/hosts",
+        "127.0.0.1 localhost cps-build\n::1 localhost cps-build\n",
+    ),
+];
+
 pub(crate) struct BuildSettings<'a> {
     pub sources: &'a Path,
     pub output: &'a Path,
@@ -782,6 +801,27 @@ fn prepare_toolchain(
             fs::hard_link(path.join(target), path.join(name))
                 .with_context(|| format!("linking toolchain file {name} to {target}"))?;
         }
+    }
+    for (name, _) in SANDBOX_FILES {
+        ensure!(
+            !paths.contains_key(name),
+            "a toolchain package ships {name}, which the build sandbox provides"
+        );
+    }
+    let etc = path.join("etc");
+    let created_etc = !paths.contains_key("etc");
+    if created_etc {
+        fs::create_dir(&etc)?;
+        set_mode(&etc, 0o755)?;
+    }
+    for (name, text) in SANDBOX_FILES {
+        let file = path.join(name);
+        fs::write(&file, text)?;
+        set_mode(&file, 0o444)?;
+        normalize(&file, recipe.epoch)?;
+    }
+    if created_etc {
+        normalize(&etc, recipe.epoch)?;
     }
     for mount in MOUNTS {
         fs::create_dir(path.join(mount))?;
