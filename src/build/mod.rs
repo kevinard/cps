@@ -143,7 +143,8 @@ pub(crate) fn build(
     } = settings;
     let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker, overrides)?;
 
-    let destination = fs::canonicalize(parent(output))?;
+    let destination = fs::canonicalize(parent(output))
+        .with_context(|| format!("opening the parent of {}", output.display()))?;
     let name = output.file_name().context("missing build output name")?;
     match destination.join(name).symlink_metadata() {
         Ok(_) => bail!("build output already exists"),
@@ -159,7 +160,7 @@ pub(crate) fn build(
 
     let stage = TempDir::new_in(&destination)?;
     let proto = stage.path().join("proto");
-    fs::create_dir(&proto)?;
+    fs::create_dir(&proto).with_context(|| format!("creating {}", proto.display()))?;
     let jobs = worker.jobs();
     let built = run(work.path(), &recipe, &parsed, worker, jobs, Some(&proto))?;
     if check_reproducible {
@@ -189,17 +190,11 @@ pub(crate) fn build(
             );
         }
     }
-    let mut directories = BTreeSet::new();
+    let mut directories = StagedDirs::new(stage.path());
     let mut write = |path: &str, bytes: &[u8]| -> Result<()> {
         let path = stage.path().join(path);
-        fs::create_dir_all(parent(&path))?;
-        directories.extend(
-            path.ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(stage.path()) && *dir != stage.path())
-                .map(Path::to_owned),
-        );
-        fs::write(&path, bytes)?;
+        directories.create_parents(&path)?;
+        fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
         set_mode(&path, 0o644)?;
         normalize(&path, recipe.epoch)
     };
@@ -234,12 +229,18 @@ pub(crate) fn build(
         )?;
         write("attestation.json", &bytes)?;
     }
-    for directory in directories.iter().rev() {
-        set_mode(directory, 0o755)?;
-        normalize(directory, recipe.epoch)?;
-    }
-    normalize(stage.path(), recipe.epoch)?;
-    // Flush the complete bundle before moving it into place on the same filesystem.
+    directories.normalize(recipe.epoch)?;
+    publish_bundle(&stage, &destination, name)?;
+    Ok(built.manifests.iter().map(Manifest::id).collect())
+}
+
+/// Move a complete staged bundle to `destination/name`, which must not exist.
+/// The bundle is flushed first, so the name never refers to a partial bundle.
+pub(crate) fn publish_bundle(
+    stage: &TempDir,
+    destination: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<()> {
     Root::open(stage.path())?.sync()?;
     let parent = File::open(destination)?;
     renameat_with(
@@ -248,9 +249,10 @@ pub(crate) fn build(
         &parent,
         name,
         RenameFlags::NOREPLACE,
-    )?;
+    )
+    .with_context(|| format!("creating {}", destination.join(name).display()))?;
     parent.sync_all()?;
-    Ok(built.manifests.iter().map(Manifest::id).collect())
+    Ok(())
 }
 
 /// The bundle directory that holds the recipe's pinned templates at their recipe paths.
@@ -288,8 +290,9 @@ pub(crate) fn write_explicit_outputs(bundle: &Path, manifests: &[(&str, &[u8])])
             bundle.join(TEMPLATES).join(path),
             bundle.join(expanded_manifest_path(&name)),
         ] {
-            fs::create_dir_all(parent(&path))?;
-            fs::write(path, bytes)?;
+            fs::create_dir_all(parent(&path))
+                .with_context(|| format!("creating the directory of {}", path.display()))?;
+            fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
         }
     }
     Ok(())
@@ -419,7 +422,7 @@ fn prepare_workspace(
     layout: SourceLayout,
 ) -> Result<Toolchain> {
     let inputs = work.join("sources");
-    fs::create_dir(&inputs)?;
+    fs::create_dir(&inputs).with_context(|| format!("creating {}", inputs.display()))?;
     stage_sources(
         sources,
         &inputs,
@@ -427,11 +430,11 @@ fn prepare_workspace(
         matches!(layout, SourceLayout::Cache),
     )?;
     let script = work.join("build.sh");
-    fs::write(&script, &recipe.script)?;
+    fs::write(&script, &recipe.script).with_context(|| format!("writing {}", script.display()))?;
     set_mode(&script, 0o444)?;
     normalize(&script, recipe.epoch)?;
     let toolchain = work.join("toolchain");
-    fs::create_dir(&toolchain)?;
+    fs::create_dir(&toolchain).with_context(|| format!("creating {}", toolchain.display()))?;
     prepare_toolchain(&toolchain, location, recipe)
 }
 
@@ -458,6 +461,44 @@ fn normalize(path: &Path, epoch: u32) -> Result<()> {
     Ok(())
 }
 
+/// The directories a staging step creates beneath `base`, which includes
+/// `base`. They are normalized deepest first once every file is in place,
+/// because adding a file changes its directory's timestamps.
+struct StagedDirs {
+    base: PathBuf,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl StagedDirs {
+    fn new(base: &Path) -> Self {
+        Self {
+            base: base.to_owned(),
+            directories: BTreeSet::from([base.to_owned()]),
+        }
+    }
+
+    /// Create the directories that will hold `path`.
+    fn create_parents(&mut self, path: &Path) -> Result<()> {
+        fs::create_dir_all(parent(path))
+            .with_context(|| format!("creating the directory of {}", path.display()))?;
+        self.directories.extend(
+            path.ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&self.base))
+                .map(Path::to_owned),
+        );
+        Ok(())
+    }
+
+    fn normalize(&self, epoch: u32) -> Result<()> {
+        for directory in self.directories.iter().rev() {
+            set_mode(directory, 0o755)?;
+            normalize(directory, epoch)?;
+        }
+        Ok(())
+    }
+}
+
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
 }
@@ -469,21 +510,14 @@ fn stage_sources(root: &Path, input: &Path, recipe: &BuildRecipe, cached: bool) 
     } else {
         root
     };
-    let mut directories = BTreeSet::from([input.to_owned()]);
+    let mut directories = StagedDirs::new(input);
     for (path, source) in &recipe.sources {
         let pin = &source.pin;
         let file = root
             .file(if cached { &pin.sha256 } else { path })
             .with_context(|| format!("opening build source {path}"))?;
         let staged = input.join(path);
-        fs::create_dir_all(parent(&staged))?;
-        directories.extend(
-            staged
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(input))
-                .map(Path::to_owned),
-        );
+        directories.create_parents(&staged)?;
         let mut destination = OpenOptions::new()
             .read(true)
             .write(true)
@@ -493,11 +527,7 @@ fn stage_sources(root: &Path, input: &Path, recipe: &BuildRecipe, cached: bool) 
         set_mode(&staged, 0o444)?;
         normalize(&staged, recipe.epoch)?;
     }
-    for directory in directories.iter().rev() {
-        set_mode(directory, 0o755)?;
-        normalize(directory, recipe.epoch)?;
-    }
-    Ok(())
+    directories.normalize(recipe.epoch)
 }
 
 struct ToolchainRepository {
@@ -764,7 +794,7 @@ fn prepare_toolchain(
         let file = path.join(name);
         match &managed.node {
             Node::Dir { .. } => {
-                fs::create_dir(&file)?;
+                fs::create_dir(&file).with_context(|| format!("creating {}", file.display()))?;
                 set_mode(&file, 0o755)?;
             }
             Node::Symlink { target, .. } => symlink(target, &file)?,
@@ -886,7 +916,8 @@ fn run(
             if script.symlink_metadata().is_ok() {
                 fs::remove_file(&script)?;
             }
-            fs::write(&script, strip::script(&splits))?;
+            fs::write(&script, strip::script(&splits))
+                .with_context(|| format!("writing {}", script.display()))?;
             set_mode(&script, 0o444)?;
             normalize(&script, epoch)?;
             let status = sandbox::run(
@@ -914,7 +945,7 @@ fn run(
     }
     let paths: BTreeSet<&str> = manifests.iter().flat_map(Manifest::payload_paths).collect();
     let mut artifacts = BTreeMap::new();
-    let mut directories: BTreeSet<_> = proto.into_iter().map(Path::to_owned).collect();
+    let mut directories = proto.map(StagedDirs::new);
     let mut remaining = worker.output_bytes;
     for path in paths {
         let source = root
@@ -928,16 +959,9 @@ fn run(
             )
         })?;
         let mut source = source.take(size.saturating_add(1));
-        let artifact = if let Some(proto) = proto {
+        let artifact = if let (Some(proto), Some(directories)) = (proto, &mut directories) {
             let destination = proto.join(path);
-            fs::create_dir_all(parent(&destination))?;
-            directories.extend(
-                destination
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|dir| dir.starts_with(proto))
-                    .map(Path::to_owned),
-            );
+            directories.create_parents(&destination)?;
             let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -960,9 +984,8 @@ fn run(
         };
         artifacts.insert(path.to_owned(), artifact);
     }
-    for directory in directories.iter().rev() {
-        set_mode(directory, 0o755)?;
-        normalize(directory, epoch)?;
+    if let Some(directories) = directories {
+        directories.normalize(epoch)?;
     }
     Ok(Built {
         manifests,

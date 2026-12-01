@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{RenameFlags, renameat_with};
 use tempfile::TempDir;
 
 use crate::{
@@ -104,16 +103,7 @@ pub(crate) fn prepare_git_snapshot_ref(
     fs::write(stage.path().join("manifest.kdl"), manifest_text)?;
     fs::write(stage.path().join("build.kdl"), recipe_text)?;
 
-    Root::open(stage.path())?.sync()?;
-    let parent = File::open(destination)?;
-    renameat_with(
-        &parent,
-        stage.path().file_name().context("missing staging name")?,
-        &parent,
-        name,
-        RenameFlags::NOREPLACE,
-    )?;
-    parent.sync_all()?;
+    super::publish_bundle(&stage, &destination, name)?;
     Ok((manifest.id(), commit))
 }
 

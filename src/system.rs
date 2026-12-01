@@ -27,7 +27,7 @@ use crate::{
         with_running_environment,
     },
     fetch_plan,
-    git_install::{GitBuild, GitSource, GitStore},
+    git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
     image::Image,
     image::publishers::{PublisherTarget, register_git_publisher},
     image::root::Root,
@@ -56,6 +56,8 @@ pub(crate) const FINALIZE_FLAG: &str = "/run/cps/finalize-trial";
 const HANDOVER_REQUEST: &str = "/run/cps/staged-handover";
 const ROOT: &str = "/";
 const GIT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.kdl";
+/// The pins `toolchain "default"` stands for with the packaged configuration.
+const GIT_DEFAULT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.default.kdl";
 
 pub(crate) struct System {
     config: PathBuf,
@@ -483,16 +485,28 @@ impl System {
             .join(publisher))
     }
 
-    fn git_toolchain(&self) -> Result<&Path> {
-        if let Some(config) = &self.definition.git_toolchain_config {
-            return Ok(config);
-        }
-        let config = Path::new(GIT_TOOLCHAIN);
-        ensure!(
-            config.is_file(),
-            "install system/git-build or set git-toolchain-config in the system image configuration"
-        );
-        Ok(config)
+    fn git_build(&self) -> Result<GitBuildConfig<'_>> {
+        let definition = &self.definition;
+        let (toolchain, default_toolchain) = match &definition.git_toolchain_config {
+            Some(config) => (
+                config.as_path(),
+                definition.git_default_toolchain.as_deref(),
+            ),
+            None => {
+                let config = Path::new(GIT_TOOLCHAIN);
+                ensure!(
+                    config.is_file(),
+                    "install system/git-build or set git-toolchain-config in the system image \
+                     configuration"
+                );
+                (config, Some(Path::new(GIT_DEFAULT_TOOLCHAIN)))
+            }
+        };
+        Ok(GitBuildConfig {
+            toolchain,
+            default_toolchain,
+            worker: definition.git_worker_config.as_deref(),
+        })
     }
 
     /// The running system as the target of a publisher edit.
@@ -527,9 +541,9 @@ impl System {
         if !approve(&build.change)? {
             return Ok(None);
         }
-        let toolchain = self.git_toolchain()?;
+        let config = self.git_build()?;
         let store = GitStore::open(self.publisher_cache(&source.publisher())?)?;
-        let package = build.publish(&source, &store, toolchain)?;
+        let package = build.publish(&source, &store, &config)?;
         let publisher = source.publisher();
         let boot = self.boot();
         let added = with_running_environment(
@@ -598,7 +612,7 @@ impl System {
                         )?)? == crate::repo::trust_root_genesis(&publisher.key)?,
                     "Git publisher cache or signing key changed for {name}"
                 );
-                updates.push(build.publish(source, &store, self.git_toolchain()?)?);
+                updates.push(build.publish(source, &store, &self.git_build()?)?);
             }
         }
         Ok(updates)

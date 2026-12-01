@@ -358,7 +358,10 @@ pub(crate) fn parse(text: &str, parent: &Path) -> Result<PublishPolicy> {
                     Fields::read(node, 1, &["version", "sha256", "toolchain-config"], false)?;
                 let name = fields.string_arg(0)?;
                 validate_name(&name)?;
-                let version: Version = fields.required_string("version")?.parse()?;
+                let version = fields.required_string("version")?;
+                let version: Version = version
+                    .parse()
+                    .with_context(|| format!("invalid approved version {version:?}"))?;
                 let digest = fields.required_string("sha256")?;
                 validate_digest(&digest).context("invalid approved recipe digest")?;
                 let id = format!("cps://{publisher}/{name}@{version}");

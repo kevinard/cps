@@ -56,7 +56,8 @@ pub(crate) fn git_document(text: &str, publisher: &str) -> Result<(Manifest, Str
     Ok((manifest, recipe.to_string()))
 }
 
-pub(crate) fn git_toolchain_template(template: &str, config: &Path) -> Result<String> {
+/// Replace a Git recipe's `toolchain "default"` with the pins in `default`.
+pub(crate) fn git_toolchain_template(template: &str, default: Option<&Path>) -> Result<String> {
     let mut recipe = document(template)?;
     let build = recipe.get_mut("build").context("missing build node")?;
     let children = build.ensure_children();
@@ -66,7 +67,10 @@ pub(crate) fn git_toolchain_template(template: &str, config: &Path) -> Result<St
     }
     Fields::read(toolchain, 1, &[], false)?;
 
-    let default = config.with_extension("default.kdl");
+    let default = default.context(
+        "this Git package uses toolchain \"default\", but git-toolchain-config names no \
+         default= toolchain",
+    )?;
     let bytes = read_limited(
         File::open(&default)
             .with_context(|| format!("opening default Git toolchain {}", default.display()))?,
@@ -528,7 +532,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
     let build = one(&doc, "build")?;
     let fields = Fields::read(build, 0, &["architecture", "epoch"], true)?;
     let arch = fields.required_string("architecture")?;
-    validate_publisher(&arch).context("invalid build architecture")?;
+    crate::model::validate_architecture(&arch).context("invalid build architecture")?;
     let epoch = fields.integer("epoch")?.context("missing build epoch")?;
     let children = build.children().context("build requires a child block")?;
 
@@ -635,8 +639,11 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
                 ensure!(version.is_none(), "duplicate version node");
                 let fields = Fields::read(node, 1, &["upstream-version"], false)?;
                 let upstream = fields.string("upstream-version")?;
+                let text = fields.string_arg(0)?;
                 version = Some(RecipeVersion {
-                    version: fields.string_arg(0)?.parse()?,
+                    version: text
+                        .parse()
+                        .with_context(|| format!("invalid recipe version {text:?}"))?,
                     upstream,
                 });
             }

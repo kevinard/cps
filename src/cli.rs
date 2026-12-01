@@ -3982,16 +3982,18 @@ fn run(command: Command) -> Result<Exit> {
 
 /// Whether a package name, or its last component, matches a `*`/`?` pattern.
 fn name_matches(pattern: &str, name: &str) -> bool {
-    fn glob(pattern: &[u8], text: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => text.is_empty(),
-            Some((b'*', rest)) => (0..=text.len()).any(|skip| glob(rest, &text[skip..])),
-            Some((b'?', rest)) => !text.is_empty() && glob(rest, &text[1..]),
-            Some((byte, rest)) => text.first() == Some(byte) && glob(rest, &text[1..]),
-        }
-    }
+    let pattern: Vec<_> = pattern.chars().collect();
+    let glob = |text: &str| {
+        let text: Vec<_> = text.chars().collect();
+        crate::build::pattern::wildcard(
+            &pattern,
+            &text,
+            |&ch| ch == '*',
+            |&p, &t| p == '?' || p == t,
+        )
+    };
     let last = name.rsplit('/').next().unwrap_or(name);
-    glob(pattern.as_bytes(), name.as_bytes()) || glob(pattern.as_bytes(), last.as_bytes())
+    glob(name) || glob(last)
 }
 
 fn print_package_info(info: &PackageInfo) {
@@ -6262,6 +6264,8 @@ mod tests {
             ("h?op", "apps/htop", true),
             ("top", "apps/htop", false),
             ("apps", "apps/htop", false),
+            (&"*".repeat(64), "apps/htop", true),
+            (&("*".repeat(64) + "x"), &"a".repeat(64), false),
         ] {
             assert_eq!(
                 super::name_matches(pattern, name),

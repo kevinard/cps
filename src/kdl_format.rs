@@ -286,7 +286,9 @@ pub(crate) fn parse_package(
     )?;
     let declared = fields.properties.contains_key("version");
     let version = match (fields.string("version")?, default_version) {
-        (Some(version), _) => version.parse()?,
+        (Some(version), _) => version
+            .parse()
+            .with_context(|| format!("invalid package version {version:?}"))?,
         (None, Some(version)) => version.clone(),
         (None, None) => bail!("missing version property"),
     };
@@ -947,6 +949,10 @@ pub(crate) struct ImageDefinition {
     pub stage_packages: BTreeSet<String>,
     pub cache_keep_versions: Option<usize>,
     pub git_toolchain_config: Option<PathBuf>,
+    /// The pins a Git recipe's `toolchain "default"` stands for.
+    pub git_default_toolchain: Option<PathBuf>,
+    /// Worker limits for Git package builds.
+    pub git_worker_config: Option<PathBuf>,
     pub refresh_policies: BTreeMap<String, crate::repo::release::RefreshPolicy>,
 }
 
@@ -972,8 +978,15 @@ pub(crate) struct MirrorConfig {
     pub targets: String,
 }
 
+/// The largest image configuration CPS reads.
+const IMAGE_DEFINITION_LIMIT: u64 = 1024 * 1024;
+
 pub(crate) fn read_image_definition(path: &Path) -> Result<ImageDefinition> {
-    let input = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = fs::File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|file| crate::repo::read_limited(file, IMAGE_DEFINITION_LIMIT))
+        .with_context(|| format!("reading {}", path.display()))?;
+    let input = String::from_utf8(bytes).with_context(|| format!("reading {}", path.display()))?;
     let parent = fs::canonicalize(path)?
         .parent()
         .context("missing config directory")?
@@ -996,6 +1009,8 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
         stage_packages: BTreeSet::new(),
         cache_keep_versions: None,
         git_toolchain_config: None,
+        git_default_toolchain: None,
+        git_worker_config: None,
         refresh_policies: BTreeMap::new(),
     };
     let mut architecture = false;
@@ -1155,7 +1170,9 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                             .unwrap_or_else(|| "boot/vmlinuz".into()),
                         initrd: fields.string("initrd")?,
                         options: fields.string("options")?.unwrap_or_default(),
-                        tries: tries.try_into()?,
+                        tries: tries
+                            .try_into()
+                            .context("boot tries must be between 1 and 99")?,
                         known_good: false,
                     },
                 });
@@ -1165,8 +1182,18 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                     config.git_toolchain_config.is_none(),
                     "duplicate git-toolchain-config node"
                 );
+                let fields = Fields::read(node, 1, &["default"], false)?;
+                config.git_toolchain_config = Some(parent.join(fields.string_arg(0)?));
+                config.git_default_toolchain =
+                    fields.string("default")?.map(|path| parent.join(path));
+            }
+            "git-worker-config" => {
+                ensure!(
+                    config.git_worker_config.is_none(),
+                    "duplicate git-worker-config node"
+                );
                 let path = Fields::read(node, 1, &[], false)?.string_arg(0)?;
-                config.git_toolchain_config = Some(parent.join(path));
+                config.git_worker_config = Some(parent.join(path));
             }
             "keep-cache-versions" => {
                 ensure!(

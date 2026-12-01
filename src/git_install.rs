@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use url::Url;
 
 use crate::{
-    BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout,
+    BuildSettings, BuildToolchain, GitSnapshotRef, SourceLayout,
     build::{
         read_expanded_output,
         snapshot::{ARCHIVE, archive_commit, checkout, git, object_format},
@@ -472,6 +472,16 @@ pub(crate) struct GitChange {
     pub signature: Option<String>,
 }
 
+/// How the system builds Git packages.
+pub(crate) struct GitBuildConfig<'a> {
+    /// The toolchain configuration the build resolves its publishers from.
+    pub(crate) toolchain: &'a Path,
+    /// The pins a recipe's `toolchain "default"` stands for.
+    pub(crate) default_toolchain: Option<&'a Path>,
+    /// Worker limits, such as the cgroup and timeout, or the defaults.
+    pub(crate) worker: Option<&'a Path>,
+}
+
 pub(crate) struct GitBuild {
     work: TempDir,
     template: String,
@@ -648,7 +658,7 @@ impl GitBuild {
         mut self,
         source: &GitSource,
         store: &GitStore,
-        toolchain: &Path,
+        config: &GitBuildConfig<'_>,
     ) -> Result<String> {
         let key = store.ensure_trust(&self.manifest.publisher)?;
         if store.repo().join("current").try_exists()? {
@@ -675,7 +685,7 @@ impl GitBuild {
             }
         }
         let manifest = manifest_text(&self.manifest);
-        let template = git_toolchain_template(&self.template, toolchain)?;
+        let template = git_toolchain_template(&self.template, config.default_toolchain)?;
         let recipe = snapshot_recipe(
             template.as_bytes(),
             &digest(manifest.as_bytes()),
@@ -685,7 +695,7 @@ impl GitBuild {
         let path = self.work.path();
         fs::write(path.join("manifest.kdl"), &manifest)?;
         fs::write(path.join("build.kdl"), &recipe)?;
-        build_package(path, toolchain)?;
+        build_package(path, config)?;
         let (proto, expanded) = checked_output(path, &manifest, &recipe)?;
         let mut ids =
             publish_from_root(&store.repo(), &proto, vec![expanded], &store.private_key())?;
@@ -710,7 +720,8 @@ fn checked_output(work: &Path, template: &str, recipe: &str) -> Result<(Root, Ma
     Ok((bundle.subdir("proto")?, manifest))
 }
 
-fn build_package(path: &Path, toolchain: &Path) -> Result<()> {
+fn build_package(path: &Path, config: &GitBuildConfig<'_>) -> Result<()> {
+    let toolchain = config.toolchain;
     let worker = path.join("worker");
     fs::create_dir(&worker)?;
     let recipe = path.join("build.kdl");
@@ -729,7 +740,11 @@ fn build_package(path: &Path, toolchain: &Path) -> Result<()> {
                 builder_signing_key: None,
             },
             SourceLayout::Cache,
-            &BuildWorker::default(),
+            &config
+                .worker
+                .map(crate::read_worker_config)
+                .transpose()?
+                .unwrap_or_default(),
             &std::collections::BTreeMap::new(),
         )?;
         return Ok(());
@@ -769,15 +784,18 @@ fn build_package(path: &Path, toolchain: &Path) -> Result<()> {
         status.success(),
         "Git package source preparation failed with {status}"
     );
-    let status = command()?
+    let mut build = command()?;
+    build
         .args(["build", "--toolchain-config"])
         .arg(toolchain)
         .arg("--source-cache")
         .arg(&cache)
         .arg("--output")
-        .arg(&output)
-        .arg(&recipe)
-        .status()?;
+        .arg(&output);
+    if let Some(worker) = config.worker {
+        build.arg("--worker-config").arg(worker);
+    }
+    let status = build.arg(&recipe).status()?;
     ensure!(status.success(), "Git package build failed with {status}");
     Ok(())
 }
