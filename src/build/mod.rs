@@ -25,7 +25,7 @@ use rustix::{
 use tempfile::TempDir;
 
 use crate::{
-    attestation::{self, BuildTrust, PinnedPackage, Toolchain},
+    attestation::{self, BuildRuns, BuildTrust, PinnedPackage, Toolchain},
     image::{Installed, Managed, root::Root},
     kdl_format::{
         PublisherConfig,
@@ -138,10 +138,6 @@ pub(crate) fn build(
         check_reproducible,
         builder_signing_key,
     } = settings;
-    ensure!(
-        builder_signing_key.is_none() || check_reproducible,
-        "builder signing requires --check-reproducible"
-    );
     let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker, overrides)?;
 
     let destination = fs::canonicalize(parent(output))?;
@@ -218,6 +214,11 @@ pub(crate) fn build(
         write(&expanded_manifest_path(&manifest.name), text.as_bytes())?;
     }
     if let Some(key) = builder_signing_key {
+        let runs = if check_reproducible {
+            BuildRuns::Reproducible
+        } else {
+            BuildRuns::Single
+        };
         let bytes = attestation::sign(
             &SigningKey::open(key)?,
             &built.manifests,
@@ -226,6 +227,7 @@ pub(crate) fn build(
             resolved_toolchain,
             &built.artifacts,
             &Root::open(&proto)?,
+            runs,
         )?;
         write("attestation.json", &bytes)?;
     }

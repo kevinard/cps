@@ -32,11 +32,31 @@ fn manifest_subject(name: &str) -> String {
 }
 const MEDIA_TYPE: &str = "application/vnd.in-toto+json";
 
+/// How many identical sandbox runs produced a signed build statement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BuildRuns {
+    /// One sandbox build: full provenance, reproducibility not yet checked.
+    Single,
+    /// Two fresh sandbox builds with different job counts produced identical outputs.
+    Reproducible,
+}
+
+impl BuildRuns {
+    const fn count(self) -> u32 {
+        match self {
+            Self::Single => 1,
+            Self::Reproducible => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BuildTrust {
     minimum_builders: usize,
     keys: BTreeSet<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_reproducible: bool,
 }
 
 impl BuildTrust {
@@ -55,9 +75,15 @@ impl BuildTrust {
         let trust = Self {
             minimum_builders,
             keys,
+            require_reproducible: false,
         };
         trust.validate()?;
         Ok(trust)
+    }
+
+    pub(crate) fn with_require_reproducible(mut self, require: bool) -> Self {
+        self.require_reproducible = require;
+        self
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -108,8 +134,13 @@ impl BuildTrust {
         let statement = parse_statement(&payload)?;
         let id = manifest.id();
         ensure!(
-            statement.predicate.packages.contains(&id) && statement.predicate.identical_runs == 2,
-            "build attestation does not match the package or the reproducibility requirement"
+            statement.predicate.packages.contains(&id)
+                && matches!(statement.predicate.identical_runs, 1 | 2),
+            "build attestation does not match the package or build run count"
+        );
+        ensure!(
+            !self.require_reproducible || statement.predicate.identical_runs >= 2 || valid >= 2,
+            "build trust requires a reproducible build attestation for {id}"
         );
         manifest.check_architecture(&statement.predicate.architecture)?;
         validate_digest(&statement.predicate.recipe_sha256)?;
@@ -293,9 +324,17 @@ pub(crate) struct VerifiedBuild {
     pub toolchain: Toolchain,
     /// The exact published manifest of each output, by package ID.
     pub published: BTreeMap<String, FileDigest>,
+    /// How many identical runs the primary builder attested to (1 or 2).
+    pub identical_runs: u32,
 }
 
 impl VerifiedBuild {
+    /// Whether this build already carries cryptographic reproducibility proof
+    /// (two identical runs by one builder, or matching statements from two or
+    /// more distinct builders).
+    pub(crate) fn is_reproducible(&self) -> bool {
+        self.identical_runs >= 2 || self.signatures.len() >= 2
+    }
     pub(crate) fn add_witness(&mut self, bytes: &[u8], key: &[u8]) -> Result<()> {
         let builder = digest(key);
         ensure!(
@@ -328,6 +367,7 @@ impl VerifiedBuild {
 /// Sign one statement that covers every output of a build: each output's exact
 /// published manifest and every payload, with the recipe, sources, and toolchain.
 /// The builder key is held in a file or by an external signer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sign(
     key: &SigningKey,
     manifests: &[Manifest],
@@ -336,6 +376,7 @@ pub(crate) fn sign(
     toolchain: Toolchain,
     artifacts: &BTreeMap<String, FileDigest>,
     proto: &Root,
+    runs: BuildRuns,
 ) -> Result<Vec<u8>> {
     let mut subject = manifests
         .iter()
@@ -362,7 +403,7 @@ pub(crate) fn sign(
             source_date_epoch: recipe.epoch,
             sources: recipe.source_digests(),
             toolchain,
-            identical_runs: 2,
+            identical_runs: runs.count(),
         },
     };
     let payload = serde_json::to_vec(&statement)?;
@@ -546,6 +587,7 @@ pub(crate) fn verify_bundle(
             templates,
             toolchain: predicate.toolchain,
             published,
+            identical_runs: predicate.identical_runs,
         },
     ))
 }
@@ -577,8 +619,8 @@ fn check_recipe(predicate: &Predicate, recipe: &BuildRecipe) -> Result<()> {
         predicate.architecture == recipe.arch
             && predicate.source_date_epoch == recipe.epoch
             && predicate.sources == recipe.source_digests()
-            && predicate.identical_runs == 2,
-        "build attestation does not match the recipe or the reproducibility requirement"
+            && matches!(predicate.identical_runs, 1 | 2),
+        "build attestation does not match the recipe or build run count"
     );
     predicate.toolchain.verify(recipe)
 }
@@ -729,6 +771,13 @@ pub(crate) fn verify_rebuild_inputs(
     })
 }
 
+/// Return the package IDs named by a signed build attestation envelope.
+pub(crate) fn attested_packages(envelope: &[u8]) -> Result<Vec<String>> {
+    let (payload, _) = decode_envelope(envelope)?;
+    let statement = parse_statement(&payload)?;
+    Ok(statement.predicate.packages)
+}
+
 fn parse_statement(payload: &[u8]) -> Result<Statement> {
     let statement: Statement = serde_json::from_slice(payload)?;
     // CPS producers use one serialization. Reject ambiguous fields in externally signed statements.
@@ -851,6 +900,7 @@ build architecture="x86_64" epoch=1700000000 {{
             },
             &BTreeMap::new(),
             &Root::open(proto.path())?,
+            BuildRuns::Reproducible,
         )?;
         let (payload, _) = verify_envelope(&bytes, key.public_key().as_ref())?;
         let mut statement = parse_statement(&payload)?;

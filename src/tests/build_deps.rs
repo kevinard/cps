@@ -159,6 +159,7 @@ fn publish(
         },
         &artifacts,
         &Root::open(&bundle.path().join("proto"))?,
+        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.path().join("attestation.json"), envelope)?;
     for (name, version, _) in outputs {

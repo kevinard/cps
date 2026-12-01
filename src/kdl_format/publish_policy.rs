@@ -23,6 +23,7 @@ pub(crate) struct PublishPolicy {
     pub verify_toolchains: bool,
     pub archive_build_inputs: bool,
     pub require_source_archives: bool,
+    pub require_reproducible: bool,
     pub profiles: BTreeMap<String, Profile>,
 }
 
@@ -308,6 +309,7 @@ pub(crate) fn parse(text: &str, parent: &Path) -> Result<PublishPolicy> {
             "verify-toolchains",
             "archive-build-inputs",
             "require-source-archives",
+            "require-reproducible",
         ],
         true,
     )?;
@@ -327,6 +329,7 @@ pub(crate) fn parse(text: &str, parent: &Path) -> Result<PublishPolicy> {
     let verify_toolchains = flag("verify-toolchains")?;
     let archive_build_inputs = flag("archive-build-inputs")?;
     let require_source_archives = flag("require-source-archives")?;
+    let require_reproducible = flag("require-reproducible")?;
     ensure!(
         !require_source_archives || archive_build_inputs,
         "require-source-archives requires archive-build-inputs"
@@ -408,6 +411,7 @@ pub(crate) fn parse(text: &str, parent: &Path) -> Result<PublishPolicy> {
         verify_toolchains,
         archive_build_inputs,
         require_source_archives,
+        require_reproducible,
         profiles,
     })
 }

@@ -51,7 +51,10 @@ mod shards;
 mod source_archive;
 pub(crate) use git_snapshots::{assign_git_version, lock_snapshot_series};
 pub(crate) use rebuild::build_recipe;
-pub(crate) use rebuild::{export_rebuild_inputs, verify_rebuild};
+pub(crate) use rebuild::{
+    ReproducibilityState, export_rebuild_inputs, list_reproducibility, mark_non_reproducible,
+    record_reproducible_rebuild, verify_rebuild,
+};
 pub(crate) use shards::{CATALOG_ROOT_LIMIT, SHARD_LIMIT, SHARD_OBJECTS};
 use shards::{Shard, shard_of, shard_of_id};
 pub(crate) use source_archive::{archive_build_sources, fetch_build_sources};
@@ -67,6 +70,7 @@ pub(crate) struct Catalog {
     attestations_required: bool,
     toolchains_verified: bool,
     build_inputs: BTreeMap<String, rebuild::Digests>,
+    reproducibility: BTreeMap<String, rebuild::ReproducibilityRecord>,
     source_archives_required: bool,
     withdrawals: BTreeMap<String, Withdrawal>,
     retired: BTreeMap<String, Retired>,
@@ -305,6 +309,7 @@ impl Catalog {
             attestations_required: false,
             toolchains_verified: false,
             build_inputs: BTreeMap::new(),
+            reproducibility: BTreeMap::new(),
             source_archives_required: false,
             withdrawals: BTreeMap::new(),
             retired: BTreeMap::new(),
@@ -384,6 +389,11 @@ impl Catalog {
             slot(&mut grouped, &self.layout, &publisher, shard_of_id(id)?)?
                 .build_inputs
                 .insert(id.clone(), inputs.clone());
+        }
+        for (id, record) in &self.reproducibility {
+            slot(&mut grouped, &self.layout, &publisher, shard_of_id(id)?)?
+                .reproducibility
+                .insert(id.clone(), record.clone());
         }
         for (id, record) in &self.withdrawals {
             slot(&mut grouped, &self.layout, &publisher, shard_of_id(id)?)?
@@ -557,6 +567,18 @@ impl Catalog {
                 validate_digest(hash).context("invalid rebuild input digest")?;
             }
         }
+        for (id, record) in &shard.reproducibility {
+            let attested = shard.attestations.contains_key(id)
+                || shard
+                    .withdrawals
+                    .get(id)
+                    .is_some_and(|withdrawal| withdrawal.attestation.is_some());
+            ensure!(
+                attested,
+                "reproducibility status requires an admitted build attestation for {id}"
+            );
+            record.validate()?;
+        }
         if self.source_archives_required {
             for id in shard.entries.keys().chain(shard.withdrawals.keys()) {
                 ensure!(
@@ -578,6 +600,7 @@ impl Catalog {
         extend(&mut self.entries, &shard.entries);
         extend(&mut self.attestations, &shard.attestations);
         extend(&mut self.build_inputs, &shard.build_inputs);
+        extend(&mut self.reproducibility, &shard.reproducibility);
         extend(&mut self.withdrawals, &shard.withdrawals);
         extend(&mut self.retired, &shard.retired);
         extend(&mut self.obsoletions, &shard.obsoletions);
@@ -734,6 +757,7 @@ impl Catalog {
         for id in &pruned {
             let record = self.withdrawals.remove(id).expect("selected withdrawal");
             self.build_inputs.remove(id);
+            self.reproducibility.remove(id);
             self.retired.insert(
                 id.clone(),
                 Retired {
@@ -1013,6 +1037,16 @@ impl Catalog {
                         .get(id)
                         .is_some_and(|next| inputs.preserved_by(next)),
                 "release drops or changes the rebuild inputs for {id}"
+            );
+        }
+        for (id, record) in &self.reproducibility {
+            ensure!(
+                next.retired.contains_key(id)
+                    || next
+                        .reproducibility
+                        .get(id)
+                        .is_some_and(|next| record.preserved_by(next)),
+                "release drops or downgrades the reproducibility status for {id}"
             );
         }
         if !self.build_inputs.is_empty() {
@@ -1915,6 +1949,7 @@ fn decode_root(
         attestations_required: root.attestations_required,
         toolchains_verified: root.toolchains_verified,
         build_inputs: BTreeMap::new(),
+        reproducibility: BTreeMap::new(),
         source_archives_required: root.source_archives_required,
         withdrawals: BTreeMap::new(),
         retired: BTreeMap::new(),
@@ -3274,6 +3309,24 @@ fn stage_manifest(
             catalog.attestations.insert(id.clone(), hash);
             true
         };
+        let added_reproducibility = if evidence.is_reproducible() {
+            match catalog.reproducibility.get(&id) {
+                Some(previous)
+                    if previous.status == rebuild::ReproducibilityStatus::Reproducible =>
+                {
+                    false
+                }
+                _ => {
+                    catalog.reproducibility.insert(
+                        id.clone(),
+                        rebuild::ReproducibilityRecord::reproducible(None),
+                    );
+                    true
+                }
+            }
+        } else {
+            false
+        };
         let added_inputs = if policy.is_some_and(|policy| policy.archive_build_inputs) {
             rebuild::archive(repo, catalog, &id, evidence)?
         } else {
@@ -3289,6 +3342,7 @@ fn stage_manifest(
         catalog.source_archives_required |= require_archives;
         return Ok(!unchanged_manifest
             || added_attestation
+            || added_reproducibility
             || added_inputs
             || added_sources
             || enabled_requirement);
@@ -3547,6 +3601,7 @@ struct PublicationPolicy {
     verify_toolchains: bool,
     archive_build_inputs: bool,
     require_source_archives: bool,
+    require_reproducible: bool,
     profiles: BTreeMap<String, publish_policy::Profile>,
 }
 
@@ -3568,6 +3623,10 @@ impl PublicationPolicy {
             build.builders().len() >= self.minimum_builders,
             "publish policy requires {} distinct build signers",
             self.minimum_builders
+        );
+        ensure!(
+            !self.require_reproducible || build.is_reproducible(),
+            "publish policy requires a reproducible build for {id}"
         );
         if let Some(config) = &approval.toolchain_config {
             crate::build::verify_toolchain(config, &build.recipe, &build.toolchain)
@@ -3661,6 +3720,7 @@ fn read_publish_policy(
         verify_toolchains: policy.verify_toolchains,
         archive_build_inputs: policy.archive_build_inputs,
         require_source_archives: policy.require_source_archives,
+        require_reproducible: policy.require_reproducible,
         profiles: policy.profiles,
     }))
 }
@@ -4299,6 +4359,7 @@ mod tests {
                     "templates": [digest(b"reviewed manifest")],
                 }))?,
             )]),
+            reproducibility: BTreeMap::new(),
             source_archives_required: false,
             withdrawals: BTreeMap::from([(
                 withdrawn.clone(),
@@ -4354,6 +4415,48 @@ mod tests {
         assert!(format!("{error:#}").contains("drops or changes the rebuild inputs"));
         next.build_inputs.get_mut(&active).unwrap().sources_archived = true;
         previous.check_successor(&next, &base)?;
+
+        // Reproducibility status transitions: unverified -> non-reproducible -> reproducible
+        // are allowed, while dropping or downgrading a verified reproducible build is rejected.
+        let mut non_repro = previous.clone();
+        non_repro.reproducibility.insert(
+            active.clone(),
+            rebuild::ReproducibilityRecord::non_reproducible(Some("embeds timestamp".into()))?,
+        );
+        let mut repro = previous.clone();
+        repro.sequence = 2;
+        repro.reproducibility.insert(
+            active.clone(),
+            rebuild::ReproducibilityRecord::reproducible(None),
+        );
+        non_repro.check_successor(&repro, &base)?;
+        let error = repro.check_successor(&next, &base).unwrap_err();
+        assert!(format!("{error:#}").contains("drops or downgrades the reproducibility status"));
+        let mut downgraded = next.clone();
+        downgraded.reproducibility.insert(
+            active.clone(),
+            rebuild::ReproducibilityRecord::non_reproducible(None)?,
+        );
+        let error = repro.check_successor(&downgraded, &base).unwrap_err();
+        assert!(format!("{error:#}").contains("drops or downgrades the reproducibility status"));
+        let witness = digest(b"witness builder");
+        let mut witnessed = next.clone();
+        witnessed.reproducibility.insert(
+            active.clone(),
+            rebuild::ReproducibilityRecord::reproducible(Some(witness)),
+        );
+        repro.check_successor(&witnessed, &base)?;
+        let mut dropped_witness = next.clone();
+        dropped_witness.sequence = 4;
+        dropped_witness.reproducibility.insert(
+            active.clone(),
+            rebuild::ReproducibilityRecord::reproducible(None),
+        );
+        let error = witnessed
+            .check_successor(&dropped_witness, &base)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("drops or downgrades the reproducibility status"));
+
         with_sources.source_archives_required = true;
         let error = with_sources.check_source_archives().unwrap_err();
         assert!(format!("{error:#}").contains(&withdrawn));

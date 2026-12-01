@@ -67,12 +67,13 @@ pub(crate) use plan::{
     plan_with_options,
 };
 pub(crate) use repo::{
-    BuildWitness, ReleaseAdvisory, ReleaseMode, TrustDraft, archive_build_sources, commit_trust,
-    draft_trust, enable_file_index, export_rebuild_inputs, fetch_build_sources, init_trust,
-    list_obsoletions, list_withdrawals, pinned_publisher, prune_withdrawals, publish_batch,
-    publish_release_with_mode, publish_witnessed_bundle_with_sources, read_attestation, release,
-    repository_publisher, resign_catalog, rotate_trust, show_trust, sign_trust, verify_rebuild,
-    widen_rollout, withdraw_package,
+    BuildWitness, ReleaseAdvisory, ReleaseMode, ReproducibilityState, TrustDraft,
+    archive_build_sources, commit_trust, draft_trust, enable_file_index, export_rebuild_inputs,
+    fetch_build_sources, init_trust, list_obsoletions, list_reproducibility, list_withdrawals,
+    mark_non_reproducible, pinned_publisher, prune_withdrawals, publish_batch,
+    publish_release_with_mode, publish_witnessed_bundle_with_sources, read_attestation,
+    record_reproducible_rebuild, release, repository_publisher, resign_catalog, rotate_trust,
+    show_trust, sign_trust, verify_rebuild, widen_rollout, withdraw_package,
 };
 pub(crate) use verify::{
     verify, verify_elf_runtime, verify_pristine, verify_quick, verify_selected,

@@ -58,6 +58,9 @@
 .B \&verify\-rebuild
 \&Compare a local build bundle with the attestation admitted by a signed catalog
 .TP
+.B \&reproducibility
+\&Inspect and update the repository's package reproducibility registry
+.TP
 .B \&export
 \&Export signed catalogs and their objects for TUF signing
 .TP
@@ -651,6 +654,99 @@
 .TP
 .B \&\-\-witness\-key <WITNESS_KEY>
 \&Verify the bundle's matching statement under a separate builder key
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo reproducibility"
+\&Inspect and update the repository's package reproducibility registry
+.PP
+.B \&cps repo reproducibility <COMMAND>
+.PP
+.B Commands
+.TP
+.B \&list
+\&List active attested packages and their reproducibility status
+.TP
+.B \&verify
+\&Verify a rebuilt bundle against the current catalog and mark its build reproducible
+.TP
+.B \&mark\-non\-reproducible
+\&Record that an attested build could not be reproduced
+.TP
+.B \&help
+\&Print this message or the help of the given subcommand(s)
+.PP
+.B Options
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo reproducibility list"
+\&List active attested packages and their reproducibility status
+.PP
+.B \&cps repo reproducibility list [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT>
+.PP
+.B Options
+.TP
+.B \&\-\-repo <REPO>
+\&Local repository to inspect
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-\-status <STATUS>
+\&Filter packages by reproducibility status [possible values: unverified, reproducible, non\-reproducible]
+.TP
+.B \&\-\-json
+\&Print JSON instead of text
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo reproducibility verify"
+\&Verify a rebuilt bundle against the current catalog and mark its build reproducible
+.PP
+.B \&cps repo reproducibility verify [OPTIONS] \-\-repo <REPO> \-\-key <KEY> \-\-bundle <BUNDLE> <PACKAGE_ID>
+.PP
+.B Arguments
+.TP
+.B \&<PACKAGE_ID>
+\&Full package ID produced by the build
+.PP
+.B Options
+.TP
+.B \&\-\-repo <REPO>
+\&Local repository to update
+.TP
+.B \&\-\-key <KEY>
+\&Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+.TP
+.B \&\-\-bundle <BUNDLE>
+\&Local rebuilt bundle matching the admitted build
+.TP
+.B \&\-\-witness\-key <WITNESS_KEY>
+\&Verify the bundle's matching statement under a separate builder key
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo reproducibility mark\-non\-reproducible"
+\&Record that an attested build could not be reproduced
+.PP
+.B \&cps repo reproducibility mark\-non\-reproducible [OPTIONS] \-\-repo <REPO> \-\-key <KEY> <PACKAGE_ID>
+.PP
+.B Arguments
+.TP
+.B \&<PACKAGE_ID>
+\&Full package ID produced by the build
+.PP
+.B Options
+.TP
+.B \&\-\-repo <REPO>
+\&Local repository to update
+.TP
+.B \&\-\-key <KEY>
+\&Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+.TP
+.B \&\-\-reason <REASON>
+\&Optional concise note explaining why the build did not reproduce
 .TP
 .B \&\-h, \-\-help
 \&Print help

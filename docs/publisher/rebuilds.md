@@ -16,6 +16,7 @@ publisher's admission policy. See
 - [Rebuilding a published package](#rebuilding-a-published-package)
 - [Archive mirrors for older pins](#archive-mirrors-for-older-pins)
 - [Verifying a rebuild](#verifying-a-rebuild)
+- [Reproducibility registry](#reproducibility-registry)
 - [Verifying builds on images and workers](#verifying-builds-on-images-and-workers)
 
 ## Archive build inputs
@@ -165,6 +166,37 @@ fetch. Pass `--include-sources` on export to include optional archived sources.
   over the same build statement and confirms the key is distinct from both the
   publisher and the original builders.
 
+## Reproducibility registry
+
+Every catalog shard tracks the reproducibility status of its attested packages:
+
+- `unverified` — published from a single signed run (`cps build --key` without
+  `--check-reproducible`), awaiting asynchronous rebuild verification.
+- `reproducible` — verified either synchronously at publish time
+  (`--check-reproducible` or `--witness`) or asynchronously from a matching
+  rebuilt bundle. Once verified, the status is monotonic and cannot be
+  downgraded in later catalogs.
+- `non-reproducible` — explicitly recorded when a package could not be
+  reproduced, with an optional concise `--reason`, without blocking publication
+  or dropping provenance.
+
+List packages by status (for example, to drive an asynchronous rebuilder queue),
+verify and record a matching rebuild, or mark a non-reproducible build:
+
+```sh
+cps repo reproducibility list --repo repo --trust-root canopa.trust.json \
+    --status unverified --json
+cps repo reproducibility verify --repo repo --key release-private.der \
+    --bundle rebuilt cps://canopa/demo/hello@1.0.0-0
+cps repo reproducibility mark-non-reproducible --repo repo --key release-private.der \
+    --reason "embeds build timestamp" cps://canopa/demo/hello@1.0.0-0
+```
+
+For multi-package builds, `verify` and `mark-non-reproducible` update every
+sibling package that shares the build's attestation in one signed catalog
+update. Pass `--witness-key` to `verify` to record the key digest of a separate
+builder that signed the matching rebuild.
+
 ## Verifying builds on images and workers
 
 Images and build workers can require builder signatures directly. Provision
@@ -174,8 +206,10 @@ builder keys must never appear in the publisher's trust root history.
 ### Configure build trust on a new image or toolchain
 
 Add a `build-trust` block inside a `publisher` block in your image or toolchain
-config (`minimum-builders` defaults to `1`), then pass it to
-`cps image create --config` (or pass `cps publisher add --build-trust FILE`):
+config (`minimum-builders` defaults to `1`; set `require-reproducible=#true` to
+require either `identical_runs == 2` or at least two trusted builder signatures),
+then pass it to `cps image create --config` (or pass
+`cps publisher add --build-trust FILE`):
 
 ```kdl
 schema-version 1 kind="image-config"
