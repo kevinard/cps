@@ -405,7 +405,7 @@ pub(crate) fn sync_mirrors(
         ensure!(
             guard.state.publishers.release_profile().is_none()
                 || guard.state.publishers.is_local(publisher),
-            "use repo sync-profile --image for an image that follows a signed profile"
+            "use repo sync-profile --root for an image that follows a signed profile"
         );
         guard.check_source(&source)?;
     }
@@ -794,6 +794,24 @@ fn url_publishers(
         .iter()
         .enumerate()
         .skip(publishers.signed_publishers().len())
+}
+
+/// The age of each TUF-cached catalog an image plans from, without contacting
+/// mirrors: seconds since its last verified refresh, or `None` when none is
+/// recorded or the clock reads earlier than it. Local repositories, which
+/// are always current, are left out.
+pub(crate) fn cached_catalog_ages(root: &Path) -> Result<Vec<(String, Option<u64>)>> {
+    let image = Image::open_query(root)?;
+    let now = unix_now();
+    let mut ages = Vec::new();
+    for publisher in image.publishers()?.as_slice() {
+        let Ok(directory) = Root::open(&publisher.repo).and_then(|repo| repo.subdir(".tuf")) else {
+            continue;
+        };
+        let age = last_refresh(&directory).and_then(|time| refresh_age(now, time));
+        ages.push((publisher.name.clone(), age));
+    }
+    Ok(ages)
 }
 
 /// Report the freshness of each URL-added publisher without contacting mirrors.

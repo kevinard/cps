@@ -3575,7 +3575,7 @@ fn install_upgrade_and_resume_offline() -> Result<()> {
 
     let upgrade = plan(&f.root, Request::Update)?;
     let summary = upgrade.summary();
-    assert!(summary.contains("Update desktop/plugin 1.0.0-0 -> 2.0.0-0"));
+    assert!(summary.contains("Update desktop/plugin 1.0.0-0 → 2.0.0-0"));
     assert!(summary.contains(&format!("Transfer {CONFIG}")));
     assert!(summary.contains(&format!("Preserve local config {CONFIG}")));
     assert_eq!(fs::read_to_string(f.root.join(COMPOSITOR))?, "compositor 1");

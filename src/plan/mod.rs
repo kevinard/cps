@@ -443,7 +443,7 @@ impl Plan {
                 |publisher| format!("cps://{publisher}/{}", change.name),
             );
             lines.push(match (&change.from, &change.to) {
-                (Some(old), Some(new)) => format!("Update {name} {old} -> {new}"),
+                (Some(old), Some(new)) => format!("Update {name} {old} → {new}"),
                 (None, Some(new)) => format!("Install {name} {new}"),
                 (Some(old), None) => format!("Remove {name} {old}"),
                 (None, None) => continue,

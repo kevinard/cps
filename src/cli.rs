@@ -821,16 +821,33 @@ impl BootLocation {
     }
 }
 
+/// Where the ESP is: an explicit path, or the running system's configuration.
+#[derive(Args)]
+struct EspLocation {
+    /// Distribution configuration that names the ESP
+    #[arg(long, default_value = system::CONFIG)]
+    config: PathBuf,
+    /// Mount point of the EFI System Partition (default: from --config)
+    #[arg(long)]
+    esp: Option<PathBuf>,
+}
+
+impl EspLocation {
+    /// The ESP, reading the configuration only when no path is given.
+    fn resolve(self) -> Result<PathBuf> {
+        match self.esp {
+            Some(esp) => Ok(esp),
+            None => Ok(System::load(&self.config)?.boot_paths().0.to_owned()),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum BootCommand {
     /// List registered boot environments and the configured default
     List {
-        /// Distribution configuration that names the ESP
-        #[arg(long, default_value = system::CONFIG)]
-        config: PathBuf,
-        /// Mount point of the EFI System Partition (default: from --config)
-        #[arg(long)]
-        esp: Option<PathBuf>,
+        #[command(flatten)]
+        location: EspLocation,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -844,12 +861,8 @@ enum BootCommand {
     },
     /// Name or rename a known-good environment without changing its boot ID
     Rename {
-        /// Distribution configuration that names the ESP
-        #[arg(long, default_value = system::CONFIG)]
-        config: PathBuf,
-        /// Mount point of the EFI System Partition (default: from --config)
-        #[arg(long)]
-        esp: Option<PathBuf>,
+        #[command(flatten)]
+        location: EspLocation,
         /// Environment name or ID
         environment: String,
         /// New name for the environment
@@ -866,12 +879,8 @@ enum BootCommand {
     },
     /// Unmount an environment's inspection mount
     Unmount {
-        /// Distribution configuration that names the ESP
-        #[arg(long, default_value = system::CONFIG)]
-        config: PathBuf,
-        /// Mount point of the EFI System Partition (default: from --config)
-        #[arg(long)]
-        esp: Option<PathBuf>,
+        #[command(flatten)]
+        location: EspLocation,
         /// Environment name or ID
         environment: String,
         /// Path where the environment was mounted
@@ -930,7 +939,7 @@ enum BootCommand {
         #[arg(long, requires = "root")]
         initrd: Option<String>,
         /// Build a snapshot-specific UKI and sign it with the host's sbctl key
-        #[arg(long, requires = "root")]
+        #[arg(long, requires = "root", conflicts_with = "uefi")]
         uki: bool,
         /// Sign a UKI and boot it directly from UEFI, with a one-shot trial
         #[arg(long, requires = "root")]
@@ -962,7 +971,7 @@ enum BootCommand {
         #[arg(short = 'n', long)]
         dry_run: bool,
         /// Environment name or ID to retire, as shown by boot list
-        id: String,
+        environment: String,
     },
     /// Remove old environments and failed trials under the boot-btrfs retention policy
     Prune {
@@ -1043,11 +1052,7 @@ struct PreparedBuildInputs<'a> {
 
 impl BuildInputs {
     fn prepare(&mut self) -> Result<PreparedBuildInputs<'_>> {
-        let from_env = |name| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
+        let from_env = env_path;
         if self.repo.is_none() && self.toolchain_config.is_none() {
             self.toolchain_config = from_env("CPS_TOOLCHAIN_CONFIG");
         }
@@ -1152,8 +1157,9 @@ enum SourceCommand {
     },
     /// Download missing sources over HTTPS and verify their pins
     Fetch {
+        /// Source cache [default: $CPS_SOURCE_CACHE]
         #[arg(long)]
-        cache: PathBuf,
+        cache: Option<PathBuf>,
         /// Prefer files from this directory before using recipe URLs
         #[arg(long)]
         from: Option<PathBuf>,
@@ -1161,8 +1167,9 @@ enum SourceCommand {
     },
     /// Verify and cache sources from a local directory
     Import {
+        /// Source cache [default: $CPS_SOURCE_CACHE]
         #[arg(long)]
-        cache: PathBuf,
+        cache: Option<PathBuf>,
         #[arg(long)]
         from: PathBuf,
         recipe: PathBuf,
@@ -1174,8 +1181,9 @@ enum SourceCommand {
         /// Pinned trust root of the publisher, which also names it
         #[arg(long)]
         trust_root: PathBuf,
+        /// Source cache [default: $CPS_SOURCE_CACHE]
         #[arg(long)]
-        cache: PathBuf,
+        cache: Option<PathBuf>,
         /// Select a historical signed catalog by SHA-256
         #[arg(long)]
         catalog: Option<String>,
@@ -1301,8 +1309,9 @@ enum RecipeCommand {
     },
     /// Fetch payloads for the toolchain pinned by a build recipe
     FetchToolchain {
+        /// Toolchain configuration [default: $CPS_TOOLCHAIN_CONFIG]
         #[arg(long)]
-        toolchain_config: PathBuf,
+        toolchain_config: Option<PathBuf>,
         /// Worker configuration whose default environment the build adds
         /// [default: $CPS_WORKER_CONFIG]
         #[arg(long)]
@@ -2221,7 +2230,7 @@ enum RepoCommand {
         #[arg(long)]
         trust_root: PathBuf,
         /// Check the signed catalog against this installed image before promotion
-        #[arg(long)]
+        #[arg(long = "root", value_name = "IMAGE")]
         image: Option<PathBuf>,
         /// Cache the catalog, manifests, and build evidence without downloading payloads
         #[arg(long)]
@@ -2239,7 +2248,7 @@ enum RepoCommand {
         #[arg(long)]
         config: PathBuf,
         /// Check the signed catalogs against this installed image before promotion
-        #[arg(long)]
+        #[arg(long = "root", value_name = "IMAGE")]
         image: Option<PathBuf>,
         /// Cache the catalogs, manifests, and build evidence without downloading payloads
         #[arg(long)]
@@ -2259,7 +2268,7 @@ enum RepoCommand {
         #[arg(long = "keep-catalog")]
         catalogs: Vec<String>,
         /// Keep payloads for this image's installed packages and current profile
-        #[arg(long = "keep-image")]
+        #[arg(long = "keep-root", value_name = "IMAGE")]
         images: Vec<PathBuf>,
         /// Keep payloads used by this saved plan
         #[arg(long = "keep-plan")]
@@ -2268,7 +2277,7 @@ enum RepoCommand {
         #[arg(long = "keep-lock")]
         locks: Vec<PathBuf>,
         /// Retain the roots registered in this installed system's boot configuration
-        #[arg(long)]
+        #[arg(long = "config", value_name = "CONFIG")]
         system_config: Option<PathBuf>,
         /// List the files that would be removed without removing them
         #[arg(short = 'n', long)]
@@ -2493,30 +2502,53 @@ fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
             diff.after.profile.as_deref().unwrap_or("—")
         );
     }
-    if diff.before.facets != diff.after.facets {
-        println!(
-            "Facet rules {:?} → {:?}",
-            diff.before.facets, diff.after.facets
-        );
+    // Rules as `name=value` pairs, or `—` when there are none.
+    fn rules<V: std::fmt::Display>(map: &BTreeMap<String, V>) -> String {
+        if map.is_empty() {
+            return "—".to_owned();
+        }
+        map.iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
-    if diff.before.package_facets != diff.after.package_facets {
-        println!(
-            "Per-package facet rules {:?} → {:?}",
-            diff.before.package_facets, diff.after.package_facets
-        );
-    }
-    if diff.before.variants != diff.after.variants {
-        println!(
-            "Variants {:?} → {:?}",
-            diff.before.variants, diff.after.variants
-        );
-    }
-    if diff.before.mediators != diff.after.mediators {
-        println!(
-            "Mediator preferences {:?} → {:?}",
-            diff.before.mediators, diff.after.mediators
-        );
-    }
+    let package_rules = |map: &crate::model::PackageFacets| {
+        let flat: BTreeMap<String, String> = map
+            .iter()
+            .flat_map(|(package, facets)| {
+                facets.iter().map(move |(facet, rule)| {
+                    let scope = if rule.with_dependencies { "+deps" } else { "" };
+                    (format!("{package}:{facet}{scope}"), rule.value.to_string())
+                })
+            })
+            .collect();
+        rules(&flat)
+    };
+    let changed = |label: &str, before: String, after: String| {
+        if before != after {
+            println!("{label} {before} → {after}");
+        }
+    };
+    changed(
+        "Facet rules",
+        rules(&diff.before.facets),
+        rules(&diff.after.facets),
+    );
+    changed(
+        "Per-package facet rules",
+        package_rules(&diff.before.package_facets),
+        package_rules(&diff.after.package_facets),
+    );
+    changed(
+        "Variants",
+        rules(&diff.before.variants),
+        rules(&diff.after.variants),
+    );
+    changed(
+        "Mediator preferences",
+        rules(&diff.before.mediators),
+        rules(&diff.after.mediators),
+    );
     if diff.packages.is_empty() {
         println!("No package changes");
     }
@@ -2648,6 +2680,21 @@ fn change_image(
     request: Request,
     flags: ChangeFlags,
 ) -> Result<()> {
+    if matches!(request, Request::Update) {
+        // An offline image never refreshes its catalogs here, so say how old
+        // they are rather than let "Nothing to do." hide a stale cache.
+        for (publisher, age) in release::cached_catalog_ages(root)? {
+            match age {
+                Some(age) => eprintln!(
+                    "Using the cached catalog of {publisher}, refreshed {} hours ago",
+                    age / 3600
+                ),
+                None => {
+                    eprintln!("Using the cached catalog of {publisher}, with no recorded refresh")
+                }
+            }
+        }
+    }
     let plan = plan_with_options(
         root,
         request,
@@ -3461,7 +3508,7 @@ fn run(command: Command) -> Result<Exit> {
                         "vendor copy unavailable"
                     };
                     println!(
-                        "{status}\t{}\t{:?}\t{:?}",
+                        "{status}\t{}\t{}\t{}",
                         update.revision, update.path, update.vendor_copy
                     );
                 }
@@ -3638,9 +3685,9 @@ fn run(command: Command) -> Result<Exit> {
                     println!("PACKAGE\tVERSION\tREASON");
                     for (name, freeze) in freezes {
                         println!(
-                            "{name}\t{}\t{:?}",
+                            "{name}\t{}\t{}",
                             freeze.version,
-                            freeze.reason.as_deref().unwrap_or("")
+                            freeze.reason.as_deref().unwrap_or("-")
                         );
                     }
                 }
@@ -4560,11 +4607,8 @@ fn select_boot_environment(
 
 fn run_boot(command: BootCommand) -> Result<Exit> {
     match command {
-        BootCommand::List { config, esp, json } => {
-            let esp = match esp {
-                Some(esp) => esp,
-                None => System::load(&config)?.boot_paths().0.to_owned(),
-            };
+        BootCommand::List { location, json } => {
+            let esp = location.resolve()?;
             let environments = list_boot_environments(&esp)?;
             if json {
                 print_json(&environments)?;
@@ -4623,15 +4667,11 @@ fn run_boot(command: BootCommand) -> Result<Exit> {
             println!("Created {name} ({id})");
         }
         BootCommand::Rename {
-            config,
-            esp,
+            location,
             environment,
             name,
         } => {
-            let esp = match esp {
-                Some(esp) => esp,
-                None => System::load(&config)?.boot_paths().0.to_owned(),
-            };
+            let esp = location.resolve()?;
             let id = rename_boot_environment(&esp, &environment, &name)?;
             println!("Named {id} {name}");
         }
@@ -4645,25 +4685,21 @@ fn run_boot(command: BootCommand) -> Result<Exit> {
             println!("Mounted {environment} read-only at {}", path.display());
         }
         BootCommand::Unmount {
-            config,
-            esp,
+            location,
             environment,
             path,
         } => {
-            let esp = match esp {
-                Some(esp) => esp,
-                None => System::load(&config)?.boot_paths().0.to_owned(),
-            };
+            let esp = location.resolve()?;
             unmount_boot_environment(&esp, &environment, &path)?;
             println!("Unmounted {}", path.display());
         }
         BootCommand::Destroy {
             location,
             dry_run,
-            id,
+            environment,
         } => {
             let (esp, volume) = location.resolve()?;
-            let id = destroy_btrfs_boot_environment(&esp, &volume, &id, dry_run)?;
+            let id = destroy_btrfs_boot_environment(&esp, &volume, &environment, dry_run)?;
             println!(
                 "{} {id}",
                 if dry_run {
@@ -4845,6 +4881,7 @@ fn run_source(command: SourceCommand) -> Result<()> {
             from,
             recipe,
         } => {
+            let cache = or_env(cache, "--cache", "CPS_SOURCE_CACHE")?;
             let count = match from {
                 Some(from) => fetch_sources_with_local(&recipe, &cache, &from)?,
                 None => fetch_sources(&recipe, &cache)?,
@@ -4856,6 +4893,7 @@ fn run_source(command: SourceCommand) -> Result<()> {
             from,
             recipe,
         } => {
+            let cache = or_env(cache, "--cache", "CPS_SOURCE_CACHE")?;
             let count = import_sources(&recipe, &cache, &from)?;
             println!("Verified {count} pinned source(s) in the cache");
         }
@@ -4866,6 +4904,7 @@ fn run_source(command: SourceCommand) -> Result<()> {
             catalog,
             package_id,
         } => {
+            let cache = or_env(cache, "--cache", "CPS_SOURCE_CACHE")?;
             let count = fetch_build_sources(
                 &repo,
                 &pinned_publisher(&trust_root)?,
@@ -5004,12 +5043,13 @@ fn run_recipe(command: RecipeCommand) -> Result<Exit> {
             worker_config,
             recipe,
         } => {
+            let toolchain_config = or_env(
+                toolchain_config,
+                "--toolchain-config",
+                "CPS_TOOLCHAIN_CONFIG",
+            )?;
             let worker = worker_config
-                .or_else(|| {
-                    std::env::var_os("CPS_WORKER_CONFIG")
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                })
+                .or_else(|| env_path("CPS_WORKER_CONFIG"))
                 .as_deref()
                 .map(read_worker_config)
                 .transpose()?
@@ -5805,6 +5845,20 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_FOUND: u8 = 3;
 const EXIT_CANCELED: u8 = 4;
 
+/// A path from a non-empty environment variable.
+fn env_path(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The path an option gives, or else the one its environment variable names.
+fn or_env(value: Option<PathBuf>, flag: &str, variable: &str) -> Result<PathBuf> {
+    value
+        .or_else(|| env_path(variable))
+        .with_context(|| format!("pass {flag} or set {variable}"))
+}
+
 /// Reject option combinations that clap's per-argument rules cannot express.
 fn check_usage(command: &Command) -> Result<(), clap::Error> {
     if let Command::Install {
@@ -6074,7 +6128,7 @@ mod tests {
             (["boot", "list"], ["esp", "config"].as_slice()),
             (
                 ["boot", "destroy"],
-                &["id", "esp", "btrfs_volume", "dry_run"],
+                &["environment", "esp", "btrfs_volume", "dry_run"],
             ),
             (
                 ["boot", "rollback"],
@@ -6134,6 +6188,25 @@ mod tests {
             "--json",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn boot_activate_takes_one_artifact_mode() {
+        with_stack(|| {
+            let activate = [
+                "boot",
+                "activate",
+                "--root",
+                "r",
+                "--btrfs-volume",
+                "v",
+                "--esp",
+                "e",
+            ];
+            let error = parse(&[&activate[..], &["--uki", "--uefi"]].concat());
+            assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+            parse(&[&activate[..], &["--uefi"]].concat()).unwrap();
+        });
     }
 
     #[test]

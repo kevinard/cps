@@ -43,7 +43,9 @@ Each command plans from cached catalogs, previews every package change,
 trigger, and path transition, and asks for confirmation before fetching or
 writing anything (`-y` confirms automatically; `-n` previews only). For
 `upgrade` to have changes to select, publish a newer version or
-[sync your mirror](mirrors.md) first.
+[sync your mirror](mirrors.md) first. `upgrade --root` prints how long ago
+each mirror cache was refreshed, so a stale cache does not look like an
+up-to-date image.
 
 Settings commands (`freeze`, `unfreeze`, `mark`, `facet set`, `variant set`,
 `mediator set`) also accept `--root`, while `config resolve`,

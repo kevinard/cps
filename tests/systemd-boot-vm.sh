@@ -758,7 +758,7 @@ fi
 if $profiled; then
     if [[ $tuf_mirrors == 1 ]]; then
         publish_vm_mirror "$fixture_publisher" repo public.trust.json 2 --retain-catalog "$base_test_catalog"
-        "$cps" repo sync-profile --config image.kdl --index-only --image base
+        "$cps" repo sync-profile --config image.kdl --index-only --root base
         cmp repo/current "mirror-cache/$fixture_publisher/current"
         publish_vm_mirror "$fixture_publisher" repo public.trust.json 3
         mirror_url=$(cat "mirrors/$fixture_publisher/url")
@@ -831,7 +831,7 @@ if $profiled; then
         cached_payload="mirror-cache/$fixture_publisher/blobs/$trial_payload"
         target="mirrors/$fixture_publisher/targets/$trial_payload.blobs-$trial_payload"
         test ! -e "$cached_payload"
-        prefetch=(repo sync-profile --config image.kdl --profile-payloads --image base)
+        prefetch=(repo sync-profile --config image.kdl --profile-payloads --root base)
         mv -- "$target" unavailable-target
         if "$cps" "${prefetch[@]}" > missing-target.log 2>&1; then
             echo 'Profile sync promoted a release with a missing payload' >&2
@@ -856,7 +856,7 @@ if $profiled; then
         timestamp=mirrors/vm-profile/metadata/timestamp.json
         mv -- "$timestamp" trial-tuf-timestamp.json
         cp -- base-tuf-timestamp.json "$timestamp"
-        if "$cps" repo sync-profile --config image.kdl --index-only --image base > tuf-replay.log 2>&1; then
+        if "$cps" repo sync-profile --config image.kdl --index-only --root base > tuf-replay.log 2>&1; then
             echo 'TUF accepted the previous primary timestamp' >&2
             exit 1
         fi
