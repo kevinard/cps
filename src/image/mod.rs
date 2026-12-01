@@ -946,7 +946,7 @@ fn initialize(
              ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
              ctime_ns INTEGER NOT NULL, mode INTEGER NOT NULL, uid INTEGER NOT NULL,
              gid INTEGER NOT NULL, elf TEXT) WITHOUT ROWID;
-         CREATE TABLE pending (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+         CREATE TABLE pending (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL, progress TEXT NOT NULL);
          CREATE TABLE history (plan TEXT PRIMARY KEY, revision INTEGER NOT NULL);
          CREATE TABLE transaction_details (plan TEXT PRIMARY KEY, data TEXT NOT NULL, sha256 TEXT NOT NULL);
          CREATE TABLE catalog_archives (publisher TEXT PRIMARY KEY, catalog BLOB NOT NULL);
@@ -1408,15 +1408,23 @@ impl Image {
         builds::read(&self.db, manifest)
     }
 
-    pub(crate) fn pending<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+    /// The pending transaction's journal and its progress, if any.
+    pub(crate) fn pending<J: DeserializeOwned, P: DeserializeOwned>(
+        &self,
+    ) -> Result<Option<(J, P)>> {
         let record = self
             .db
-            .query_row("SELECT data FROM pending WHERE id=1", [], |row| {
-                row.get::<_, String>(0)
+            .query_row("SELECT data, progress FROM pending WHERE id=1", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .optional()?;
         record
-            .map(|json| Ok(serde_json::from_str(&json)?))
+            .map(|(journal, progress)| {
+                Ok((
+                    serde_json::from_str(&journal)?,
+                    serde_json::from_str(&progress)?,
+                ))
+            })
             .transpose()
     }
 
@@ -1514,9 +1522,12 @@ impl Image {
         catalogs::verify(&self.db, state)
     }
 
+    /// Start a pending transaction: its journal, which never changes, and
+    /// its initial progress, which `update_pending` advances.
     pub(crate) fn record_pending(
         &mut self,
-        data: &impl Serialize,
+        journal: &impl Serialize,
+        progress: &impl Serialize,
         next: &State,
         receipts: &[BuildReceipt],
         repo_backed: bool,
@@ -1535,8 +1546,11 @@ impl Image {
         catalogs::verify(&tx, next)?;
         builds::save(&tx, &next.publishers, receipts)?;
         tx.execute(
-            "INSERT INTO pending VALUES (1, ?1)",
-            [serde_json::to_string(data)?],
+            "INSERT INTO pending VALUES (1, ?1, ?2)",
+            [
+                serde_json::to_string(journal)?,
+                serde_json::to_string(progress)?,
+            ],
         )?;
         Ok(tx.commit()?)
     }
@@ -1568,10 +1582,12 @@ impl Image {
         Ok(records)
     }
 
-    pub(crate) fn update_pending(&self, data: &impl Serialize) -> Result<()> {
+    /// Record the pending transaction's progress. Only the small progress
+    /// record is rewritten, never the journal.
+    pub(crate) fn update_pending(&self, progress: &impl Serialize) -> Result<()> {
         let changed = self.db.execute(
-            "UPDATE pending SET data=?1 WHERE id=1",
-            [serde_json::to_string(data)?],
+            "UPDATE pending SET progress=?1 WHERE id=1",
+            [serde_json::to_string(progress)?],
         )?;
         ensure!(changed == 1, "no pending transaction to update");
         Ok(())
