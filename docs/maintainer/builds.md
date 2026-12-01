@@ -337,7 +337,7 @@ cps source git-snapshot --git https://git.example.org/hello.git --branch main \
 cps source fetch --from snapshot/sources --cache source-cache snapshot/build.kdl
 ```
 
-Pass `--git` (`https://`, `ssh://`, or local path) plus one of `--branch`, `--tag`, or `--commit <full SHA>`. CPS writes a deterministic `snapshot/sources/git.tar`, records the ref and commit as `upstream-version` in `snapshot/manifest.kdl`, and pins both in `snapshot/build.kdl` (submodules need separate `source` pins). Valid version tags (stripping an optional lowercase `v`, like `v1.2.0` → `1.2.0`) become the package version directly; branches, commits, and other tags allocate monotonic `0.0.0-N` versions so numbered releases always sort above snapshots.
+Pass `--git` (`https://`, `ssh://`, or local path) plus one of `--branch`, `--tag`, or `--commit <full SHA>`. CPS ignores system and global Git configuration, so filters, line-ending settings, URL rewrites and credential helpers from your own config never apply. It writes a deterministic `snapshot/sources/git.tar`, records the ref and commit as `upstream-version` in `snapshot/manifest.kdl`, and pins both in `snapshot/build.kdl` (submodules need separate `source` pins). Valid version tags (stripping an optional lowercase `v`, like `v1.2.0` → `1.2.0`) become the package version directly; branches, commits, and other tags allocate monotonic `0.0.0-N` versions so numbered releases always sort above snapshots.
 
 ## Building and publishing with signed evidence
 

@@ -535,17 +535,10 @@ fn give_to_builder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`git`] for installs: no SSH, and run as the build account under root.
 fn install_git() -> Command {
     let mut command = git();
-    command
-        .env("GIT_ALLOW_PROTOCOL", "file:https")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_EXEC_PATH")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("GIT_SSL_NO_VERIFY");
+    command.env("GIT_ALLOW_PROTOCOL", "file:https");
     as_builder(&mut command);
     command
 }

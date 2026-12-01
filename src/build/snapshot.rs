@@ -117,14 +117,26 @@ pub(crate) fn prepare_git_snapshot_ref(
     Ok((manifest.id(), commit))
 }
 
+/// A `git` command isolated from the caller's configuration and environment,
+/// so the same commit always yields the same archive. System and global
+/// config could add `filter.*` drivers (`git lfs install` sets one), line-ending
+/// conversion or URL rewrites; repository variables could redirect it.
 pub(crate) fn git() -> Command {
     let mut command = Command::new("git");
     command
         .env("GIT_ALLOW_PROTOCOL", "file:https:ssh")
         .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
     for variable in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXEC_PATH",
+        "GIT_ASKPASS",
+        "GIT_SSL_NO_VERIFY",
         "GIT_DIR",
         "GIT_COMMON_DIR",
         "GIT_WORK_TREE",
@@ -210,6 +222,10 @@ pub(crate) fn archive_commit(
         .args([
             "-c",
             "core.attributesFile=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
             "-c",
             "tar.umask=0002",
             "archive",

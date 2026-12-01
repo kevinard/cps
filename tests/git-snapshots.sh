@@ -12,7 +12,9 @@ git init --quiet --initial-branch=main upstream
 git -C upstream config user.name "CPS test"
 git -C upstream config user.email "cps@example.invalid"
 printf 'first\n' > upstream/hello
-git -C upstream add hello
+# A filter only the maintainer's own Git config defines must not reach the archive.
+printf 'hello filter=private\n' > upstream/.gitattributes
+git -C upstream add hello .gitattributes
 git -C upstream commit --quiet -m first
 first=$(git -C upstream rev-parse HEAD)
 git -C upstream branch topic/snapshot
@@ -58,6 +60,11 @@ snapshot main first | grep -Fx "Prepared cps://demo/demo/snapshot@0.0.0-43 from 
 snapshot main repeat | grep -F 'snapshot@0.0.0-43'
 cmp first/build.kdl repeat/build.kdl
 cmp first/sources/git.tar repeat/sources/git.tar
+printf '[core]\n\tautocrlf = true\n[filter "private"]\n\tsmudge = sed s/first/smudged/\n' \
+    > maintainer.gitconfig
+GIT_CONFIG_GLOBAL=$work/maintainer.gitconfig GIT_CONFIG_PARAMETERS="'core.eol'='crlf'" \
+    snapshot main maintainer | grep -F 'snapshot@0.0.0-43'
+cmp first/sources/git.tar maintainer/sources/git.tar
 grep -E "upstream-version=\"?main@$first\"?( |$)" first/manifest.kdl
 test "$(tar -xOf first/sources/git.tar hello)" = first
 test "$(git get-tar-commit-id < first/sources/git.tar)" = "$first"
