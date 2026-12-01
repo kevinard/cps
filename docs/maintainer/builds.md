@@ -29,7 +29,7 @@ Run `cps build` as an unprivileged user on `x86_64` or `AArch64` Linux 5.11+ wit
 A build starts with a **recipe** (`hello.build.kdl`) pinning the toolchain and sources, and a **manifest template** (`hello.kdl`) describing the package it produces:
 
 ```kdl
-# hello.build.kdl
+// hello.build.kdl
 schema-version 1 kind="build-recipe"
 build architecture="x86_64" epoch=1700000000 {
     toolchain solver="sat-v2" {
@@ -47,7 +47,7 @@ build architecture="x86_64" epoch=1700000000 {
 ```
 
 ```kdl
-# hello.kdl
+// hello.kdl
 schema-version 1 kind="package-manifest"
 package "demo/hello" publisher="canopa" summary="Print a greeting" license="MIT" {
     collect "usr/bin/*"
@@ -97,7 +97,7 @@ sandbox {
 | --- | --- |
 | `socket:inet`, `socket:inet6` | IPv4 or IPv6 sockets (loopback only). |
 | `socket:netlink-route` | Route netlink sockets (for `getifaddrs()`). |
-| `syscall:NAME` | Specific restricted syscalls (such as `ptrace`, `bpf`, `userfaultfd`, `io_uring_*`, `keyctl`; see [`cps-build(1)`](../reference/man/cps-build.1)). |
+| `syscall:NAME` | One of `bpf`, `perf_event_open`, `userfaultfd`, `add_key`, `keyctl`, `request_key`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `io_uring_setup`, `io_uring_enter`, or `io_uring_register`. |
 | `user-namespaces` | Creating nested user namespaces for sandboxing test suites. |
 
 ## Collecting installed files
@@ -105,7 +105,7 @@ sandbox {
 Let upstream install into `$DESTDIR` normally (`make DESTDIR="$DESTDIR" install`) and match the outputs with `collect` patterns in your template:
 
 ```kdl
-# sqlite.build.kdl (inside build { ... })
+// sqlite.build.kdl (inside build { ... })
 version "3.54.1-1" upstream-version="3.54.1"
 manifest "sqlite.kdl" sha256="<template SHA-256>"
 discard "usr/lib/*.la"
@@ -122,7 +122,7 @@ make && make DESTDIR="$DESTDIR" install
 ```
 
 ```kdl
-# sqlite.kdl
+// sqlite.kdl
 schema-version 1 kind="package-manifest"
 package "system/sqlite" publisher="canopa" summary="SQL database engine library" license="blessing" homepage="https://www.sqlite.org/" {
     require "system/elf-runtime"
@@ -163,7 +163,7 @@ Putting `version` in the recipe keeps upgrades clean: templates omit `version` a
 CPS has no subpackages. When one upstream build produces outputs that should be installed separately or carry different dependencies (like a shared library and its CLI tools), list multiple `manifest` templates in one recipe; clients see ordinary, independent packages. Keep optional files that add no dependencies inside one package as a [facet](manifests.md#choosing-between-a-facet-a-package-and-a-variant).
 
 ```kdl
-# liblz.kdl
+// liblz.kdl
 schema-version 1 kind="package-manifest"
 package "library/liblz" publisher="canopa" summary="LZ compression library" license="BSD-3-Clause" {
     collect "usr/lib/liblz.so*"
@@ -171,7 +171,7 @@ package "library/liblz" publisher="canopa" summary="LZ compression library" lice
     collect "usr/lib/pkgconfig/*"
 }
 
-# lz.kdl
+// lz.kdl
 schema-version 1 kind="package-manifest"
 package "apps/lz" publisher="canopa" summary="LZ compression tools" license="BSD-3-Clause" {
     require "library/liblz" version="={version}"
@@ -237,7 +237,7 @@ Without `--workspace DIR` (which bind-mounts `DIR` read-write at `/build/workspa
 When your compiler and base dependencies live in separate signed catalogs, pin each publisher in `toolchain` (unqualified `package` requests resolve from the first pinned publisher offering that name; publisher-qualified requests pick one publisher) and map them in a worker `toolchain.kdl` (relative paths resolve against the config file):
 
 ```kdl
-# In your recipe
+// In your recipe
 toolchain solver="sat-v2" {
     publisher "canopa" catalog-sha256="<catalog SHA-256>" key-sha256="<trust root SHA-256>"
     publisher "tools" catalog-sha256="<catalog SHA-256>" key-sha256="<trust root SHA-256>"
@@ -247,7 +247,7 @@ toolchain solver="sat-v2" {
 ```
 
 ```kdl
-# toolchain.kdl
+// toolchain.kdl
 schema-version 1 kind="toolchain-config"
 publisher "canopa" { repository "cache/canopa"; trust-root "keys/canopa.trust.json" }
 publisher "tools" { repository "cache/tools"; trust-root "keys/tools.trust.json" }
@@ -276,7 +276,7 @@ toolchain solver="sat-v2" {
 ## The build environment
 
 A toolchain root needs more than tools to run a build script: account files,
-a hosts file, or [environment defaults](#recipe-structure). Those files
+a hosts file, or [environment defaults](#build-script-environment-and-sandbox). Those files
 belong to the distribution's build setup, not to any tool, and a system
 that installs the tools must not receive them. An `environment` node in the
 toolchain block names the package that provides them:
@@ -353,7 +353,7 @@ cps publish bundle --repo repo --key private.der --builder-key builder-public.de
 
 `--key` signs an attestation from a single sandbox build by default (`identical_runs = 1`), leaving reproducibility to be verified asynchronously via [`cps repo reproducibility`](../publisher/rebuilds.md#reproducibility-registry). Pass `--check-reproducible` alongside `--key` to run two fresh sandboxes with different job counts synchronously (`identical_runs = 2`) and mark the published package reproducible immediately. `--key` accepts `PATH`, `file:PATH`, or `command:DESCRIPTOR` for an [external signer](../publisher/mirrors.md#external-signer-protocol) (`CPS_SIGNER_CONTEXT=attestation`). The bundle contains `build.kdl` (effective recipe), `templates/`, `manifests/NAME.kdl` (expanded manifests), `proto/` (payloads), and `attestation.json`.
 
-The attestation is an [in-toto statement](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md) in a strict canonical [DSSE envelope](../publisher/publishing.md#signed-catalog-format) (`predicateType` `urn:canopa:cps:published-build-provenance:v1`) covering every produced package, binding recipe and source digests, pinned catalogs and keys, resolved toolchain manifests, omitted bootstrap requests, payload digests, and each published manifest. `cps publish bundle` verifies the attestation, confirms each expanded manifest derives cleanly from its pinned template, and streams payloads into the repository.
+The attestation is an [in-toto statement](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md) in a strict canonical [DSSE envelope](../reference/formats.md#signed-envelopes) (`predicateType` `urn:canopa:cps:published-build-provenance:v1`) covering every produced package, binding recipe and source digests, pinned catalogs and keys, resolved toolchain manifests, omitted bootstrap requests, payload digests, and each published manifest. `cps publish bundle` verifies the attestation, confirms each expanded manifest derives cleanly from its pinned template, and streams payloads into the repository.
 
 > **Tip:** Keep the worker key separate from the repository signing key, and provision the worker public key and reviewed recipe digest independently on the publisher ([publishing policy](../publisher/publishing.md#publishing-policy)).
 

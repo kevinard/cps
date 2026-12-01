@@ -28,6 +28,7 @@ nothing matches.
 | `recipe order` | An array of recipes, each with its packages and the recipes it follows |
 | `recipe rebuilds` | The changed packages, the packages to rebuild, and their recipes |
 | `repo withdrawals`, `repo obsoletions` | The current catalog's withdrawn package IDs with their manifest digests, or its obsoleted package IDs |
+| `repo reproducibility list` | An array of active attested packages: `package`, `status` (`unverified`, `reproducible`, or `non-reproducible`), `attestation`, and optional `witness_key` or `reason` |
 
 Field names are lowercase with underscores. A field without a value is
 either omitted or `null`, as each command does consistently; read both as

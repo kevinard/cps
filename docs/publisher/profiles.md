@@ -139,11 +139,12 @@ upgrading from a baseline without a signed profile, you can set
 > withdrawals, attestations, and trust root history; primary mirror sync rejects
 > successors that break companion lineage.
 
-Adding `build-trust` inside a companion publisher signs those builder keys and
-threshold into the primary catalog and enforces version 1 build provenance on
-companion packages both at publication time and on following images (offline
-audits via `cps publisher audit-builds`). Later catalogs may rotate those keys
-but must keep a builder policy for that companion.
+Adding `build-trust` inside a companion publisher signs those builder keys,
+threshold, and optional `require-reproducible=#true` gate into the primary
+catalog and enforces version 1 build provenance on companion packages both at
+publication time and on following images (offline audits via
+`cps publisher audit-builds`). Later catalogs may rotate those keys but must
+keep a builder policy for that companion.
 
 > **Warning:** Companion builder keys must be separate from every key in both
 > the primary and companion publishers' trust root histories.

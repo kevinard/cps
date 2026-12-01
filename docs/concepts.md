@@ -173,7 +173,9 @@ package under `debug.symbols`.
 
 Builds output a **bundle** (effective recipe, expanded manifests, payloads) and
 an optional worker-signed in-toto DSSE **attestation** binding inputs to
-outputs.
+outputs. Single-run signed builds can publish immediately and be verified
+reproducible asynchronously in the catalog's reproducibility registry, or proved
+synchronously with `--check-reproducible`.
 
 See [Build from pinned sources](maintainer/builds.md),
 [Plan builds across recipes](maintainer/orchestration.md), and

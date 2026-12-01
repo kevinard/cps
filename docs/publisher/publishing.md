@@ -46,10 +46,9 @@ authenticate downloads and freshness.
 
 Every signing option accepts either a key file or an
 [external signer](mirrors.md#external-signer-protocol), so any key can live in a
-PKCS#11 token, HSM, or cloud KMS. See also
-[Building and publishing with signed evidence](../maintainer/builds.md#building-and-publishing-with-signed-evidence),
-[Release keys and external signers](mirrors.md#release-keys-and-external-signers),
-and [Refreshing metadata without the targets key](mirrors.md#refreshing-metadata-without-the-targets-key).
+PKCS#11 token, HSM, or cloud KMS (see
+[signed evidence](../maintainer/builds.md#building-and-publishing-with-signed-evidence)
+and [release keys](mirrors.md#release-keys-and-external-signers)).
 
 ## Create the trust root
 
@@ -109,13 +108,11 @@ cps publish manifests --repo repo --proto proto --key private.der manifests/*.kd
 ```
 
 CPS validates every manifest, stores payloads and updated shards, and advances
-`repo/current` only if the whole batch succeeds. It rejects any action under
+`repo/current` only if the whole batch succeeds, rejecting any action under
 `var` ([packages never ship `var`](../maintainer/manifests.md#packages-never-ship-var-declare-it-with-tmpfilesd-and-sysusersd))
-or `usr/lib/sysimage/cps`.
-
-> **Note:** For a protected repository, install your
-> [publishing policy](#publishing-policy) before the very first publication. To
-> serve packages over HTTPS, [export and sign a mirror](mirrors.md).
+or `usr/lib/sysimage/cps`. For a protected repository, install your
+[publishing policy](#publishing-policy) before the first publication; to serve
+packages over HTTPS, [export and sign a mirror](mirrors.md).
 
 ### Build and publish a kernel livepatch
 
@@ -197,28 +194,27 @@ publisher "canopa" verify-toolchains=#true minimum-builders=2 {
 ```
 
 Once active, the repository accepts packages only through `cps publish bundle`
-and `cps publish release`, and signs the protection flags into the catalog so
-later publications fail if `publish-policy.kdl` is missing or weakened.
+and `cps publish release`, and signs catalog-level protection flags
+(`attestations_required`, `toolchains_verified`, `source_archives_required`, and
+`profiles_required`) into the catalog so later publications fail if
+`publish-policy.kdl` is missing or weakens them.
 
-- **Approvals and ELF checks:** Approve each package version separately (a
-  [multi-package recipe](../maintainer/builds.md#building-several-packages-from-one-recipe)
-  needs an `approve` entry with the same digest for each package it produces).
-  Publication re-derives
-  [generated shared-library dependencies](../maintainer/manifests.md#generated-shared-library-dependencies)
+- **Approvals and ELF checks:** Approve each package version separately (each
+  output of a [multi-package recipe](../maintainer/builds.md#building-several-packages-from-one-recipe)
+  gets an `approve` entry with the same digest). Publication re-derives
+  [ELF library dependencies](../maintainer/manifests.md#generated-shared-library-dependencies)
   (`cap/elf/...`) from stored payloads and requires an identical attested
   manifest digest. Keep bootstrap packages in a separate toolchain repository.
 - **Offline toolchain verification (`verify-toolchains=#true`):** Requires
-  `toolchain-config` on every approval. At publication time, CPS resolves
-  requested tools and transitive dependencies offline from local catalogs and
-  compares them against the signed build statement without installing tools or
-  fetching payloads.
+  `toolchain-config` on every approval and checks resolved tools and transitive
+  dependencies offline against the signed statement without fetching payloads.
 - **Reproducibility gate (`require-reproducible=#true`, default `#false`):**
-  By default, single-run signed builds publish immediately with full provenance
-  and archived inputs, starting as `unverified` in the repository's
-  [reproducibility registry](rebuilds.md#reproducibility-registry). Enable
-  `require-reproducible=#true` to require synchronous reproducibility proof at
-  publish time (either `--check-reproducible` or at least two distinct builder
-  signatures via `--witness`).
+  Single-run signed builds publish immediately by default and start as
+  `unverified` in the [reproducibility registry](rebuilds.md#reproducibility-registry).
+  Set `require-reproducible=#true` to require synchronous proof at publish time
+  (`--check-reproducible` or at least two distinct builder signatures via
+  `--witness`). Unlike the catalog protection flags above, this gate is checked
+  locally from `publish-policy.kdl` rather than locked into the catalog root.
 - **Multiple independent builders (`minimum-builders=N`, default `1`, max `16`):**
   Build the same pinned recipe on separate workers and pass extra signed
   statements with `--witness`:
@@ -333,15 +329,12 @@ cps repo resign --repo repo \
 
 ### Recover from a compromised key
 
-**Compromised catalog key:**
-
-1. Have root key holders sign a new trust root removing the compromised key and
-   adding its replacement.
-2. Run `cps repo resign` with the new catalog keys, update
-   `CPS_RELEASE_SIGNING_KEY`, and deploy the mirror.
-3. Update client bootstrap material with the newest trust root (mirror URL
-   discovery serves it as `trust-root.json`). Clients that already accepted an
-   attacker-signed catalog must be reprovisioned.
+**Compromised catalog key:** Have root key holders sign a new trust root
+replacing the compromised key, run `cps repo resign` with the new catalog keys,
+update `CPS_RELEASE_SIGNING_KEY`, deploy the mirror, and refresh client
+bootstrap material (mirror discovery serves the newest version as
+`trust-root.json`). Reprovision any client that already accepted an
+attacker-signed catalog.
 
 **Compromised or lost root key:** If you still hold a root threshold, rotate
 immediately to fresh root keys.
@@ -352,22 +345,20 @@ immediately to fresh root keys.
 ## Withdrawing, obsoleting, and renaming packages
 
 - **Withdraw a single version:** Run `cps repo withdraw --repo repo --key private.der cps://canopa/demo/hello@1.0.0-0`
-  (or add a `withdraw` action to `publish-release.kdl`) and deploy the mirror.
-  The signed withdrawal permanently blocks reusing that package ID while keeping
-  existing installs and pinned plans working. Inspect with
-  `cps repo withdrawals --repo repo --trust-root repo/trust/1.json`.
+  (or add `withdraw` to `publish-release.kdl`) and deploy. The signed withdrawal
+  permanently blocks reusing that package ID while keeping existing installs and
+  pinned plans working (`cps repo withdrawals` inspects active withdrawals).
 - **Obsolete a package name:** Add `obsolete "cps://canopa/library/retired@2.0.0-0"`
   (cutoff newer than all published versions) to `publish-release.kdl`. CPS
-  withdraws active versions, prevents selecting versions at or below the cutoff,
-  and removes the package on upgrade when dependencies allow. Inspect with
-  `cps repo obsoletions`.
+  withdraws active versions, blocks versions at or below the cutoff, and removes
+  the package on upgrade when dependencies allow (`cps repo obsoletions`).
 - **Prune withdrawal history:** Bound catalog growth with
   `cps repo prune-withdrawals --repo repo --key private.der --base "$catalog_sha256" --through 120`.
-  Pruned withdrawals become compact `retired` records (keeping manifest digests
-  and blocking republishing, while dropping build evidence; profile-referenced
-  withdrawals and historical catalogs remain intact).
-- **Rename a package within a publisher:** Publish the successor package first
-  (or in the same release), update dependents, and add
+  Pruned withdrawals become compact `retired` records (blocking republishing
+  while dropping build evidence; profile-referenced withdrawals and historical
+  catalogs stay intact).
+- **Rename a package within a publisher:** Publish the successor first (or in
+  the same release), update dependents, and add
   `rename "cps://canopa/apps/old-editor@2.0.0-0" to="apps/editor"` to
   `publish-release.kdl`. `cps upgrade` swaps the old package for the successor
   in one transaction, preserving install intent (blocked if frozen or satisfied

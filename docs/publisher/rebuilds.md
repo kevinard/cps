@@ -194,8 +194,10 @@ cps repo reproducibility mark-non-reproducible --repo repo --key release-private
 
 For multi-package builds, `verify` and `mark-non-reproducible` update every
 sibling package that shares the build's attestation in one signed catalog
-update. Pass `--witness-key` to `verify` to record the key digest of a separate
-builder that signed the matching rebuild.
+update. `verify` can also promote a `non-reproducible` build once reproduced,
+and accepts `--witness-key` to record the key digest of a separate builder that
+signed the matching rebuild (including adding a witness to a `reproducible`
+record that had none).
 
 ## Verifying builds on images and workers
 

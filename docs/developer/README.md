@@ -93,7 +93,7 @@ sit behind `cfg(test)` so dead-code checks stay strict.
 | Live system commands and systemd integration | [`src/system.rs`](../../src/system.rs), [`src/systemd.rs`](../../src/systemd.rs) |
 | Publishing, shards, keys, external signers, trust roots | [`src/repo.rs`](../../src/repo.rs), [`src/repo/shards.rs`](../../src/repo/shards.rs), [`src/repo/keys.rs`](../../src/repo/keys.rs) |
 | Mirror export, TUF signing/refresh, sync, deltas, profiles | [`src/repo/release.rs`](../../src/repo/release.rs), [`src/repo/release/`](../../src/repo/release), [`src/repo/profiles.rs`](../../src/repo/profiles.rs) |
-| Rebuild inputs, source archives, Git snapshots, attestations | [`src/repo/rebuild.rs`](../../src/repo/rebuild.rs), [`src/repo/source_archive.rs`](../../src/repo/source_archive.rs), [`src/repo/git_snapshots.rs`](../../src/repo/git_snapshots.rs), [`src/attestation.rs`](../../src/attestation.rs) |
+| Rebuild inputs, reproducibility registry, source archives, Git snapshots, attestations | [`src/repo/rebuild.rs`](../../src/repo/rebuild.rs), [`src/repo/source_archive.rs`](../../src/repo/source_archive.rs), [`src/repo/git_snapshots.rs`](../../src/repo/git_snapshots.rs), [`src/attestation.rs`](../../src/attestation.rs) |
 | Pinned builds, sandboxing, debug info, Git installs, orchestration | [`src/build/`](../../src/build), [`src/debug.rs`](../../src/debug.rs), [`src/git_install.rs`](../../src/git_install.rs), [`src/orchestrate.rs`](../../src/orchestrate.rs) |
 | Boot environments, Btrfs images, `systemd-boot`, UEFI, UKIs | [`src/boot/`](../../src/boot), [`src/boot/systemd_boot.rs`](../../src/boot/systemd_boot.rs) |
 | Kernel livepatches and Kexec Handover (KHO/LUO) | [`src/kernel/`](../../src/kernel) |
