@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_lc_rs::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -3495,13 +3495,6 @@ fn rejects_development_journals_and_verifies_completed_transactions() -> Result<
 
 #[test]
 fn install_upgrade_and_resume_offline() -> Result<()> {
-    if let (Some(root), Some(saved)) = (
-        std::env::var_os("CPS_TEST_IMAGE"),
-        std::env::var_os("CPS_TEST_PLAN"),
-    ) {
-        return interrupt_apply_worker(Path::new(&root), Path::new(&saved));
-    }
-
     let f = Fixture::new()?;
     f.package(
         "library/libdisplay",
@@ -4204,12 +4197,7 @@ fn interrupt_apply_at(root: &Path, saved: &Path, plan: &Plan, path: &str) -> Res
 /// `CPS_TEST_NO_EXCHANGE` makes transitions use the fallback without
 /// RENAME_EXCHANGE.
 fn interrupt_worker(root: &Path, saved: &Path, env: &[(&str, &str)]) -> Result<()> {
-    let worker = Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "tests::install_upgrade_and_resume_offline",
-            "--nocapture",
-        ])
+    let worker = crash_worker_command()?
         .env("CPS_TEST_IMAGE", root)
         .env("CPS_TEST_PLAN", saved)
         .envs(env.iter().copied())
@@ -4221,6 +4209,24 @@ fn interrupt_worker(root: &Path, saved: &Path, env: &[(&str, &str)]) -> Result<(
         String::from_utf8_lossy(&worker.stderr)
     );
     Ok(())
+}
+
+/// The test binary running only [`crash_worker`].
+pub(crate) fn crash_worker_command() -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["--exact", "tests::crash_worker", "--ignored", "--nocapture"]);
+    Ok(command)
+}
+
+/// The worker process of the crash tests, which run it through
+/// [`crash_worker_command`] with the image in `CPS_TEST_IMAGE` and the saved
+/// plan in `CPS_TEST_PLAN`. It is ignored, so a normal test run skips it.
+#[test]
+#[ignore = "crash tests run it in a worker process"]
+fn crash_worker() -> Result<()> {
+    let root = std::env::var_os("CPS_TEST_IMAGE").context("CPS_TEST_IMAGE is not set")?;
+    let saved = std::env::var_os("CPS_TEST_PLAN").context("CPS_TEST_PLAN is not set")?;
+    interrupt_apply_worker(Path::new(&root), Path::new(&saved))
 }
 
 fn interrupt_apply_worker(root: &Path, saved: &Path) -> Result<()> {
@@ -4679,7 +4685,7 @@ mod freezes;
 mod live_only;
 mod modes;
 mod records;
-mod triggers;
+pub(crate) mod triggers;
 
 #[test]
 fn compares_independent_committed_roots_without_the_repository() -> Result<()> {

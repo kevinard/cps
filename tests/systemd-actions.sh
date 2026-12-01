@@ -7,7 +7,7 @@ cps=${CPS_BIN:-$project/target/debug/cps}
 for command in openssl systemd-sysusers systemd-tmpfiles systemctl; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
 done
-work=$(mktemp -d /tmp/cps-systemd-actions.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/cps-systemd-actions.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd -- "$work"
 

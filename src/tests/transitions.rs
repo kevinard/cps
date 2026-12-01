@@ -573,12 +573,7 @@ fn abort_restores_the_committed_revision_from_any_interruption() -> Result<()> {
         interrupt_apply_at(&f.root, &saved, &update, last)?;
         let saved = f._dir.path().join("abort.json");
         fs::write(&saved, serde_json::to_vec(&update)?)?;
-        let worker = Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "tests::install_upgrade_and_resume_offline",
-                "--nocapture",
-            ])
+        let worker = crash_worker_command()?
             .env("CPS_TEST_IMAGE", &f.root)
             .env("CPS_TEST_PLAN", &saved)
             .env("CPS_TEST_AFTER_PATH", path)

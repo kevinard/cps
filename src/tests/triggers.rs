@@ -488,13 +488,18 @@ pub(super) fn runtime(f: &Fixture, executables: &[&str]) -> Result<String> {
     Ok(actions)
 }
 
-/// Whether this host can run trigger handlers under Bubblewrap.
-pub(super) fn sandbox_available() -> bool {
+/// Whether this host can run trigger handlers under Bubblewrap. CI, which
+/// sets `CPS_TEST_REQUIRE_SANDBOX`, fails instead of skipping.
+pub(crate) fn sandbox_available() -> bool {
     let available = Command::new("/usr/bin/bwrap")
         .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
         .output()
         .is_ok_and(|output| output.status.success());
     if !available {
+        assert!(
+            std::env::var_os("CPS_TEST_REQUIRE_SANDBOX").is_none(),
+            "trigger handlers need a working /usr/bin/bwrap, which CPS_TEST_REQUIRE_SANDBOX requires"
+        );
         eprintln!("Skipping: trigger handlers need a working /usr/bin/bwrap");
     }
     available

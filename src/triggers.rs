@@ -1604,11 +1604,7 @@ mod tests {
     #[test]
     fn handlers_cannot_reach_other_services_create_namespaces_or_mount() -> Result<()> {
         let python = Path::new("/usr/bin/python3");
-        let usable = python.is_file()
-            && Command::new(BWRAP)
-                .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
-                .output()
-                .is_ok_and(|output| output.status.success());
+        let usable = python.is_file() && crate::tests::triggers::sandbox_available();
         if !usable {
             eprintln!(
                 "Skipping: this test needs a working {BWRAP} and {}",
