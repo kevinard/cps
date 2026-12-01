@@ -50,7 +50,7 @@ Because accounts are created before `tmpfiles`, a rule like `d /srv/example 0750
 
 ### `tmpfiles.d` rules and `/var`
 
-To keep transactions safe and reversible, CPS only allows `tmpfiles.d` rules that create missing paths: `d`, `f`, `L`, and `C` (with unquoted paths starting with `/` or standard systemd directory specifiers like `%S` or `%L`; publication rejects other rule types). See [`systemd-tmpfiles(5)`](https://www.freedesktop.org/software/systemd/man/latest/systemd-tmpfiles.html).
+To keep transactions safe and reversible, CPS only allows `tmpfiles.d` rules that create missing paths: `d`, `f`, `L`, and `C`. So that CPS knows exactly where each rule writes, fields are unquoted and unescaped, and paths are absolute. The only specifier a path may use is a leading directory specifier such as `%S` or `%L`, which CPS expands. `L` targets and `C` sources use no specifiers, and a `C` source is absolute. Publication rejects anything else, and CPS runs `systemd-tmpfiles` on its expanded copy of each rule. See [`systemd-tmpfiles(5)`](https://www.freedesktop.org/software/systemd/man/latest/systemd-tmpfiles.html).
 
 Because [packages never ship `/var`](manifests.md#packages-never-ship-var-declare-it-with-tmpfilesd-and-sysusersd), how `tmpfiles` rules run depends on the target:
 
