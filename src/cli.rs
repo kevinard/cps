@@ -5747,8 +5747,29 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_FOUND: u8 = 3;
 const EXIT_CANCELED: u8 = 4;
 
+/// Reject option combinations that clap's per-argument rules cannot express.
+fn check_usage(command: &Command) -> Result<(), clap::Error> {
+    if let Command::Install {
+        change,
+        git: Some(_),
+        ..
+    } = command
+        && change.dry_run
+        && change.save_plan.is_some()
+    {
+        // A dry run never builds the commit, so there is no plan to save.
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--save-plan needs a built Git commit, so it cannot be combined with --git and --dry-run",
+        ));
+    }
+    Ok(())
+}
+
 pub fn main() -> ExitCode {
-    let command = match Cli::from_arg_matches(&cli().get_matches()) {
+    let parsed = Cli::from_arg_matches(&cli().get_matches())
+        .and_then(|cli| check_usage(&cli.command).map(|()| cli));
+    let command = match parsed {
         Ok(cli) => cli.command,
         Err(error) => {
             // Help and version output is not a usage error.
@@ -5793,7 +5814,8 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> Result<(), clap::Error> {
-        Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied())).map(drop)
+        let cli = Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied()))?;
+        super::check_usage(&cli.command)
     }
 
     #[test]
@@ -6054,6 +6076,17 @@ mod tests {
             "--json",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn a_git_dry_run_cannot_save_a_plan() {
+        with_stack(|| {
+            let git = ["--git", "u", "--commit", "c"];
+            let error = parse(&[&["install", "-n", "--save-plan", "p"], &git[..]].concat());
+            assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+            parse(&[&["install", "-n"], &git[..]].concat()).unwrap();
+            parse(&[&["install", "--save-plan", "p"], &git[..]].concat()).unwrap();
+        });
     }
 
     #[test]
