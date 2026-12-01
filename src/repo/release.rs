@@ -2186,21 +2186,8 @@ fn export_targets(
         }
     }
     if include_sources {
-        for inputs in release
-            .build_inputs
-            .values()
-            .filter(|inputs| inputs.sources_archived)
-        {
-            for pin in source_archive::archived_pins(repo, inputs)? {
-                export_object(
-                    &root,
-                    stage.path(),
-                    source_archive::OBJECTS,
-                    &pin.sha256,
-                    pin.size,
-                    Some(pin.size),
-                )?;
-            }
+        for object in source_objects(repo, &release)? {
+            export_object(&root, stage.path(), &object)?;
         }
     }
     if !retained.is_empty() {
@@ -2252,50 +2239,105 @@ pub(crate) fn export_mirror_list(output: &Path, list: &Path) -> Result<()> {
     write_atomic(&output.join(SIGNED_MIRRORS_TARGET), &bytes, true)
 }
 
-fn export_catalog(
-    root: &Root,
-    output: &Path,
+/// One object a signed catalog reaches: its object directory, digest, size
+/// limit, and exact length where the catalog signs one.
+struct Reachable {
+    kind: &'static str,
+    hash: String,
+    limit: u64,
+    length: Option<u64>,
+}
+
+impl Reachable {
+    fn new(kind: &'static str, hash: &str, limit: u64) -> Self {
+        Self {
+            kind,
+            hash: hash.to_owned(),
+            limit,
+            length: None,
+        }
+    }
+
+    fn exact(kind: &'static str, hash: &str, length: u64) -> Self {
+        Self {
+            kind,
+            hash: hash.to_owned(),
+            limit: length,
+            length: Some(length),
+        }
+    }
+
+    fn name(&self) -> String {
+        format!("{}/{}", self.kind, self.hash)
+    }
+}
+
+/// Every object `release` reaches except payloads and archived sources.
+/// Payloads go into `blobs`, shared across catalogs, because export
+/// compresses them separately.
+fn catalog_objects(
     release: &Snapshot,
     blobs: &mut BTreeMap<String, u64>,
-) -> Result<()> {
-    export_object(
-        root,
-        output,
+) -> Result<Vec<Reachable>> {
+    let mut objects = vec![Reachable::new(
         "catalogs",
         &release.sha256,
         CATALOG_ROOT_LIMIT,
-        None,
-    )?;
+    )];
     for (kind, hash, limit) in &release.metadata {
-        export_object(root, output, kind, hash, *limit, None)?;
+        objects.push(Reachable::new(kind, hash, *limit));
     }
     for package in &release.packages {
-        export_object(
-            root,
-            output,
-            "manifests",
-            &package.sha256,
-            MANIFEST_LIMIT,
-            None,
-        )?;
+        objects.push(Reachable::new("manifests", &package.sha256, MANIFEST_LIMIT));
     }
     for (hash, length) in release_blobs(&release.packages)? {
         let saved = blobs.entry(hash.to_owned()).or_insert(length);
         ensure!(*saved == length, "conflicting payload lengths for {hash}");
     }
     for hash in release.builds.attestations.values() {
-        export_object(root, output, "attestations", hash, ATTESTATION_LIMIT, None)?;
+        objects.push(Reachable::new("attestations", hash, ATTESTATION_LIMIT));
     }
     for inputs in release.build_inputs.values() {
         for (hash, limit) in inputs.objects() {
-            export_object(root, output, rebuild::OBJECTS, hash, limit, None)?;
+            objects.push(Reachable::new(rebuild::OBJECTS, hash, limit));
         }
+    }
+    Ok(objects)
+}
+
+/// The source files a catalog says it archives for its builds.
+fn source_objects(repo: &Path, release: &Snapshot) -> Result<Vec<Reachable>> {
+    let mut objects = Vec::new();
+    for inputs in release
+        .build_inputs
+        .values()
+        .filter(|inputs| inputs.sources_archived)
+    {
+        for pin in source_archive::archived_pins(repo, inputs)? {
+            objects.push(Reachable::exact(
+                source_archive::OBJECTS,
+                &pin.sha256,
+                pin.size,
+            ));
+        }
+    }
+    Ok(objects)
+}
+
+fn export_catalog(
+    root: &Root,
+    output: &Path,
+    release: &Snapshot,
+    blobs: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    for object in catalog_objects(release, blobs)? {
+        export_object(root, output, &object)?;
     }
     Ok(())
 }
 
 fn export_payload(root: &Root, output: &Path, hash: &str, length: u64) -> Result<()> {
-    export_object(root, output, "blobs", hash, length, Some(length))?;
+    export_object(root, output, &Reachable::exact("blobs", hash, length))?;
     let raw_path = output.join(format!("blobs-{hash}"));
     let compressed_path = output.join(compressed_payload_name(hash));
     let compressed = OpenOptions::new()
@@ -2316,20 +2358,13 @@ fn export_payload(root: &Root, output: &Path, hash: &str, length: u64) -> Result
     Ok(())
 }
 
-fn export_object(
-    root: &Root,
-    output: &Path,
-    kind: &str,
-    hash: &str,
-    limit: u64,
-    length: Option<u64>,
-) -> Result<()> {
-    let name = format!("{kind}/{hash}");
-    let destination = output.join(format!("{kind}-{hash}"));
+fn export_object(root: &Root, output: &Path, object: &Reachable) -> Result<()> {
+    let name = object.name();
+    let destination = output.join(format!("{}-{}", object.kind, object.hash));
     if path_present(&destination)? {
         let size = std::fs::metadata(destination)?.len();
         ensure!(
-            size <= limit && length.is_none_or(|length| size == length),
+            size <= object.limit && object.length.is_none_or(|length| size == length),
             "conflicting object length for {name}"
         );
         return Ok(());
@@ -2340,16 +2375,73 @@ fn export_object(
         .write(true)
         .read(true)
         .open(destination)?;
-    let copied = std::io::copy(&mut source.take(limit.saturating_add(1)), &mut dest)?;
+    let copied = std::io::copy(&mut source.take(object.limit.saturating_add(1)), &mut dest)?;
     dest.rewind()?;
     ensure!(
-        copied <= limit
-            && length.is_none_or(|length| copied == length)
-            && digest_reader(&mut dest)? == hash,
+        copied <= object.limit
+            && object.length.is_none_or(|length| copied == length)
+            && digest_reader(&mut dest)? == object.hash,
         "corrupt object {name}"
     );
     dest.sync_all()?;
     Ok(())
+}
+
+/// What `verify_objects` checked.
+#[derive(Debug)]
+pub(crate) struct ObjectCheck {
+    pub(crate) catalog: String,
+    pub(crate) objects: usize,
+    pub(crate) rebuild_inputs: usize,
+}
+
+/// Check that every object the current catalog, or the pinned one, reaches is
+/// present and intact, including payloads and archived sources, and that each
+/// archived set of rebuild inputs authenticates against its attestation.
+pub(crate) fn verify_objects(
+    repo: &Path,
+    publisher: &str,
+    trust_key: &Path,
+    pin: Option<&str>,
+) -> Result<ObjectCheck> {
+    let key = read_trust_root(trust_key)?;
+    let (catalog, hash) = match pin {
+        Some(pin) => (read_catalog(repo, pin, publisher, &key)?, pin.to_owned()),
+        None => read_current_catalog(repo, publisher, &key)?,
+    };
+    for id in catalog.build_inputs.keys() {
+        rebuild::read_archived(repo, &catalog, id)
+            .with_context(|| format!("checking the archived rebuild inputs of {id}"))?;
+    }
+    let rebuild_inputs = catalog.build_inputs.len();
+    let release = catalog_snapshot(repo, catalog, hash.clone())?;
+    let mut blobs = BTreeMap::new();
+    let mut objects = catalog_objects(&release, &mut blobs)?;
+    objects.extend(
+        blobs
+            .iter()
+            .map(|(hash, length)| Reachable::exact("blobs", hash, *length)),
+    );
+    objects.extend(source_objects(repo, &release)?);
+    let root = Root::open(repo)?;
+    for object in &objects {
+        let name = object.name();
+        let file = root
+            .file(&name)
+            .with_context(|| format!("missing object {name}"))?;
+        let size = file.metadata()?.len();
+        ensure!(
+            size <= object.limit
+                && object.length.is_none_or(|length| size == length)
+                && digest_reader(&mut file.take(object.limit))? == object.hash,
+            "corrupt object {name}"
+        );
+    }
+    Ok(ObjectCheck {
+        catalog: hash,
+        objects: objects.len(),
+        rebuild_inputs,
+    })
 }
 
 #[cfg(test)]

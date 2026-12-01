@@ -61,6 +61,9 @@
 .B \&reproducibility
 \&Inspect and update the repository's package reproducibility registry
 .TP
+.B \&verify
+\&Check that every object a signed catalog reaches is present and intact
+.TP
 .B \&export
 \&Export signed catalogs and their objects for TUF signing
 .TP
@@ -747,6 +750,23 @@
 .TP
 .B \&\-\-reason <REASON>
 \&Optional concise note explaining why the build did not reproduce
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo verify"
+\&Check that every object a signed catalog reaches is present and intact
+.PP
+.B \&cps repo verify [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-\-catalog <SHA256>
+\&Check this signed catalog instead of the current one
 .TP
 .B \&\-h, \-\-help
 \&Print help

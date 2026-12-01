@@ -24,13 +24,17 @@ trap 'rm -rf -- "$work"' EXIT
 private=$work/repo
 mkdir "$private"
 
-# Copy only repository objects. The test repository has its own current pointer.
-for dir in catalogs catalog-shards manifests blobs attestations file-indexes; do
-    if [[ -d $repo/$dir ]]; then
-        cp -a --reflink=auto -- "$repo/$dir" "$private/"
-    fi
+# Copy only the object directories that ci/release.sh exported. The test
+# repository has its own current pointer.
+for dir in "$repo"/*/; do
+    cp -a --reflink=auto -- "${dir%/}" "$private/"
 done
 printf '%s\n' "$candidate" > "$private/current"
+# Every reachable object, including payloads, rebuild inputs, and archived
+# sources, must be present and intact, and the archived rebuild inputs must
+# authenticate against their attestations.
+checked=$("$cps" repo verify --repo "$private" --trust-root "$repo/trust-root.json")
+[[ $checked == *" in catalog $candidate" ]] || fail "Unexpected object check: $checked"
 catalog="$private/catalogs/$candidate"
 printf '%s  %s\n' "$candidate" "$catalog" | sha256sum --check --status
 jq -e --arg publisher "$publisher" \

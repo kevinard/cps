@@ -2105,6 +2105,17 @@ enum RepoCommand {
         #[command(subcommand)]
         command: ReproducibilityCommand,
     },
+    /// Check that every object a signed catalog reaches is present and intact
+    Verify {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Check this signed catalog instead of the current one
+        #[arg(long, value_name = "SHA256")]
+        catalog: Option<String>,
+    },
     /// Export signed catalogs and their objects for TUF signing
     Export {
         #[arg(long)]
@@ -5400,6 +5411,22 @@ fn run_repo(command: RepoCommand) -> Result<()> {
                     println!("{id}\t{hash}");
                 }
             }
+        }
+        RepoCommand::Verify {
+            repo,
+            trust_root,
+            catalog,
+        } => {
+            let check = release::verify_objects(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                catalog.as_deref(),
+            )?;
+            println!(
+                "Verified {} objects and {} sets of rebuild inputs in catalog {}",
+                check.objects, check.rebuild_inputs, check.catalog
+            );
         }
         RepoCommand::Export {
             repo,

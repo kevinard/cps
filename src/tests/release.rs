@@ -2948,6 +2948,37 @@ publisher "canopa" archive-build-inputs={archive} {{
     assert_eq!(count, 1);
     assert_ne!(with_sources, current.trim());
     assert_eq!(archive_sources()?.0, with_sources);
+    // `repo verify` reaches the rebuild inputs and archived sources.
+    let verify = || mirror_release::verify_objects(&f.repo, "canopa", &f.trust, None);
+    let checked = verify()?;
+    assert_eq!(checked.catalog, with_sources);
+    assert_eq!(checked.rebuild_inputs, 1);
+    for (object, damage, message) in [
+        (
+            format!("source-archives/{source_hash}"),
+            None,
+            "missing object source-archives",
+        ),
+        (
+            format!("build-inputs/{reviewed}"),
+            Some(b"x".as_slice()),
+            "checking the archived rebuild inputs",
+        ),
+    ] {
+        let path = f.repo.join(&object);
+        let saved = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        if let Some(bytes) = damage {
+            fs::write(&path, bytes)?;
+        }
+        let error = verify().unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        if damage.is_some() {
+            fs::remove_file(&path)?;
+        }
+        fs::write(&path, saved)?;
+    }
+    verify()?;
     fs::remove_file(input)?;
     let anchor = work.join("root.json");
     let tuf_key = work.join("tuf.der");
