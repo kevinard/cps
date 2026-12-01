@@ -105,18 +105,39 @@ pub(crate) fn inspect(file: File, size: u64, hash: &str) -> Result<Option<Elf>> 
     inspect_with(file, size, hash, inspect_header)
 }
 
-/// Like `inspect`, but a file whose ELF structure does not parse is not a
-/// loadable object. Generated declarations use this, so that a deliberately
-/// malformed ELF file, such as a test fixture, does not block a build or a
-/// publication. The size and digest checks still apply.
+/// Like `inspect`, but a file the loader could never map, such as a test
+/// fixture with an ELF magic and a broken header, is data rather than an
+/// error. Generated declarations use this. An object that is loadable but has
+/// a malformed dynamic section is still an error, because skipping it would
+/// drop the dependencies the loader resolves. The size and digest checks
+/// still apply.
 pub(crate) fn inspect_loadable(file: File, size: u64, hash: &str) -> Result<Option<Elf>> {
     inspect_with(file, size, hash, loadable_header)
 }
 
-/// Like `inspect_header`, but an ELF structure that does not parse is not a
-/// loadable object.
+/// Like `inspect_header`, but a file that is not a loadable object is data.
 pub(crate) fn loadable_header(file: &mut File, prefix: &[u8]) -> Result<Option<Elf>> {
-    Ok(inspect_header(file, prefix).ok().flatten())
+    match inspect_header(file, prefix) {
+        Err(error) if error.is::<NotLoadable>() => Ok(None),
+        result => result,
+    }
+}
+
+/// The ELF header or program headers do not describe an object the loader
+/// can map: they do not parse, or they have no load segment.
+#[derive(Debug)]
+struct NotLoadable(String);
+
+impl std::fmt::Display for NotLoadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotLoadable {}
+
+fn not_loadable(message: impl std::fmt::Display) -> anyhow::Error {
+    NotLoadable(message.to_string()).into()
 }
 
 fn inspect_with(
@@ -153,26 +174,25 @@ pub(crate) fn inspect_header(file: &mut File, prefix: &[u8]) -> Result<Option<El
     match prefix.get(4).copied() {
         Some(elf::ELFCLASS32) => parse::<elf::FileHeader32<Endianness>>(&data),
         Some(elf::ELFCLASS64) => parse::<elf::FileHeader64<Endianness>>(&data),
-        _ => bail!("unsupported ELF class"),
+        _ => Err(not_loadable("unsupported ELF class")),
     }
 }
 
 fn parse<'a, E: FileHeader>(data: impl ReadRef<'a>) -> Result<Option<Elf>> {
-    let header = E::parse(data)?;
-    let endian = header.endian()?;
+    let header = E::parse(data).map_err(not_loadable)?;
+    let endian = header.endian().map_err(not_loadable)?;
     let kind = header.e_type(endian);
     if !matches!(kind, elf::ET_EXEC | elf::ET_DYN) {
         return Ok(None);
     }
     ensure!(
-        header.phnum(endian, data)? <= 1024,
+        header.phnum(endian, data).map_err(not_loadable)? <= 1024,
         "too many ELF program headers"
     );
-    let segments = header.program_headers(endian, data)?;
-    ensure!(
-        segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD),
-        "ELF has no load segment"
-    );
+    let segments = header.program_headers(endian, data).map_err(not_loadable)?;
+    if !segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD) {
+        return Err(not_loadable("ELF has no load segment"));
+    }
     let mut result = Elf {
         native_64_le: header.is_type_64() && header.is_little_endian(),
         elf64: header.is_type_64(),
@@ -340,4 +360,77 @@ fn parse<'a, E: FileHeader>(data: impl ReadRef<'a>) -> Result<Option<Elf>> {
         }
     }
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    /// A little-endian x86-64 shared object with a load segment and a dynamic
+    /// segment holding `dynamic` as (tag, value) entries.
+    fn shared_object(load: bool, dynamic: &[(u64, u64)]) -> Vec<u8> {
+        const HEADERS: u64 = 64 + 2 * 56;
+        let dynamic_size = 16 * dynamic.len() as u64;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&elf::ET_DYN.to_le_bytes());
+        bytes.extend_from_slice(&elf::EM_X86_64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // entry
+        bytes.extend_from_slice(&64u64.to_le_bytes()); // program headers
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // section headers
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // flags
+        for half in [64u16, 56, 2, 64, 0, 0] {
+            bytes.extend_from_slice(&half.to_le_bytes());
+        }
+        let mut segment = |kind: u32, offset: u64, size: u64| {
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&(elf::PF_R).to_le_bytes());
+            for value in [offset, offset, offset, size, size, 8] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+        let total = HEADERS + dynamic_size;
+        segment(if load { elf::PT_LOAD } else { elf::PT_NULL }, 0, total);
+        segment(elf::PT_DYNAMIC, HEADERS, dynamic_size);
+        for (tag, value) in dynamic {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn header(bytes: &[u8], strict: bool) -> Result<Option<Elf>> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        file.rewind()?;
+        let prefix = &bytes[..bytes.len().min(5)];
+        if strict {
+            inspect_header(&mut file, prefix)
+        } else {
+            loadable_header(&mut file, prefix)
+        }
+    }
+
+    #[test]
+    fn only_objects_the_loader_cannot_map_are_data() -> Result<()> {
+        let valid = shared_object(true, &[(elf::DT_NULL.into(), 0)]);
+        let object = header(&valid, false)?.expect("a loadable object");
+        assert!(object.shared_object && object.needed.is_empty());
+
+        // A broken header or no load segment: the loader could never map it.
+        for data in [valid[..20].to_vec(), shared_object(false, &[(0, 0)])] {
+            assert_eq!(header(&data, false)?, None);
+            assert!(header(&data, true).is_err());
+        }
+
+        // A loadable object whose dynamic section is malformed must not lose
+        // its dependencies silently.
+        let unterminated = shared_object(true, &[(elf::DT_FLAGS_1.into(), 0)]);
+        let error = header(&unterminated, false).unwrap_err();
+        assert!(format!("{error:#}").contains("unterminated ELF dynamic segment"));
+        Ok(())
+    }
 }

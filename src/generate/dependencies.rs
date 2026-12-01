@@ -78,7 +78,7 @@ fn prototype_elf(root: &Root, path: &str) -> Result<Option<elf::Elf>> {
     let mut file = root.file(path)?;
     let mut prefix = Vec::new();
     file.by_ref().take(5).read_to_end(&mut prefix)?;
-    // The same rule as publication, which treats an unparseable ELF file as data.
+    // The same rule as publication, which treats a file the loader cannot map as data.
     elf::loadable_header(&mut file, &prefix)
 }
 
