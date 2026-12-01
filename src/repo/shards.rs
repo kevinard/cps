@@ -143,6 +143,8 @@ pub(super) struct Shard {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) build_inputs: BTreeMap<String, rebuild::Digests>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) reproducibility: BTreeMap<String, rebuild::ReproducibilityRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) withdrawals: BTreeMap<String, Withdrawal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) retired: BTreeMap<String, Retired>,
@@ -166,6 +168,7 @@ impl Shard {
         self.entries.is_empty()
             && self.attestations.is_empty()
             && self.build_inputs.is_empty()
+            && self.reproducibility.is_empty()
             && self.withdrawals.is_empty()
             && self.retired.is_empty()
             && self.obsoletions.is_empty()
@@ -197,6 +200,7 @@ impl Shard {
             .keys()
             .chain(self.attestations.keys())
             .chain(self.build_inputs.keys())
+            .chain(self.reproducibility.keys())
             .chain(self.withdrawals.keys())
             .chain(self.retired.keys());
         for id in ids {
@@ -205,6 +209,9 @@ impl Shard {
                 "catalog shard {} contains foreign record {id}",
                 self.prefix
             );
+        }
+        for record in self.reproducibility.values() {
+            record.validate()?;
         }
         for name in self.obsoletions.keys() {
             validate_name(name)?;

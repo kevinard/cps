@@ -16,16 +16,17 @@ use crate::query::{
 use crate::system::{self, System, UpdateStatus};
 use crate::{
     Activation, BootImage, BuildSettings, BuildToolchain, BuildWitness, ConfigChoice,
-    GitSnapshotRef, MarkChoice, PackageChange, PhasedUpdateDeferred, Plan, PlanOptions, Request,
-    SourceLayout, abort_transaction, add_publisher_from_url, add_publisher_with_build_trust, apply,
-    archive_build_sources, audit_publisher_builds, capture_boot_environment, create_boot_image,
-    create_image, destroy_btrfs_boot_environment, export_rebuild_inputs, fetch_build_sources,
-    fetch_plan_with_archives, fetch_sources, fetch_sources_with_local, fetch_toolchain,
-    generate_manifest_for_architecture, import_sources, list_boot_environments,
-    list_config_updates, list_freezes, list_obsoletions, list_publishers, list_withdrawals,
-    mount_boot_environment, pinned_publisher, plan_with_options, prefer_publisher,
-    prepare_git_snapshot_ref, publish_witnessed_bundle_with_sources, read_attestation,
-    read_worker_config, release, remove_publisher, rename_boot_environment,
+    GitSnapshotRef, MarkChoice, PackageChange, PhasedUpdateDeferred, Plan, PlanOptions,
+    ReproducibilityState, Request, SourceLayout, abort_transaction, add_publisher_from_url,
+    add_publisher_with_build_trust, apply, archive_build_sources, audit_publisher_builds,
+    capture_boot_environment, create_boot_image, create_image, destroy_btrfs_boot_environment,
+    export_rebuild_inputs, fetch_build_sources, fetch_plan_with_archives, fetch_sources,
+    fetch_sources_with_local, fetch_toolchain, generate_manifest_for_architecture, import_sources,
+    list_boot_environments, list_config_updates, list_freezes, list_obsoletions, list_publishers,
+    list_reproducibility, list_withdrawals, mark_non_reproducible, mount_boot_environment,
+    pinned_publisher, plan_with_options, prefer_publisher, prepare_git_snapshot_ref,
+    publish_witnessed_bundle_with_sources, read_attestation, read_worker_config,
+    record_reproducible_rebuild, release, remove_publisher, rename_boot_environment,
     repair_pending_transaction, repository_publisher, resume_transaction,
     rollback_btrfs_boot_environment, set_publisher_build_trust, set_publisher_repositories,
     stage_btrfs_boot_environment, suggest_dependencies, transaction_details, transaction_history,
@@ -33,7 +34,7 @@ use crate::{
     withdraw_package,
 };
 use anyhow::{Context, Result, ensure};
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -521,8 +522,8 @@ enum Command {
         /// Build twice in fresh sandboxes and require identical outputs
         #[arg(long)]
         check_reproducible: bool,
-        /// Sign a build attestation with this key: PATH, file:PATH, or command:DESCRIPTOR (requires --check-reproducible)
-        #[arg(long, value_name = "KEY", requires = "check_reproducible")]
+        /// Sign a build attestation with this key: PATH, file:PATH, or command:DESCRIPTOR
+        #[arg(long, value_name = "KEY")]
         key: Option<PathBuf>,
         /// Build recipe to run
         recipe: PathBuf,
@@ -1496,7 +1497,7 @@ enum PublishCommand {
         #[arg(required = true)]
         manifests: Vec<PathBuf>,
     },
-    /// Publish a reproducible build bundle after verifying its worker signature and reviewed recipe
+    /// Publish a signed build bundle after verifying its worker signature and reviewed recipe
     Bundle {
         /// Local repository to publish into
         #[arg(long)]
@@ -1572,6 +1573,73 @@ impl TrustMembership {
             expires: self.expires.as_deref(),
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReproducibilityFilter {
+    Unverified,
+    Reproducible,
+    NonReproducible,
+}
+
+impl From<ReproducibilityFilter> for ReproducibilityState {
+    fn from(filter: ReproducibilityFilter) -> Self {
+        match filter {
+            ReproducibilityFilter::Unverified => Self::Unverified,
+            ReproducibilityFilter::Reproducible => Self::Reproducible,
+            ReproducibilityFilter::NonReproducible => Self::NonReproducible,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ReproducibilityCommand {
+    /// List active attested packages and their reproducibility status
+    List {
+        /// Local repository to inspect
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Filter packages by reproducibility status
+        #[arg(long, value_enum)]
+        status: Option<ReproducibilityFilter>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a rebuilt bundle against the current catalog and mark its build reproducible
+    Verify {
+        /// Local repository to update
+        #[arg(long)]
+        repo: PathBuf,
+        /// Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+        #[arg(long, value_name = "KEY", required = true)]
+        key: Vec<PathBuf>,
+        /// Local rebuilt bundle matching the admitted build
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Verify the bundle's matching statement under a separate builder key
+        #[arg(long)]
+        witness_key: Option<PathBuf>,
+        /// Full package ID produced by the build
+        package_id: String,
+    },
+    /// Record that an attested build could not be reproduced
+    MarkNonReproducible {
+        /// Local repository to update
+        #[arg(long)]
+        repo: PathBuf,
+        /// Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+        #[arg(long, value_name = "KEY", required = true)]
+        key: Vec<PathBuf>,
+        /// Optional concise note explaining why the build did not reproduce
+        #[arg(long)]
+        reason: Option<String>,
+        /// Full package ID produced by the build
+        package_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2016,6 +2084,11 @@ enum RepoCommand {
         #[arg(long)]
         witness_key: Option<PathBuf>,
         package_id: String,
+    },
+    /// Inspect and update the repository's package reproducibility registry
+    Reproducibility {
+        #[command(subcommand)]
+        command: ReproducibilityCommand,
     },
     /// Export signed catalogs and their objects for TUF signing
     Export {
@@ -4997,6 +5070,68 @@ fn run_repo(command: RepoCommand) -> Result<()> {
                 println!("Verified a matching statement from a separate rebuild signer");
             }
         }
+        RepoCommand::Reproducibility { command } => match command {
+            ReproducibilityCommand::List {
+                repo,
+                trust_root,
+                status,
+                json,
+            } => {
+                let entries = list_reproducibility(
+                    &repo,
+                    &pinned_publisher(&trust_root)?,
+                    &trust_root,
+                    status.map(Into::into),
+                )?;
+                if json {
+                    print_json(&entries)?;
+                } else {
+                    for entry in entries {
+                        let mut line = format!("{}\t{}", entry.status.as_str(), entry.package);
+                        if let Some(reason) = entry.reason {
+                            line.push('\t');
+                            line.push_str(&reason);
+                        } else if let Some(witness) = entry.witness_key {
+                            line.push_str("\twitness=");
+                            line.push_str(&witness);
+                        }
+                        println!("{line}");
+                    }
+                }
+            }
+            ReproducibilityCommand::Verify {
+                repo,
+                key,
+                bundle,
+                witness_key,
+                package_id,
+            } => {
+                let (catalog, count, packages) = record_reproducible_rebuild(
+                    &repo,
+                    &key,
+                    &package_id,
+                    &bundle,
+                    witness_key.as_deref(),
+                )?;
+                println!(
+                    "Verified {count} rebuilt payload(s) and marked {} package(s) reproducible in catalog {catalog}",
+                    packages.len()
+                );
+            }
+            ReproducibilityCommand::MarkNonReproducible {
+                repo,
+                key,
+                reason,
+                package_id,
+            } => {
+                let (catalog, packages) =
+                    mark_non_reproducible(&repo, &key, &package_id, reason.as_deref())?;
+                println!(
+                    "Marked {} package(s) non-reproducible in catalog {catalog}",
+                    packages.len()
+                );
+            }
+        },
         RepoCommand::ArchiveSources {
             repo,
             key,
@@ -5541,7 +5676,7 @@ mod tests {
     }
 
     #[test]
-    fn builder_signing_requires_a_reproducibility_check() {
+    fn builder_signing_works_with_or_without_reproducibility_check() {
         with_stack(builder_signing);
     }
 
@@ -5562,8 +5697,7 @@ mod tests {
             args.push("r.kdl");
             parse(&args)
         };
-        let error = build(&[]).expect_err("signing without a check was accepted");
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(build(&[]).is_ok());
         assert!(build(&["--check-reproducible"]).is_ok());
     }
 

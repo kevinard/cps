@@ -341,17 +341,17 @@ Pass `--git` (`https://`, `ssh://`, or local path) plus one of `--branch`, `--ta
 
 ## Building and publishing with signed evidence
 
-For protected repositories, sign a provenance attestation on the build worker after proving reproducibility, and verify it on a separate publishing machine:
+For protected repositories, sign a provenance attestation on the build worker and verify it on a separate publishing machine:
 
 ```sh
 cps build --repo toolchain-cache --trust-root canopa.trust.json \
-    --sources sources --output hello-build --check-reproducible \
+    --sources sources --output hello-build \
     --key builder-private.der hello.build.kdl
 cps publish bundle --repo repo --key private.der --builder-key builder-public.der \
     --recipe-sha256 "$reviewed_recipe_sha256" hello-build
 ```
 
-`--key` requires `--check-reproducible` (two fresh sandboxes with different job counts producing byte-identical outputs and expanded manifests) and accepts `PATH`, `file:PATH`, or `command:DESCRIPTOR` for an [external signer](../publisher/mirrors.md#external-signer-protocol) (`CPS_SIGNER_CONTEXT=attestation`). The bundle contains `build.kdl` (effective recipe), `templates/`, `manifests/NAME.kdl` (expanded manifests), `proto/` (payloads), and `attestation.json`.
+`--key` signs an attestation from a single sandbox build by default (`identical_runs = 1`), leaving reproducibility to be verified asynchronously via [`cps repo reproducibility`](../publisher/rebuilds.md#reproducibility-registry). Pass `--check-reproducible` alongside `--key` to run two fresh sandboxes with different job counts synchronously (`identical_runs = 2`) and mark the published package reproducible immediately. `--key` accepts `PATH`, `file:PATH`, or `command:DESCRIPTOR` for an [external signer](../publisher/mirrors.md#external-signer-protocol) (`CPS_SIGNER_CONTEXT=attestation`). The bundle contains `build.kdl` (effective recipe), `templates/`, `manifests/NAME.kdl` (expanded manifests), `proto/` (payloads), and `attestation.json`.
 
 The attestation is an [in-toto statement](https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md) in a strict canonical [DSSE envelope](../publisher/publishing.md#signed-catalog-format) (`predicateType` `urn:canopa:cps:published-build-provenance:v1`) covering every produced package, binding recipe and source digests, pinned catalogs and keys, resolved toolchain manifests, omitted bootstrap requests, payload digests, and each published manifest. `cps publish bundle` verifies the attestation, confirms each expanded manifest derives cleanly from its pinned template, and streams payloads into the repository.
 

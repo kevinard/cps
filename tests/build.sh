@@ -1166,4 +1166,42 @@ sed '/    trust-root "canopa.trust.json"/a\    build-trust { builder-key "replac
 "$cps" image create --root independent-desktop --config independent-desktop.kdl
 expect_failure 'requires 1 trusted builder signatures, found 0' "$cps" install \
     --root independent-desktop -n --save-plan rejected.json desktop/base cps://canopa/demo/hello
+
+# Single-run signed builds publish with full provenance as unverified, then
+# transition through the repository's asynchronous reproducibility registry.
+"$cps" build --toolchain-config review-toolchain.kdl --source-cache rebuild-sources \
+    --output single-run --key builder.der "$rebuild_recipe"
+"$cps" build --toolchain-config review-toolchain.kdl --source-cache rebuild-sources \
+    --output single-witness --key other.der "$rebuild_recipe"
+python3 - <<'PYTHON'
+import base64, json
+from pathlib import Path
+env = json.loads(Path('single-run/attestation.json').read_bytes())
+stmt = json.loads(base64.b64decode(env['payload'], validate=True))
+assert stmt['predicate']['identical_runs'] == 1
+PYTHON
+mkdir -p async-repo
+"$cps" repo trust init --repo async-repo --publisher canopa --key signing.der
+cp builder-public.der async-repo/
+cat > async-repo/publish-policy.kdl <<POLICY
+schema-version 1 kind="publish-policy"
+publisher "canopa" archive-build-inputs=#true {
+    builder-key "builder-public.der"
+    approve "demo/hello" version="1.0.0-0" sha256="$reviewed"
+}
+POLICY
+"$cps" publish bundle --repo async-repo --key signing.der --builder-key builder-public.der \
+    --recipe-sha256 "$reviewed" single-run
+"$cps" repo reproducibility list --repo async-repo --trust-root async-repo/trust/1.json \
+    --status unverified --json | grep -F '"cps://canopa/demo/hello@1.0.0-0"'
+"$cps" repo reproducibility mark-non-reproducible --repo async-repo --key signing.der \
+    --reason "embeds timestamp" cps://canopa/demo/hello@1.0.0-0
+"$cps" repo reproducibility list --repo async-repo --trust-root async-repo/trust/1.json \
+    --status non-reproducible | grep -F 'embeds timestamp'
+"$cps" repo reproducibility verify --repo async-repo --key signing.der \
+    --bundle single-witness --witness-key other-public.der cps://canopa/demo/hello@1.0.0-0
+"$cps" repo reproducibility list --repo async-repo --trust-root async-repo/trust/1.json \
+    --status reproducible --json | grep -F '"witness_key"'
+expect_failure 'already verified reproducible' "$cps" repo reproducibility mark-non-reproducible \
+    --repo async-repo --key signing.der cps://canopa/demo/hello@1.0.0-0
 echo "Verified isolated build, reproducibility, signed provenance, and package installation"

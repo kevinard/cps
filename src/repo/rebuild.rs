@@ -11,18 +11,134 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::{
-    attestation::{ATTESTATION_LIMIT, RebuildEvidence, VerifiedBuild, verify_rebuild_inputs},
+    attestation::{
+        ATTESTATION_LIMIT, RebuildEvidence, VerifiedBuild, attested_packages, verify_rebuild_inputs,
+    },
     image::root::Root,
     kdl_format::build,
-    model::{FileDigest, digest_reader},
+    model::{FileDigest, digest, digest_reader, validate_digest, validate_summary},
 };
 
 use super::{
-    Catalog, MANIFEST_LIMIT, exact_publisher, read_catalog, read_current, read_key, read_limited,
-    read_object, read_trust_root, store, write_atomic,
+    Catalog, KeySpecs, MANIFEST_LIMIT, Publication, exact_publisher, lock_repo, publication_base,
+    publication_catalog, read_catalog, read_current, read_key, read_limited, read_object,
+    read_trust_root, store, write_atomic, write_catalog,
 };
 
 pub(super) const OBJECTS: &str = "build-inputs";
+
+/// Reproducibility verdict recorded in a signed catalog shard for an attested package.
+/// Unverified packages omit a record rather than storing a placeholder.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ReproducibilityStatus {
+    Reproducible,
+    NonReproducible,
+}
+
+/// Public reproducibility state reported by registry queries and CLI filters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ReproducibilityState {
+    Unverified,
+    Reproducible,
+    NonReproducible,
+}
+
+impl ReproducibilityState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Reproducible => "reproducible",
+            Self::NonReproducible => "non-reproducible",
+        }
+    }
+}
+
+/// Signed catalog record describing whether an attested build reproduced.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReproducibilityRecord {
+    pub(crate) status: ReproducibilityStatus,
+    /// Optional concise explanation when `status` is `NonReproducible`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    /// Optional witness builder key digest when a separate builder reproduced the build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) witness_key: Option<String>,
+}
+
+impl ReproducibilityRecord {
+    pub(crate) fn reproducible(witness_key: Option<String>) -> Self {
+        Self {
+            status: ReproducibilityStatus::Reproducible,
+            reason: None,
+            witness_key,
+        }
+    }
+
+    pub(crate) fn non_reproducible(reason: Option<String>) -> Result<Self> {
+        let record = Self {
+            status: ReproducibilityStatus::NonReproducible,
+            reason,
+            witness_key: None,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self.status {
+            ReproducibilityStatus::Reproducible => {
+                ensure!(
+                    self.reason.is_none(),
+                    "reproducible build record cannot carry a non-reproducible reason"
+                );
+                if let Some(key) = &self.witness_key {
+                    validate_digest(key).context("invalid reproducibility witness key digest")?;
+                }
+            }
+            ReproducibilityStatus::NonReproducible => {
+                ensure!(
+                    self.witness_key.is_none(),
+                    "non-reproducible build record cannot carry a witness key"
+                );
+                if let Some(reason) = &self.reason {
+                    ensure!(
+                        !reason.is_empty(),
+                        "non-reproducible reason cannot be empty"
+                    );
+                    validate_summary(reason).context("invalid non-reproducible reason")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reproducibility records are monotonic: once verified reproducible, a later
+    /// catalog cannot downgrade the status or drop its witness key.
+    pub(crate) fn preserved_by(&self, next: &Self) -> bool {
+        match self.status {
+            ReproducibilityStatus::Reproducible => {
+                next.status == ReproducibilityStatus::Reproducible
+                    && (self.witness_key.is_none() || self.witness_key == next.witness_key)
+            }
+            ReproducibilityStatus::NonReproducible => true,
+        }
+    }
+}
+
+/// One active attested package in the repository's reproducibility registry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct ReproducibilityEntry {
+    pub(crate) package: String,
+    pub(crate) status: ReproducibilityState,
+    pub(crate) attestation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) witness_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -220,7 +336,23 @@ pub(crate) fn verify_rebuild(
 ) -> Result<usize> {
     let anchor = read_trust_root(trust_key)?;
     let catalog = selected_catalog(repo, publisher, &anchor, id, pin)?;
-    let admitted = admitted_build(repo, &catalog, id)?;
+    Ok(verify_rebuild_in_catalog(repo, &catalog, id, bundle, witness_key)?.payloads)
+}
+
+struct VerifiedRebuild {
+    packages: Vec<String>,
+    payloads: usize,
+    witness_key: Option<String>,
+}
+
+fn verify_rebuild_in_catalog(
+    repo: &Path,
+    catalog: &Catalog,
+    id: &str,
+    bundle: &Path,
+    witness_key: Option<&Path>,
+) -> Result<VerifiedRebuild> {
+    let admitted = admitted_build(repo, catalog, id)?;
     let bundle = Root::open(bundle)?;
     let recipe = read_limited(bundle.file("build.kdl")?, build::RECIPE_LIMIT)?;
     let templates = bundle.subdir(crate::build::TEMPLATES)?;
@@ -235,7 +367,7 @@ pub(crate) fn verify_rebuild(
         );
     }
     for package in build.packages() {
-        let sibling = admitted_build(repo, &catalog, package)
+        let sibling = admitted_build(repo, catalog, package)
             .with_context(|| format!("checking {package} from the same build"))?;
         ensure!(
             sibling.attestation == admitted.attestation,
@@ -243,7 +375,7 @@ pub(crate) fn verify_rebuild(
         );
         sibling.check(&build, package)?;
     }
-    if let Some(witness_key) = witness_key {
+    let verified_witness = if let Some(witness_key) = witness_key {
         let key = read_key(witness_key)?;
         ensure!(
             !catalog
@@ -254,12 +386,157 @@ pub(crate) fn verify_rebuild(
         );
         let envelope = read_limited(bundle.file("attestation.json")?, ATTESTATION_LIMIT)?;
         build.check_witness(&envelope, &key)?;
-    }
+        Some(digest(&key))
+    } else {
+        None
+    };
     // Check the rebuilt tree against the admitted payloads before any of its
     // bytes are parsed to derive the published manifests.
     verify_artifacts(&bundle.subdir("proto")?, &build.admitted_artifacts())?;
     let artifacts = build.check_outputs(&bundle)?;
-    Ok(artifacts.len())
+    Ok(VerifiedRebuild {
+        packages: build.packages().to_vec(),
+        payloads: artifacts.len(),
+        witness_key: verified_witness,
+    })
+}
+
+/// Verify a local rebuilt bundle against the current catalog and record every
+/// output of that build as reproducible in a signed catalog update.
+pub(crate) fn record_reproducible_rebuild(
+    repo: &Path,
+    signing_key: &(impl KeySpecs + ?Sized),
+    id: &str,
+    bundle: &Path,
+    witness_key: Option<&Path>,
+) -> Result<(String, usize, Vec<String>)> {
+    let publisher = exact_publisher(id)?;
+    Root::open(repo)?;
+    let key = Publication::open(repo, signing_key)?;
+    let _lock = lock_repo(repo)?;
+    let current = publication_base(repo)?.context("repository has no published catalog")?;
+    let mut catalog = publication_catalog(repo, publisher, &key, Some(&current))?;
+    let verified = verify_rebuild_in_catalog(repo, &catalog, id, bundle, witness_key)?;
+    let mut changed = false;
+    for package in &verified.packages {
+        let next_witness = verified.witness_key.clone().or_else(|| {
+            catalog
+                .reproducibility
+                .get(package)
+                .and_then(|record| record.witness_key.clone())
+        });
+        let record = ReproducibilityRecord::reproducible(next_witness);
+        if let Some(previous) = catalog.reproducibility.get(package) {
+            ensure!(
+                previous.preserved_by(&record),
+                "{package} already has a different reproducibility witness"
+            );
+            if previous == &record {
+                continue;
+            }
+        }
+        catalog.reproducibility.insert(package.clone(), record);
+        changed = true;
+    }
+    let hash = if changed {
+        write_catalog(repo, catalog, &key)?
+    } else {
+        current
+    };
+    Ok((hash, verified.payloads, verified.packages))
+}
+
+/// Record every output of an attested build as non-reproducible in the catalog.
+/// Refuses to downgrade a build that has already been verified reproducible.
+pub(crate) fn mark_non_reproducible(
+    repo: &Path,
+    signing_key: &(impl KeySpecs + ?Sized),
+    id: &str,
+    reason: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    let publisher = exact_publisher(id)?;
+    let record = ReproducibilityRecord::non_reproducible(reason.map(str::to_owned))?;
+    Root::open(repo)?;
+    let key = Publication::open(repo, signing_key)?;
+    let _lock = lock_repo(repo)?;
+    let current = publication_base(repo)?.context("repository has no published catalog")?;
+    let mut catalog = publication_catalog(repo, publisher, &key, Some(&current))?;
+    let admitted = admitted_build(repo, &catalog, id)?;
+    let packages = attested_packages(&admitted.envelope)?;
+    ensure!(
+        packages.iter().any(|package| package == id),
+        "admitted build does not produce {id}"
+    );
+    for package in &packages {
+        let sibling = admitted_build(repo, &catalog, package)
+            .with_context(|| format!("checking {package} from the same build"))?;
+        ensure!(
+            sibling.attestation == admitted.attestation,
+            "{package} names a different build attestation than {id}"
+        );
+        if let Some(previous) = catalog.reproducibility.get(package) {
+            ensure!(
+                previous.status != ReproducibilityStatus::Reproducible,
+                "{package} is already verified reproducible and cannot be downgraded"
+            );
+        }
+    }
+    let mut changed = false;
+    for package in &packages {
+        if catalog.reproducibility.get(package) != Some(&record) {
+            catalog
+                .reproducibility
+                .insert(package.clone(), record.clone());
+            changed = true;
+        }
+    }
+    let hash = if changed {
+        write_catalog(repo, catalog, &key)?
+    } else {
+        current
+    };
+    Ok((hash, packages))
+}
+
+/// List every active attested package in the current catalog with its
+/// reproducibility status, optionally filtered by state.
+pub(crate) fn list_reproducibility(
+    repo: &Path,
+    publisher: &str,
+    trust_key: &Path,
+    filter: Option<ReproducibilityState>,
+) -> Result<Vec<ReproducibilityEntry>> {
+    let anchor = read_trust_root(trust_key)?;
+    let current = read_current(repo)?;
+    let catalog = read_catalog(repo, &current, publisher, &anchor)?;
+    let mut entries = Vec::new();
+    for id in catalog.entries.keys() {
+        let Some(attestation) = catalog.attestations.get(id) else {
+            continue;
+        };
+        let (status, witness_key, reason) = match catalog.reproducibility.get(id) {
+            None => (ReproducibilityState::Unverified, None, None),
+            Some(record) => (
+                match record.status {
+                    ReproducibilityStatus::Reproducible => ReproducibilityState::Reproducible,
+                    ReproducibilityStatus::NonReproducible => ReproducibilityState::NonReproducible,
+                },
+                record.witness_key.clone(),
+                record.reason.clone(),
+            ),
+        };
+        if filter.is_some_and(|wanted| wanted != status) {
+            continue;
+        }
+        entries.push(ReproducibilityEntry {
+            package: id.clone(),
+            status,
+            attestation: attestation.clone(),
+            witness_key,
+            reason,
+        });
+    }
+    Ok(entries)
 }
 
 pub(super) fn selected_catalog(

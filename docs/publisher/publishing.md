@@ -212,6 +212,13 @@ later publications fail if `publish-policy.kdl` is missing or weakened.
   requested tools and transitive dependencies offline from local catalogs and
   compares them against the signed build statement without installing tools or
   fetching payloads.
+- **Reproducibility gate (`require-reproducible=#true`, default `#false`):**
+  By default, single-run signed builds publish immediately with full provenance
+  and archived inputs, starting as `unverified` in the repository's
+  [reproducibility registry](rebuilds.md#reproducibility-registry). Enable
+  `require-reproducible=#true` to require synchronous reproducibility proof at
+  publish time (either `--check-reproducible` or at least two distinct builder
+  signatures via `--witness`).
 - **Multiple independent builders (`minimum-builders=N`, default `1`, max `16`):**
   Build the same pinned recipe on separate workers and pass extra signed
   statements with `--witness`:
@@ -408,6 +415,7 @@ count of valid signatures from distinct catalog keys in the newest trust root in
 | `entries` | package ID | Active version: `manifest` digest, optional `architecture`/`summary`, and dependency summary (`depends`, `provides`). |
 | `attestations` | package ID | Build attestation digest. |
 | `build_inputs` | package ID | Archived recipe and reviewed manifest digests, plus `sources_archived`. |
+| `reproducibility` | package ID | Recorded reproducibility status (`reproducible` or `non-reproducible`), optional `witness_key`, and optional `reason` (omitted while unverified). |
 | `withdrawals` | package ID | Withdrawn entry, its attestation, and withdrawal `sequence`. |
 | `retired` | package ID | Pruned withdrawal: `manifest` digest and `withdrawn` sequence. |
 | `obsoletions` | package name | Obsoletion cutoff. |

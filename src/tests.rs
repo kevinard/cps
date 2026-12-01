@@ -1592,6 +1592,7 @@ build architecture="x86_64" epoch=1700000000 {{
             },
         )]),
         &crate::image::root::Root::open(&f.proto)?,
+        crate::attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("attestation.json"), evidence)?;
     publish_bundle(

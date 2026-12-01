@@ -848,12 +848,14 @@ pub(crate) struct PublisherConfig {
 
 pub(crate) struct BuildTrustConfig {
     minimum_builders: usize,
+    require_reproducible: bool,
     keys: Vec<PathBuf>,
 }
 
 impl BuildTrustConfig {
     pub(crate) fn load(&self, publisher_key: &[u8]) -> Result<BuildTrust> {
-        let trust = BuildTrust::load(self.minimum_builders, &self.keys)?;
+        let trust = BuildTrust::load(self.minimum_builders, &self.keys)?
+            .with_require_reproducible(self.require_reproducible);
         trust.check_publisher_trust(publisher_key)?;
         Ok(trust)
     }
@@ -877,7 +879,17 @@ pub(crate) fn read_build_trust(path: &Path) -> Result<BuildTrustConfig> {
 }
 
 fn build_trust_config(node: &KdlNode, parent: &Path) -> Result<BuildTrustConfig> {
-    let fields = Fields::read(node, 0, &["minimum-builders"], true)?;
+    let fields = Fields::read(node, 0, &["minimum-builders", "require-reproducible"], true)?;
+    let require_reproducible = fields
+        .properties
+        .get("require-reproducible")
+        .map(|value| {
+            value
+                .as_bool()
+                .context("require-reproducible must be #true or #false")
+        })
+        .transpose()?
+        .unwrap_or(false);
     let keys = node
         .children()
         .context("build-trust requires a builder-key block")?
@@ -893,6 +905,7 @@ fn build_trust_config(node: &KdlNode, parent: &Path) -> Result<BuildTrustConfig>
         .collect::<Result<_>>()?;
     Ok(BuildTrustConfig {
         minimum_builders: fields.integer("minimum-builders")?.unwrap_or(1),
+        require_reproducible,
         keys,
     })
 }

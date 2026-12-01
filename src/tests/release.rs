@@ -114,6 +114,7 @@ fn attach_evidence(
             },
         )]),
         &crate::image::root::Root::open(&fixture.proto)?,
+        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("build.kdl"), &recipe)?;
     crate::build::write_explicit_outputs(&bundle, &[("manifest.kdl", &manifest_bytes)])?;
@@ -225,6 +226,7 @@ publisher "tools" {{ repository {:?}; trust-root {:?}; }}
             },
             &BTreeMap::new(),
             &crate::image::root::Root::open(&bundle.join("proto"))?,
+            attestation::BuildRuns::Reproducible,
         )?;
         fs::write(bundle.join("attestation.json"), envelope)?;
         Ok(())
@@ -2704,6 +2706,7 @@ package "runtime/libcc" publisher="canopa" {
         },
         &artifacts,
         &crate::image::root::Root::open(&bundle.join("proto"))?,
+        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("attestation.json"), &envelope)?;
     let compiler = "cps://canopa/devel/compiler@2.1.0-1";
@@ -2874,6 +2877,7 @@ package "test/rebuild" publisher="canopa" version="1.0.0-0" {
             },
         )]),
         &crate::image::root::Root::open(&bundle.join("proto"))?,
+        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("attestation.json"), &envelope)?;
     let policy = |archive: &str| {
@@ -7587,6 +7591,7 @@ fn verified_toolchains_reject_a_false_absent_bootstrap_claim() -> Result<()> {
             },
             &BTreeMap::new(),
             &crate::image::root::Root::open(&bundle.join("proto"))?,
+            attestation::BuildRuns::Reproducible,
         )?;
         fs::write(bundle.join("attestation.json"), envelope)?;
         Ok(())
@@ -7605,5 +7610,357 @@ fn verified_toolchains_reject_a_false_absent_bootstrap_claim() -> Result<()> {
     assert!(publish().is_err());
     sign(&["build/compiler", "build/earlier"], &["build/missing"])?;
     publish()?;
+    Ok(())
+}
+
+#[test]
+fn single_run_build_publishes_and_updates_reproducibility_asynchronously() -> Result<()> {
+    let f = Fixture::new()?;
+    let builder = Fixture::new()?;
+    let witness = Fixture::new()?;
+    let work = f._dir.path().join("async-repro");
+    let bundle = work.join("bundle");
+    fs::create_dir_all(bundle.join("proto/usr/bin"))?;
+    fs::create_dir_all(bundle.join("proto/usr/lib"))?;
+    let bin_bytes = b"#!/bin/sh\necho hello\n";
+    let lib_bytes = b"library payload\n";
+    fs::write(bundle.join("proto/usr/bin/demo"), bin_bytes)?;
+    fs::write(bundle.join("proto/usr/lib/libdemo.a"), lib_bytes)?;
+
+    let app_manifest = concat!(
+        "schema-version 1 kind=\"package-manifest\"\n",
+        "package \"apps/demo\" publisher=\"canopa\" version=\"1.0.0-0\" {\n",
+        "    file \"usr/bin/demo\" mode=\"0755\"\n",
+        "}\n",
+    );
+    let lib_manifest = concat!(
+        "schema-version 1 kind=\"package-manifest\"\n",
+        "package \"library/demo\" publisher=\"canopa\" version=\"1.0.0-0\" {\n",
+        "    file \"usr/lib/libdemo.a\" mode=\"0644\"\n",
+        "}\n",
+    );
+    let recipe = format!(
+        r#"schema-version 1 kind="build-recipe"
+build architecture="x86_64" epoch=1700000000 {{
+    toolchain solver="sat-v2" {{
+        publisher "seed" catalog-sha256="{pin}" key-sha256="{pin}"
+        package "build/tool"
+    }}
+    manifest "app.kdl" sha256="{app_sha}"
+    manifest "lib.kdl" sha256="{lib_sha}"
+    script "true"
+}}
+"#,
+        pin = digest(b"seed"),
+        app_sha = digest(app_manifest.as_bytes()),
+        lib_sha = digest(lib_manifest.as_bytes()),
+    );
+    let reviewed = digest(recipe.as_bytes());
+    fs::write(bundle.join("build.kdl"), &recipe)?;
+    crate::build::write_explicit_outputs(
+        &bundle,
+        &[
+            ("app.kdl", app_manifest.as_bytes()),
+            ("lib.kdl", lib_manifest.as_bytes()),
+        ],
+    )?;
+
+    let parsed = build::parse(&recipe)?;
+    let manifests = vec![parse_manifest(app_manifest)?, parse_manifest(lib_manifest)?];
+    let artifacts = BTreeMap::from([
+        (
+            "usr/bin/demo".to_owned(),
+            FileDigest {
+                sha256: digest(bin_bytes),
+                size: bin_bytes.len() as u64,
+            },
+        ),
+        (
+            "usr/lib/libdemo.a".to_owned(),
+            FileDigest {
+                sha256: digest(lib_bytes),
+                size: lib_bytes.len() as u64,
+            },
+        ),
+    ]);
+    let toolchain = || Toolchain {
+        publishers: parsed.toolchain.clone(),
+        absent_bootstrap_packages: Default::default(),
+        package_manifests: BTreeMap::from([(
+            "build/tool".into(),
+            PinnedPackage {
+                publisher: "seed".into(),
+                version: "1.0.0-0".parse().unwrap(),
+                sha256: digest(b"tool"),
+            },
+        )]),
+    };
+    let sign_single = |key: &Path, dir: &Path| -> Result<()> {
+        let envelope = attestation::sign(
+            &crate::repo::SigningKey::open(key)?,
+            &manifests,
+            &parsed,
+            recipe.as_bytes(),
+            toolchain(),
+            &artifacts,
+            &crate::image::root::Root::open(&dir.join("proto"))?,
+            attestation::BuildRuns::Single,
+        )?;
+        fs::write(dir.join("attestation.json"), envelope)?;
+        Ok(())
+    };
+    sign_single(&builder.private, &bundle)?;
+
+    fs::create_dir_all(&f.repo)?;
+    fs::write(
+        f.repo.join("publish-policy.kdl"),
+        format!(
+            concat!(
+                "schema-version 1 kind=\"publish-policy\"\n",
+                "publisher \"canopa\" archive-build-inputs=#true {{\n",
+                "    builder-key {:?}\n",
+                "    approve \"apps/demo\" version=\"1.0.0-0\" sha256=\"{reviewed}\"\n",
+                "    approve \"library/demo\" version=\"1.0.0-0\" sha256=\"{reviewed}\"\n",
+                "}}\n",
+            ),
+            builder.public,
+            reviewed = reviewed,
+        ),
+    )?;
+
+    let ids = publish_bundle(&f.repo, &bundle, &f.private, &builder.public, &reviewed)?;
+    let app = "cps://canopa/apps/demo@1.0.0-0";
+    let lib = "cps://canopa/library/demo@1.0.0-0";
+    assert_eq!(ids, vec![app, lib]);
+
+    // Single-run builds publish with full provenance and start as unverified.
+    let entries = crate::list_reproducibility(&f.repo, "canopa", &f.trust, None)?;
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.status == crate::ReproducibilityState::Unverified)
+    );
+
+    // Client build-trust accepts single-run attestations by default and rejects
+    // them when require-reproducible=#true is explicitly configured.
+    let trust_bytes = read_trust_root(&f.trust)?;
+    let release = snapshot(&f.repo, "canopa", &trust_bytes, None)?;
+    let default_trust_path = work.join("trust-default.kdl");
+    fs::write(
+        &default_trust_path,
+        format!(
+            "schema-version 1 kind=\"build-trust\"\nbuild-trust {{\n    builder-key {:?}\n}}\n",
+            builder.public
+        ),
+    )?;
+    let strict_trust_path = work.join("trust-strict.kdl");
+    fs::write(
+        &strict_trust_path,
+        format!(
+            "schema-version 1 kind=\"build-trust\"\nbuild-trust require-reproducible=#true {{\n    builder-key {:?}\n}}\n",
+            builder.public
+        ),
+    )?;
+    let default_trust =
+        crate::kdl_format::read_build_trust(&default_trust_path)?.load(&trust_bytes)?;
+    let strict_trust =
+        crate::kdl_format::read_build_trust(&strict_trust_path)?.load(&trust_bytes)?;
+    for package in &release.packages {
+        release.builds.verify(&f.repo, [&default_trust], package)?;
+        let Err(error) = release.builds.verify(&f.repo, [&strict_trust], package) else {
+            anyhow::bail!("strict build-trust accepted a single-run attestation");
+        };
+        assert!(
+            format!("{error:#}").contains("requires a reproducible build attestation"),
+            "{error:#}"
+        );
+    }
+
+    // Mark the build non-reproducible; both sibling packages are updated together.
+    let (_, marked) =
+        crate::mark_non_reproducible(&f.repo, &f.private, app, Some("embeds build timestamp"))?;
+    assert_eq!(marked, vec![app, lib]);
+    let non_repro = crate::list_reproducibility(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        Some(crate::ReproducibilityState::NonReproducible),
+    )?;
+    assert_eq!(non_repro.len(), 2);
+    assert!(
+        non_repro
+            .iter()
+            .all(|entry| entry.reason.as_deref() == Some("embeds build timestamp"))
+    );
+
+    // A tampered rebuild is rejected and leaves status unchanged.
+    let tampered = work.join("tampered");
+    copy_tree(&bundle, &tampered)?;
+    fs::write(
+        tampered.join("proto/usr/bin/demo"),
+        b"#!/bin/sh\necho diff\n",
+    )?;
+    let error =
+        crate::record_reproducible_rebuild(&f.repo, &f.private, app, &tampered, None).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("rebuilt payload"),
+        "{error:#}"
+    );
+
+    // A matching rebuild signed by a separate witness promotes both sibling
+    // packages to reproducible and clears the non-reproducible reason.
+    let rebuilt = work.join("rebuilt");
+    copy_tree(&bundle, &rebuilt)?;
+    sign_single(&witness.private, &rebuilt)?;
+    let (_, payloads, verified_pkgs) = crate::record_reproducible_rebuild(
+        &f.repo,
+        &f.private,
+        app,
+        &rebuilt,
+        Some(&witness.public),
+    )?;
+    assert_eq!(payloads, 2);
+    assert_eq!(verified_pkgs, vec![app, lib]);
+    let repro = crate::list_reproducibility(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        Some(crate::ReproducibilityState::Reproducible),
+    )?;
+    assert_eq!(repro.len(), 2);
+    let expected_witness = digest(&crate::repo::read_key(&witness.public)?);
+    assert!(repro.iter().all(|entry| {
+        entry.reason.is_none() && entry.witness_key.as_deref() == Some(expected_witness.as_str())
+    }));
+
+    // Once verified reproducible, a build cannot be downgraded back to non-reproducible.
+    let error = crate::mark_non_reproducible(&f.repo, &f.private, lib, Some("nope")).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already verified reproducible"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn publish_policy_require_reproducible_gates_single_run_builds() -> Result<()> {
+    let f = Fixture::new()?;
+    let worker_a = Fixture::new()?;
+    let worker_b = Fixture::new()?;
+    let work = f._dir.path().join("policy-repro");
+    let bundle = work.join("bundle");
+    fs::create_dir_all(bundle.join("proto/usr/bin"))?;
+    let bytes = b"payload\n";
+    fs::write(bundle.join("proto/usr/bin/demo"), bytes)?;
+
+    let manifest = concat!(
+        "schema-version 1 kind=\"package-manifest\"\n",
+        "package \"apps/demo\" publisher=\"canopa\" version=\"1.0.0-0\" {\n",
+        "    file \"usr/bin/demo\" mode=\"0755\"\n",
+        "}\n",
+    );
+    let recipe = format!(
+        r#"schema-version 1 kind="build-recipe"
+build architecture="x86_64" epoch=1700000000 {{
+    toolchain solver="sat-v2" {{
+        publisher "seed" catalog-sha256="{pin}" key-sha256="{pin}"
+        package "build/tool"
+    }}
+    manifest "manifest.kdl" sha256="{sha}"
+    script "true"
+}}
+"#,
+        pin = digest(b"seed"),
+        sha = digest(manifest.as_bytes()),
+    );
+    let reviewed = digest(recipe.as_bytes());
+    fs::write(bundle.join("build.kdl"), &recipe)?;
+    crate::build::write_explicit_outputs(&bundle, &[("manifest.kdl", manifest.as_bytes())])?;
+
+    let parsed = build::parse(&recipe)?;
+    let parsed_manifest = parse_manifest(manifest)?;
+    let artifacts = BTreeMap::from([(
+        "usr/bin/demo".to_owned(),
+        FileDigest {
+            sha256: digest(bytes),
+            size: bytes.len() as u64,
+        },
+    )]);
+    let sign = |key: &Path, runs: attestation::BuildRuns| -> Result<Vec<u8>> {
+        attestation::sign(
+            &crate::repo::SigningKey::open(key)?,
+            std::slice::from_ref(&parsed_manifest),
+            &parsed,
+            recipe.as_bytes(),
+            Toolchain {
+                publishers: parsed.toolchain.clone(),
+                absent_bootstrap_packages: Default::default(),
+                package_manifests: BTreeMap::from([(
+                    "build/tool".into(),
+                    PinnedPackage {
+                        publisher: "seed".into(),
+                        version: "1.0.0-0".parse().unwrap(),
+                        sha256: digest(b"tool"),
+                    },
+                )]),
+            },
+            &artifacts,
+            &crate::image::root::Root::open(&bundle.join("proto"))?,
+            runs,
+        )
+    };
+
+    fs::create_dir_all(&f.repo)?;
+    fs::write(
+        f.repo.join("publish-policy.kdl"),
+        format!(
+            concat!(
+                "schema-version 1 kind=\"publish-policy\"\n",
+                "publisher \"canopa\" require-reproducible=#true {{\n",
+                "    builder-key {:?}\n",
+                "    builder-key {:?}\n",
+                "    approve \"apps/demo\" version=\"1.0.0-0\" sha256=\"{reviewed}\"\n",
+                "}}\n",
+            ),
+            worker_a.public,
+            worker_b.public,
+            reviewed = reviewed,
+        ),
+    )?;
+
+    // One builder with a single run is rejected under require-reproducible=#true.
+    fs::write(
+        bundle.join("attestation.json"),
+        sign(&worker_a.private, attestation::BuildRuns::Single)?,
+    )?;
+    let error =
+        publish_bundle(&f.repo, &bundle, &f.private, &worker_a.public, &reviewed).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("publish policy requires a reproducible build"),
+        "{error:#}"
+    );
+
+    // A second distinct builder witnessing the same single-run statement satisfies it.
+    let witness_att = work.join("witness-attestation.json");
+    fs::write(
+        &witness_att,
+        sign(&worker_b.private, attestation::BuildRuns::Single)?,
+    )?;
+    crate::publish_witnessed_bundle_with_sources(
+        &f.repo,
+        &bundle,
+        &f.private,
+        &worker_a.public,
+        &reviewed,
+        &[crate::BuildWitness {
+            key: worker_b.public.clone(),
+            attestation: witness_att,
+        }],
+        None,
+    )?;
+    let entries = crate::list_reproducibility(&f.repo, "canopa", &f.trust, None)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, crate::ReproducibilityState::Reproducible);
     Ok(())
 }
