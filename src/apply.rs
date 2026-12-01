@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    boot::kernel::Artifacts,
     image::{
         Image, Managed, Publisher, Settings, State, StateDelta, accounts,
         root::{self, DirSyncs, Fingerprint, ReplacementSource, Root},
@@ -25,7 +24,7 @@ use crate::{
         stage_blob,
     },
     systemd::{self, Action as SystemdAction},
-    triggers::{self, TriggerRun},
+    triggers,
     verify::{Checked, Contents, check_transaction_state, manifest_paths_since},
 };
 
@@ -70,35 +69,38 @@ impl Journal {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Progress {
+    forward: Steps,
+    /// Progress of an abort. Once recorded, the transaction only goes back:
+    /// resume and abort both finish returning to the committed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    abort: Option<Steps>,
+}
+
+impl Progress {
+    /// The steps of the direction the transaction now runs in.
+    fn current(&mut self) -> &mut Steps {
+        self.abort.as_mut().unwrap_or(&mut self.forward)
+    }
+}
+
+/// The steps that a transaction, or its abort, has completed.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Steps {
+    /// Every journaled path is in its new state, or for an abort, back in
+    /// its state before the transaction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     files_ready: bool,
+    /// Live service jobs that run around the writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live_jobs: Option<systemd::LiveJobs>,
     /// How many of the plan's triggers have run and published their outputs.
     #[serde(default, skip_serializing_if = "is_zero")]
     triggers_done: usize,
-    /// Progress of an abort. Once recorded, the transaction only goes back:
-    /// resume and abort both finish returning to the committed revision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    abort: Option<AbortProgress>,
 }
 
 fn is_zero(count: &usize) -> bool {
     *count == 0
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct AbortProgress {
-    /// Every journaled path is back in its state before the transaction.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    files_ready: bool,
-    /// Live service jobs that the abort runs around its writes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    live_jobs: Option<systemd::LiveJobs>,
-    /// How many of the inverse plan's triggers have run and published their outputs.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    triggers_done: usize,
 }
 
 /// The journal under the mode its transaction runs in.
@@ -127,10 +129,6 @@ struct PendingWork<'a> {
     writes: &'a [Write],
     next: &'a StateDelta,
     systemd: &'a [SystemdAction],
-    triggers: &'a [TriggerRun],
-    retired_triggers: &'a [TriggerRun],
-    triggers_done: usize,
-    kernel_install: Option<&'a Artifacts>,
     files_ready: bool,
 }
 
@@ -154,11 +152,7 @@ impl PendingRecord {
             writes: &journal.plan.writes,
             next: &journal.next,
             systemd: &journal.plan.systemd,
-            triggers: &journal.plan.triggers,
-            retired_triggers: &journal.plan.retired_triggers,
-            triggers_done: self.progress.triggers_done,
-            kernel_install: journal.plan.kernel_install.as_ref(),
-            files_ready: self.progress.files_ready,
+            files_ready: self.progress.forward.files_ready,
         }
     }
 
@@ -184,15 +178,14 @@ pub(crate) fn sample_pending_record(
         plan,
         next,
     };
-    let progress = Progress {
+    let steps = Steps {
         files_ready: true,
         live_jobs: None,
         triggers_done: 1,
-        abort: Some(AbortProgress {
-            files_ready: true,
-            live_jobs: None,
-            triggers_done: 1,
-        }),
+    };
+    let progress = Progress {
+        forward: steps.clone(),
+        abort: Some(steps),
     };
     Ok(serde_json::json!({
         "data": JournalRecord::Journaled(Box::new(journal)),
@@ -646,11 +639,14 @@ pub(crate) fn apply_to_image(
             JournalRecord::Journaled(journal)
         },
         progress: Progress {
-            live_jobs: match &after {
-                AfterFiles::Live(jobs) => Some(jobs.clone()),
-                _ => None,
+            forward: Steps {
+                live_jobs: match &after {
+                    AfterFiles::Live(jobs) => Some(jobs.clone()),
+                    _ => None,
+                },
+                ..Steps::default()
             },
-            ..Progress::default()
+            abort: None,
         },
     };
     // Fingerprints and ELF metadata learned above join the pending record's
@@ -820,7 +816,7 @@ fn resume_pending(
     let after = if live {
         check_live_plan(plan, repair.unwrap_or(&BTreeSet::new()))?;
         let services = systemd::LiveServices::plan(plan, state, &next);
-        if let Some(jobs) = &pending.progress.live_jobs {
+        if let Some(jobs) = &pending.progress.forward.live_jobs {
             services.check_jobs(jobs)?;
             AfterFiles::Live(jobs.clone())
         } else {
@@ -834,9 +830,9 @@ fn resume_pending(
         "pending transaction has an invalid final phase"
     );
     if let AfterFiles::Live(jobs) = &after
-        && pending.progress.live_jobs.is_none()
+        && pending.progress.forward.live_jobs.is_none()
     {
-        pending.progress.live_jobs = Some(jobs.clone());
+        pending.progress.forward.live_jobs = Some(jobs.clone());
         image.update_pending(&pending.progress)?;
     }
     let stage = image.stage()?;
@@ -938,13 +934,13 @@ fn abort_pending(
                 .as_ref()
                 .map(|services| -> Result<_> {
                     let mut jobs = services.active_jobs()?;
-                    if let Some(forward) = &pending.progress.live_jobs {
+                    if let Some(forward) = &pending.progress.forward.live_jobs {
                         jobs.start_stopped_by(forward);
                     }
                     Ok(jobs)
                 })
                 .transpose()?;
-            pending.progress.abort = Some(AbortProgress {
+            pending.progress.abort = Some(Steps {
                 files_ready: false,
                 live_jobs,
                 triggers_done: 0,
@@ -960,7 +956,7 @@ fn abort_pending(
         (None, Some(_)) => {}
     }
     payloads.stage(&image.root, &stage)?;
-    let progress = pending.progress.abort.as_mut().expect("recorded abort");
+    let progress = pending.progress.current();
     let mut jobs = progress.live_jobs.clone();
     let files_ready = progress.files_ready;
     // ExecStop can need the very files that the abort will remove.
@@ -992,12 +988,7 @@ fn abort_pending(
         || !inverse.retired_triggers.is_empty()
         || inverse.kernel_install.is_some();
     if actions && !files_ready {
-        pending
-            .progress
-            .abort
-            .as_mut()
-            .expect("recorded abort")
-            .files_ready = true;
+        pending.progress.current().files_ready = true;
         image.update_pending(&pending.progress)?;
     }
     let mut observed = BTreeMap::new();
@@ -1007,38 +998,17 @@ fn abort_pending(
         } else {
             systemd::offline_path(&image.root)?
         };
-        if !inverse.systemd.is_empty() {
-            systemd::run(&image.root, &path, &inverse.systemd, base, live)?;
-        }
         // Generated outputs follow the restored files, exactly as after
-        // applying a plan from `next` to `base`. Retiring and pruning are
-        // idempotent, and each completed trigger is journaled, so a resumed
-        // abort runs only the rest.
-        if !inverse.triggers.is_empty() || !inverse.retired_triggers.is_empty() {
-            triggers::retire(&image.root, &inverse.retired_triggers, &next, base)?;
-            root::test_point("abort-retired");
-            let done = pending
-                .progress
-                .abort
-                .as_ref()
-                .map_or(0, |abort| abort.triggers_done);
-            for (index, run) in inverse.triggers.iter().enumerate().skip(done) {
-                root::test_point(&format!("abort-trigger-{index}"));
-                triggers::run(&image.root, &stage, &path, run, base)?;
-                pending
-                    .progress
-                    .abort
-                    .as_mut()
-                    .expect("recorded abort")
-                    .triggers_done = index + 1;
-                image.update_pending(&pending.progress)?;
-            }
-            triggers::prune(&image.root, &inverse.writes, base)?;
-            root::test_point("abort-pruned");
-        }
-        if let Some(kernel) = &inverse.kernel_install {
-            kernel.prepare(image, &path, &base.settings)?;
-        }
+        // applying a plan from `next` to `base`.
+        run_actions(
+            image,
+            &stage,
+            &mut pending.progress,
+            &inverse,
+            (&next, base),
+            &path,
+            live,
+        )?;
         // Each journaled path is back in its state before the transaction.
         // That state differs from the committed manifest where the path
         // had drifted before the transaction replaced it, or where a
@@ -1306,7 +1276,7 @@ fn finish(
     if let AfterFiles::Live(jobs) = &mut after
         && jobs.stop_removed_units()?
     {
-        pending.progress.live_jobs = Some(jobs.clone());
+        pending.progress.forward.live_jobs = Some(jobs.clone());
         image.update_pending(&pending.progress)?;
     }
     let work = pending.work();
@@ -1343,10 +1313,9 @@ fn finish(
     }
     systemd::clean_enablement(&image.root, work.writes, &next.paths)?;
     if !work.files_ready && !matches!(after, AfterFiles::None) {
-        pending.progress.files_ready = true;
+        pending.progress.forward.files_ready = true;
         image.update_pending(&pending.progress)?;
     }
-    let work = pending.work();
     if let Some(stage_packages) = repair {
         written.extend(restore_pending_paths(
             &image.root,
@@ -1363,26 +1332,17 @@ fn finish(
             AfterFiles::Live(_) => Path::new("/"),
             AfterFiles::None => unreachable!(),
         };
-        if !work.systemd.is_empty() {
-            systemd::run(&image.root, path, work.systemd, next, pending.is_live())?;
-        }
-        if !work.triggers.is_empty() || !work.retired_triggers.is_empty() {
-            // Retiring and pruning are idempotent. Each completed trigger is
-            // journaled, so a resumed transaction runs only the rest.
-            triggers::retire(&image.root, work.retired_triggers, base, next)?;
-            let runs = &pending.record.journal().plan.triggers;
-            for (index, run) in runs.iter().enumerate().skip(work.triggers_done) {
-                triggers::run(&image.root, stage, path, run, next)?;
-                pending.progress.triggers_done = index + 1;
-                image.update_pending(&pending.progress)?;
-            }
-            triggers::prune(&image.root, pending.work().writes, next)?;
-            root::test_point("triggers");
-        }
+        let live = pending.is_live();
+        run_actions(
+            image,
+            stage,
+            &mut pending.progress,
+            &pending.record.journal().plan,
+            (base, next),
+            path,
+            live,
+        )?;
         let work = pending.work();
-        if let Some(kernel) = work.kernel_install {
-            kernel.prepare(image, path, &next.settings)?;
-        }
         let phase = if pending.is_live() { "live" } else { "offline" };
         let repaired = (pending.is_live() && pending.journal().plan.is_recovery()).then(|| {
             work.writes
@@ -1428,6 +1388,48 @@ fn finish(
     )?;
     discard_stage(image);
     Ok(revision)
+}
+
+/// Run what follows the files of `plan`, which takes the image from the
+/// first state to the second: its systemd actions, its trigger retirements
+/// and runs, the pruning of generated outputs, and its kernel installation.
+/// A transaction and its abort share this. Retiring and pruning are
+/// idempotent, and each completed trigger is journaled in the current
+/// steps, so a resumed run does only the rest.
+fn run_actions(
+    image: &mut Image,
+    stage: &Root,
+    progress: &mut Progress,
+    plan: &Plan,
+    (from, to): (&State, &State),
+    path: &Path,
+    live: bool,
+) -> Result<()> {
+    let abort = progress.abort.is_some();
+    if !plan.systemd.is_empty() {
+        systemd::run(&image.root, path, &plan.systemd, to, live)?;
+    }
+    if !plan.triggers.is_empty() || !plan.retired_triggers.is_empty() {
+        triggers::retire(&image.root, &plan.retired_triggers, from, to)?;
+        if abort {
+            root::test_point("abort-retired");
+        }
+        let done = progress.current().triggers_done;
+        for (index, run) in plan.triggers.iter().enumerate().skip(done) {
+            if abort {
+                root::test_point(&format!("abort-trigger-{index}"));
+            }
+            triggers::run(&image.root, stage, path, run, to)?;
+            progress.current().triggers_done = index + 1;
+            image.update_pending(progress)?;
+        }
+        triggers::prune(&image.root, &plan.writes, to)?;
+        root::test_point(if abort { "abort-pruned" } else { "triggers" });
+    }
+    if let Some(kernel) = &plan.kernel_install {
+        kernel.prepare(image, path, &to.settings)?;
+    }
+    Ok(())
 }
 
 fn discard_stage(image: &Image) {
