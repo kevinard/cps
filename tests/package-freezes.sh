@@ -26,7 +26,7 @@ publish 1.0.0-0
 mv repo offline-repo
 "$cps" freeze --root image -y --reason 'Validate tool compatibility' test/tool
 "$cps" list --root image --frozen | tee frozen.txt
-grep -F $'test/tool\t1.0.0-0\t"Validate tool compatibility"' frozen.txt
+grep -F $'test/tool\t1.0.0-0\tValidate tool compatibility' frozen.txt
 mv offline-repo repo
 publish 2.0.0-0
 "$cps" upgrade --root image -y
