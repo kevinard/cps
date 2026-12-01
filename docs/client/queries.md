@@ -2,11 +2,11 @@
 
 [Documentation](../README.md) · [Clients](README.md)
 
-CPS comes with offline and catalog query commands for finding software, checking
-which package owns a file, and tracing why a dependency is installed. On a
-running system, run them directly without `--root`; pass `--root DIR` whenever
-you want to inspect an inactive image instead. Add `--json` to any query
-command for scripting.
+Query commands inspect installed packages and local or cached catalogs without
+changing the system. Omit `--root` on a running system, pass `--root DIR` for an
+inactive image, and add `--json` to any query for scripts (see
+[JSON output](../reference/json.md) and the command man pages in
+[CLI reference](../reference/README.md)).
 
 ## On this page
 
@@ -15,12 +15,8 @@ command for scripting.
 - [Ownership, contents, and dependencies](#ownership-contents-and-dependencies)
 - [Mark local requests](#mark-local-requests)
 - [Package selectors and versions](#package-selectors-and-versions)
-  - [How commands match versions](#how-commands-match-versions)
-  - [How CPS compares versions](#how-cps-compares-versions)
 
 ## List, search, and show packages
-
-Start with `list`, `search`, and `info` to see what is installed or available:
 
 ```sh
 cps list
@@ -30,69 +26,50 @@ cps search htop
 cps info apps/htop
 ```
 
-`cps list` prints installed packages and whether each was requested explicitly
-or pulled in as a dependency. You can narrow it with glob patterns (`*` and `?`
-match either the full name or its last segment, so `editor` matches
-`apps/editor`; unmatched patterns exit with an error). Pass `--available` to
-list the newest catalog version of every package (plus `--all-versions` for
-every version across every publisher), `--intent` to compare your local
-requests against your signed profile's roles, or `--frozen` to view active
-[freezes](configuration.md).
+`cps list` shows installed packages and whether each was explicitly requested or
+installed automatically. Glob patterns (`*`, `?`) match either the full name or
+its last segment (`editor` matches `apps/editor`). Useful flags: `--available`
+(newest catalog versions), `--all-versions`, `--intent` (local requests vs.
+signed profile roles), and `--frozen` (see
+[cps-list(1)](../reference/man/cps-list.1)).
 
 `cps search` matches package names and signed summaries case-insensitively (add
-`--installed` to search only what is on disk).
+`--installed` to search only installed packages). `cps info` shows metadata for
+the installed version first, or the newest available version if not installed
+(pass `--available` for both or `--manifest` for the full KDL manifest).
 
-`cps info` prints metadata from a package's verified manifest — showing the
-installed copy first, or the newest available version if it isn't installed.
-Pass `--available` to inspect the catalog version alongside an installed one,
-or `--manifest` to print the full KDL manifest. Installed queries work offline;
-available queries read your local repository or cache.
-
-To see which publisher and version CPS would pick for a package — along with
-catalog pins, freezes, profile rules, and build-trust requirements — run
-`cps policy`:
+To check which publisher and version CPS would select — including catalog pins,
+freezes, profile rules, and build-trust checks — run `cps policy`:
 
 ```sh
 cps policy --probe apps/htop@1.0.0-0
 ```
 
-Passing `--probe` runs the normal install planner for that exact selector and
-shows whether it can be installed. (To diagnose why a full system upgrade held
-a package back, use `sudo cps upgrade --check --explain NAME` instead.)
+`--probe` runs the install planner for that selector to verify it can be
+installed. (For why a full upgrade held a package back, use
+`sudo cps upgrade --check --explain NAME`.)
 
 ## Find which package ships a file
 
-If you know a command name or file path and want to find which available
-package provides it, pass an exact basename or path (with or without a leading
-`/`) to `cps search --file`:
+Pass an exact basename or path (with or without a leading `/`) to search
+available packages across trusted publishers:
 
 ```sh
 cps search --file htop
 cps search --file /usr/bin/htop
 ```
 
-CPS checks the newest version of each package for your image's architecture
-across every trusted publisher, honoring your facets and profile pins. It
-prints the matching package ID and root-relative path, or exits with status `3`
-if nothing matches (see [exit statuses](../reference/exit-status.md)). Because
-it reads cached or local manifests, it works even with an index-only mirror
-cache.
-
-<details markdown="1">
-<summary>Speeding up file lookups with a basename index</summary>
-
-Publishers can run `cps repo index-files --repo REPO --key KEY` to attach a
-signed basename index to their catalog (subsequent releases regenerate it
-automatically). Searches then open only candidate manifests while still
-verifying their file actions and digests. Mirror export and sync carry the
-index alongside the signed catalog.
-
-</details>
+CPS checks the newest version matching your image's architecture, facets, and
+profile pins, and exits with status `3` if nothing matches (see
+[exit statuses](../reference/exit-status.md)). It reads cached or local
+manifests, so it works even with an index-only mirror cache. If a publisher
+enables a [catalog file index](../publisher/publishing.md#enable-catalog-file-indexes),
+lookups skip opening unrelated manifests automatically.
 
 ## Ownership, contents, and dependencies
 
-These five commands read your committed image database completely offline and
-all accept `--json`:
+These five commands work completely offline against your committed image
+database:
 
 ```sh
 cps owner /usr/bin/htop
@@ -102,81 +79,49 @@ cps rdeps library/ncurses
 cps why library/ncurses
 ```
 
-- `cps owner PATH` prints every installed package ID that owns that exact path
-  (shared directories can list multiple owners). It exits with status `3` if no
-  package owns the path, including implicit parent directories.
-- `cps contents SELECTOR` prints the sorted, root-relative paths owned by an
-  installed package from committed metadata (so locally deleted files still
-  appear, while files excluded by facets or variants are omitted).
-- `cps deps` and `cps rdeps` list direct installed dependencies and reverse
-  dependencies, including providers of `require-any`, `require-capability`
-  (such as generated `cap/elf/...` shared-library capabilities), and active
-  `conditional` requirements.
-- `cps why` explains why an installed package is there: your explicit request
-  (if any), its role in the signed profile (`root` or `dependency`), direct
-  dependents, `Recommended by` entries, and — for dependencies — a shortest
-  chain of active requirements back to a local request or profile root.
+- `cps owner PATH` prints every installed package owning that exact path (exits
+  `3` if unowned, including implicit parent directories).
+- `cps contents SELECTOR` lists the sorted root-relative paths owned by an
+  installed package according to committed metadata.
+- `cps deps` and `cps rdeps` show direct installed dependencies and reverse
+  dependencies (including `require-any`, capabilities, and active conditionals).
+- `cps why` explains why a package is installed: explicit request, signed
+  profile role, direct dependents, recommenders, and a shortest requirement
+  chain back to a local request or profile root.
 
 ## Mark local requests
 
-If a package was originally installed as a dependency and you want to keep it
-even when nothing else depends on it anymore, mark it explicit:
+Keep a package that was pulled in as a dependency, or release a local request so
+`cps autoremove` (or a profile update) can remove it once nothing needs it:
 
 ```sh
 sudo cps mark explicit library/sqlite
+sudo cps mark automatic library/sqlite
 ```
 
-To clear a local request later so `cps autoremove` (or a signed profile update)
-can clean it up once nothing requires it, run `sudo cps mark automatic NAME`.
-Both commands work offline, accept installed names or package IDs, and never
-touch files on disk. Clearing a local request on a signed profile root leaves
-it installed, since the profile still protects it.
+Both work offline without touching files on disk. Marking a signed profile root
+as `automatic` still keeps it installed while the profile requires it.
 
 ## Package selectors and versions
 
-Whenever a command accepts a package selector, you can write it as narrowly or
-broadly as you need:
+Commands that take a package selector accept any level of specificity:
 
 | Selector | Selects |
 | --- | --- |
-| `apps/htop` | The package from the first publisher in search order that offers it |
+| `apps/htop` | The package from the first publisher in search order offering it |
 | `apps/htop@1.0.0-0` | That version, keeping publisher search order |
 | `cps://canopa/apps/htop` | The package from the `canopa` publisher |
 | `cps://canopa/apps/htop@1.0.0-0` | One exact package ID (publisher, name, and version) |
 
-### How commands match versions
+CPS compares versions using dpkg rules in the order **epoch**, **release**, and
+**revision** (`1.0~rc1` < `1.0-rc1` < `1.0` < `1.0.1`; `2.0.0`, `2.0.0-0`, and
+`0:02.0.0` represent the same release). Planning commands (`install`, `freeze`,
+`mark`) match by **release meaning**, whereas query commands and
+`install --build-deps` match the **exact recorded spelling** — and single-package
+commands like `remove` and `repair` accept bare package names only. Plans never
+swap an installed package to a different spelling of the same release unless you
+ask for it explicitly.
 
-Planning and state-change commands (`install`, `freeze`, `mark`) match versions
-by **release meaning**, so `apps/htop@1.0.0` matches a package published as
-`1.0.0-0` (preferring the exact spelling if both exist).
-
-Query commands (`info`, `contents`, `deps`, `rdeps`, `why`, `verify`) and
-`install --build-deps` match the **exact recorded version spelling**. Commands
-that act on a single installed package (`remove`, `repair`,
-`facet list --package`, `kernel livepatch apply-package`) accept **bare package
-names** only, without `@VERSION` or `cps://`. Freezes record the spelling of
-the package they hold, and signed compositions name exact package IDs.
-
-### How CPS compares versions
-
-CPS compares versions by meaning in the order **epoch**, **release**, and
-**packaging revision**, following dpkg rules. Omitted epochs and revisions
-count as zero, digit runs compare numerically (`rc10` follows `rc2`), `~` sorts
-before everything, and `-` followed by a letter marks a pre-release:
-`1.0~rc1` < `1.0-rc1` < `1.0` < `1.0.1`, while `2.0.0`, `2.0.0-0`, and
-`0:02.0.0` represent the same release.
-
-<details markdown="1">
-<summary>Spelling stability and dependency constraints</summary>
-
-- A plan never replaces an installed package with another spelling of the same
-  release unless an `@VERSION` selector or a freeze explicitly asks for it.
-- Dependency constraints (shown by `cps info`) use the same semantic ordering:
-  `>=2.0.0-0` accepts `2.0.0`, and `<2.0.0` rejects `2.0.0-0`.
-- For `require-any` dependencies, CPS keeps a compatible installed provider and
-  otherwise tries alternatives in the order listed.
-- For the full grammar, see [Versions](../maintainer/manifests.md#versions),
-  [Version constraints](../maintainer/manifests.md#version-constraints), and
-  [Alternatives and conditions](../maintainer/manifests.md#alternatives-and-conditions).
-
-</details>
+For the full version and constraint grammar, see
+[Versions](../maintainer/manifests.md#versions) and
+[Version constraints](../maintainer/manifests.md#version-constraints).

@@ -26,7 +26,7 @@ DEFAULT_BRANCH = "main"
 SITE_MARKER = ".cps-docs-site"
 
 GROUPS = {
-    "Start here": ("", ["README.md", "quickstart.md", "concepts.md"]),
+    "Start here": ("", ["README.md", "quickstart.md", "features.md", "concepts.md"]),
     "Setup guides": ("setups", None),
     "Clients": ("client", None),
     "Package maintainers": ("maintainer", None),
@@ -360,7 +360,7 @@ class SiteLinks(Treeprocessor):
                 path = f"{self.repository}/{kind}/{quote(self.branch, safe='/')}/{quote(target.relative_to(ROOT).as_posix())}"
             link.set("href", urlunsplit(url._replace(path=path)))
 
-        if self.source.name == "README.md" and self.source.parent != DOCS / "reference":
+        if self.source.name in ("README.md", "features.md") and self.source.parent != DOCS / "reference":
             upgrade_overview_card_lists(root)
 
         add_heading_anchors(root)

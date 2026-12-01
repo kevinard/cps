@@ -15,7 +15,7 @@ nothing matches.
 | `owner`, `contents`, `deps`, `rdeps` | An array of package IDs or paths |
 | `why` | The package's local request, signed profile role, dependents, recommenders, and the dependency path that keeps it installed |
 | `verify` | An array of findings, each with `is_error` and `message` |
-| `history`, `status` | `history` prints an array of transactions (or a single transaction object when given `PLAN_SHA256`), each with its `operation` and `details` (`null` when another CPS version recorded them). `status` prints the image revision and pending transaction (on the running system adding `running`, `next_boot`, `trial`, `publishers`, and `publisher_error` when publisher freshness cannot be read); `status --plan PLAN` prints the plan's `TransactionProgress` object |
+| `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision and pending transaction (plus `running`, `next_boot`, `trial`, `publishers`, and `publisher_error` on a live host); `status --plan PLAN` prints `TransactionProgress` |
 | `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
 | `publisher list` | An array of publishers: `name`, `repository` |

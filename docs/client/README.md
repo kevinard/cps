@@ -4,12 +4,8 @@
 [CLI reference](../reference/README.md)
 
 Day-to-day commands for installing, updating, inspecting, and recovering CPS
-systems and images.
-
-If you are working on a **running Btrfs machine**, run commands directly with
-`sudo`. If you are working on an **offline directory or staging root**, pass
-`--root PATH` to the same commands. Both paths use the same journaled
-transactions, so an interrupted change can always be resumed or aborted.
+systems and images. Run commands directly with `sudo` on a **running Btrfs
+machine**, or pass `--root PATH` to operate on an **offline directory**.
 
 ## Everyday guides
 

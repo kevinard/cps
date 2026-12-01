@@ -3,40 +3,33 @@
 [Documentation](../README.md) · [Quickstart](../quickstart.md) ·
 [Concepts](../concepts.md)
 
-Use `cps --help` to list commands by task and `cps COMMAND --help` for
-arguments, options, and examples. For a nested command, use the full path, for example
-`cps repo sync --help` or `cps repo trust rotate --help`. Follow the
-synopsis for the command you are using.
+Use `cps --help` to list commands by task and `cps COMMAND --help` (including
+nested paths like `cps repo sync --help`) for exact syntax and options.
 
-The commands that change an image share their options. Without `--root`,
-they change the running system described by `--config`, which defaults to
-`/etc/cps/image.kdl`. With `--root IMAGE`, they change that inactive image:
-they plan the change, ask for confirmation, fetch its payloads, and apply
-it. `-y` confirms without a prompt, `-n` previews the change, and
-`--save-plan PLAN` writes the plan for `cps fetch` and `cps apply`.
-`--stage` stages a change on the running system in a trial boot
-environment, and `install` and `upgrade` accept `--no-refresh` to plan from
-the cached catalogs. Query and status commands read the running system
-unless you pass `--root`, print text, and accept `--json` for scripts.
-Signing commands take the private key as `--key`, and commands that write a
-new directory or file take it as `-o`/`--output`.
+Shared conventions across commands:
+
+- Without `--root`, image commands act on the running system configured by
+  `--config` (`/etc/cps/image.kdl`); pass `--root IMAGE` for an inactive image.
+- Mutating commands accept `-y` (skip confirmation), `-n` (dry run),
+  `--save-plan PLAN` (for `cps fetch` / `cps apply`), and `--stage` (trial boot
+  on the running system). `install` and `upgrade` accept `--no-refresh`.
+- Query and status commands accept `--json` (see [JSON output](json.md)).
+- Signing commands take `--key`; output paths take `-o`/`--output`.
+- Every command uses the [exit status table](exit-status.md): `0` success, `1`
+  error, `2` usage, `3` check found something, `4` prompt declined.
 
 ## Man pages
 
-Read the checked-in section 1 pages from the checkout.
+`cps(1)` lists all commands, and each top-level `cps-COMMAND(1)` page includes a
+**Subcommand reference** covering nested subcommands. Browse them directly in
+this site or read the roff files from a checkout:
 
 ```sh
 man -l docs/reference/man/cps.1
 man -l docs/reference/man/cps-install.1
-man -l docs/reference/man/cps-repo.1
 ```
 
-`cps(1)` lists every command. Each top-level command has its own page. A
-command with subcommands documents all of them, at every depth, under
-**Subcommand reference** on its page. For example, search for
-`cps repo trust rotate` in `cps-repo(1)`.
-
-These commands install the pages under your user account.
+To install the man pages for your user account:
 
 ```sh
 man_dir="${XDG_DATA_HOME:-$HOME/.local/share}/man"
@@ -45,19 +38,7 @@ install -m 0644 docs/reference/man/*.1 "$man_dir/man1/"
 man -M "$man_dir" cps
 ```
 
-Omit `-M` if the directory is already on your system's man search path.
-For a shared installation, put the pages in `man1/` under your system's
-local manual directory.
-
-Every command exits with a status from the [exit status table](exit-status.md):
-0 for success, 1 for an error, 2 for invalid usage, 3 when a check found
-something, and 4 when a prompt was declined. Commands that list or inspect
-state print [JSON](json.md) with `--json`.
-
 ## Commands by task
-
-Each link opens the command's manual page (or its roff source when browsing the
-repository directly; use the `man` commands above in a terminal).
 
 | Task | Commands | Guide |
 | --- | --- | --- |
@@ -80,17 +61,10 @@ repository directly; use the `man` commands above in a terminal).
 
 ## Configuration and data formats
 
-KDL documents are KDL 2.0 and start with a `schema-version N kind="KIND"`
-header. Names follow one rule across every kind: names are spelled out
-(`architecture`, `upstream-version`), every property holding a SHA-256
-digest ends in `-sha256` (`catalog-sha256`, `key-sha256`,
-`bootstrap-catalog-sha256`), retention settings start with `keep-`
-(`keep-cache-versions`, `keep-environments`), and a publisher's pinned trust
-root is a `trust-root`. Each kind has its own schema version, so a change to one format
-leaves files of every other kind valid. Every kind is at version 1.
-[Format specifications](formats.md) gives the exact bytes of the signed and
-persisted formats whose spelling matters (with golden fixtures under
-`tests/golden` for canonical package manifests and Ed25519 keys/signatures).
+All KDL files are KDL 2.0 starting with `schema-version 1 kind="KIND"` (names
+are spelled out, SHA-256 digests end in `-sha256`, retention settings start with
+`keep-`, and trust roots use `trust-root`). For exact signed/persisted byte
+layouts and golden fixtures, see [Format specifications](formats.md).
 
 | File | Where to start |
 | --- | --- |
@@ -116,17 +90,10 @@ persisted formats whose spelling matters (with golden fixtures under
 
 ## Regenerate the man pages
 
-[`generate-man.py`](generate-man.py) builds every page from the help of a
-built CPS binary. It runs `cps --help` and `cps COMMAND --help` for each
-command and subcommand with `LC_ALL=C` and `NO_COLOR=1`, and turns the
-description, usage line, arguments, commands, and options into roff. The
-first sentence of a command's description becomes its page summary.
-Command names, syntax, and option descriptions come from the clap
-definitions and doc comments in `src/cli.rs`, so edit help there, never
-the generated pages. The `cps(1)` description, files, and examples are
-fixed text in the script.
-
-Build CPS and regenerate from the repository root using Python 3.
+[`generate-man.py`](generate-man.py) generates `docs/reference/man/*.1` and
+updates the `doc.man` file list in [`packaging/cps.kdl`](../../packaging/cps.kdl)
+from the built binary's `--help` output. Edit CLI help in `src/cli.rs`, never
+the generated `.1` files:
 
 ```sh
 cargo build --locked --bin cps
@@ -134,10 +101,5 @@ python3 docs/reference/generate-man.py --cps target/debug/cps
 python3 docs/reference/generate-man.py --cps target/debug/cps --check
 ```
 
-Regeneration writes `cps.1` and one `cps-COMMAND.1` per top-level command
-to `docs/reference/man/`, or to `--output DIR`, removes pages for
-commands that the CLI does not have, and updates the `doc.man` file list in
-[`packaging/cps.kdl`](../../packaging/cps.kdl). With `--check`, the script writes nothing
-and exits with status 1 if any page is missing, stale, or differs from the CLI,
-or if `packaging/cps.kdl` does not match. CI runs the check after building
-CPS. Commit the regenerated pages (and any manifest update) with the help change.
+CI runs `--check` after building CPS; commit regenerated pages and any
+`packaging/cps.kdl` changes alongside CLI help edits.

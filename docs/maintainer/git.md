@@ -14,7 +14,7 @@ If you want users to build and install your project straight from Git without se
 
 ## Write a `cps.kdl` file
 
-Put `cps.kdl` at the root of your Git repository. Start it with `schema-version 1 kind="git-package"`, followed by one `package` node and one `build` node:
+Put `cps.kdl` at the root of your Git repository, starting with `schema-version 1 kind="git-package"` followed by one `package` node and one `build` node:
 
 ```kdl
 schema-version 1 kind="git-package"
@@ -30,89 +30,51 @@ build architecture="x86_64" epoch=1700000000 {
 }
 ```
 
-Both blocks work like ordinary CPS manifests and build recipes, with a few small differences to keep the file self-contained:
+Both blocks work like ordinary CPS manifests and build recipes, with two small differences to keep the file self-contained:
 
-- Inside `package`, leave out `publisher` (CPS assigns its local publisher for you). Declare `version` and list every installed file explicitly, since `collect` rules only exist in [recipe templates](builds.md#collecting-installed-files). Every file your script installs still has to be declared, and CPS still [strips ELF objects](builds.md#stripping-and-debug-information) into the `debug.symbols` facet. See [Write a package manifest](manifests.md) for everything else you can put in `package`.
-- Inside `build`, leave out `manifest` and `version` nodes. CPS automatically pins the manifest and provides a pinned `git.tar` archive of the files committed at the selected commit. Any extra `source` entries work just like a standard [build recipe](builds.md#recipe-structure) using pinned HTTPS downloads.
+- Inside `package`, omit `publisher` (CPS assigns its local publisher), declare `version`, and list every installed file explicitly (`collect` rules only exist in [recipe templates](builds.md#collecting-installed-files)). Every installed file must still be declared, and CPS still [strips ELF objects](builds.md#stripping-and-debug-information) into `debug.symbols`. See [Write a package manifest](manifests.md).
+- Inside `build`, omit `manifest` and `version`. CPS automatically pins the manifest and provides `$CPS_SOURCES/git.tar` containing the selected commit; any additional `source` entries work like a normal [build recipe](builds.md#recipe-structure).
 
 ## Choose a toolchain
 
-For scripts or simple builds that only need a shell, `tar`, `install`, and core utilities, write `toolchain "default"`. The signed base profile ships `system/git-build`, and CPS reads `/usr/share/cps/git-build/toolchain.kdl` automatically to provide those tools from a local signed catalog.
+For scripts or simple builds that only need a shell, `tar`, `install`, and core utilities, write `toolchain "default"`. The signed base profile ships `system/git-build`, and CPS reads `/usr/share/cps/git-build/toolchain.kdl` automatically.
 
-If your project needs a compiler or custom build tools, replace `toolchain "default"` with an explicit `toolchain solver="sat-v2"` block containing publisher pins and a matching [toolchain configuration](builds.md#building-with-several-publishers).
+If your project needs a compiler or custom tools, replace `toolchain "default"` with an explicit `toolchain solver="sat-v2"` block containing publisher pins and a matching [toolchain configuration](builds.md#building-with-several-publishers). Administrators can swap the default configuration with `git-toolchain-config "toolchains.kdl"` in `/etc/cps/image.kdl` (placing a companion `toolchains.default.kdl` with `schema-version 1 kind="git-toolchain"` beside it to keep `toolchain "default"` working).
 
-Administrators can swap out the default Git toolchain configuration by setting `git-toolchain-config "toolchains.kdl"` in `/etc/cps/image.kdl`. To keep `toolchain "default"` working alongside that custom file, place a pinned toolchain block next to it in `toolchains.default.kdl` with the header `schema-version 1 kind="git-toolchain"`.
-
-### How CPS isolates Git builds
-
-Your running Btrfs system needs Git and Bubblewrap installed. Because a Git repository is untrusted input (Git can run helper programs named in repository config), root never runs Git directly on the repo.
-
-Whenever CPS runs as root (via `sudo`, `doas`, `run0`, or a timer), it drops to the unprivileged `cps-build` account to fetch the repository, archive the commit, and run the build sandbox. Root then verifies the commit, any required signature, the archive digest, and the build outputs before publishing the package.
-
-<details markdown="1">
-<summary>Privilege separation and verification details</summary>
-
-- The `cps` package creates the `cps-build` system account via `sysusers.d`. Give `cps-build` read access to the toolchain configuration, its keys, and pinned toolchain payloads, and avoid reusing that account for anything else.
-- Root reads the commit and `cps.kdl` reported by Git, checks any required signature itself, hashes the source archive, reads build outputs without following symlinks, and publishes the package only when the expanded manifest matches `cps.kdl` exactly. The `cps-build` account cannot slip in extra files or change modes or owners.
-- `cps install --git` targets a configured system (`--config`, defaulting to `/etc/cps/image.kdl`) and cannot be combined with `--root`. When a non-root user runs against a custom `--config` system, CPS runs every step as that user.
-
-</details>
+Your running Btrfs system needs Git and Bubblewrap installed. Because a Git repository is untrusted input, root never runs Git directly on it: when run as root, CPS drops to the unprivileged `cps-build` account (created by `sysusers.d`) to fetch, archive, and run the build sandbox, while root verifies the commit, any required signature, the archive digest, and the build outputs against `cps.kdl` before publishing. Give `cps-build` read access to your toolchain config, keys, and toolchain payloads.
 
 ## Install and track a branch
 
 Review `cps.kdl` and the target commit before installing.
 
-> **Warning:** Installing a Git package gives root-level trust to whoever can push to that repository, since packages install files and can ship services that run as root. Tracking a branch extends that trust to every future push. HTTPS authenticates the Git server, not the commit author, so [require signed commits or tags](#require-signed-commits-or-tags) whenever the server or its accounts are outside your control.
+> **Warning:** Installing a Git package grants root-level trust to whoever can push to that repository, and tracking a branch extends that trust to every future push. HTTPS authenticates the server, not the commit author, so [require signed commits or tags](#require-signed-commits-or-tags) whenever the server or its accounts are outside your control.
 
-To install a project and let `cps upgrade` follow future commits on a branch:
+Install a project and let `cps upgrade` follow future commits on a branch (or pass `--commit FULL_COMMIT_ID` to pin one commit instead):
 
 ```sh
 sudo cps install --git https://git.example.org/alice/hello.git --track-branch main
 sudo cps upgrade
 ```
 
-CPS prints the exact commit for you to approve before building, then shows the normal package transaction. If you want a single pinned commit instead of tracking future pushes, pass `--commit FULL_COMMIT_ID` instead of `--track-branch`.
+`--git` accepts `https://` URLs and local Git paths (`ssh://` and `git://` are rejected) and targets a configured system (`--config`, never `--root`). CPS shows the exact commit for approval before building, then presents the normal package transaction. Pass `--dry-run` to inspect available commits without building, or `--no-refresh` during an upgrade to keep the currently installed Git selections.
 
-Later, `cps upgrade` checks tracked branches for new commits that fast-forward from the installed commit. If someone force-pushed or rewrote the branch, CPS reports the rewrite and leaves your installed commit alone. Tracked updates are staged in a new boot environment, `cps info NAME` shows the installed commit as the upstream version, and rolling back the boot environment restores both the files and the commit record.
-
-<details markdown="1">
-<summary>Remote rules, offline flags, and catalog behavior</summary>
-
-- `--git` accepts `https://` URLs and local Git repository paths. `ssh://` and `git://` URLs are rejected.
-- Pass `--dry-run` to inspect available Git commits without building, or `--no-refresh` to keep the currently installed Git selections during an upgrade.
-- Git packages can depend on packages from any configured publisher, and their signed local catalog is shared across boot environments so offline repair still works.
-
-</details>
+Later, `cps upgrade` follows tracked branches only on fast-forward updates—if someone force-pushed or rewrote history, CPS reports the rewrite and leaves the installed commit untouched. Updates are staged in a new boot environment, `cps info NAME` records the commit as the upstream version, and rolling back restores both files and commit state.
 
 ### Versions of tracked commits
 
-If a new commit on a tracked branch does not raise `version` in `cps.kdl` above what is already installed, CPS automatically bumps the packaging revision. Because CPS compares versions by [version ordering](manifests.md#versions), `1.0.0` has the same meaning as `1.0.0-0`, so the next build becomes `1.0.0-1`.
+If a new commit on a tracked branch does not raise `version` in `cps.kdl` above what is installed, CPS automatically bumps the packaging revision (for example, `1.0.0` or `1.0.0-0` advances to `1.0.0-1`).
 
-> **Tip:** Bump `version` in `cps.kdl` when you cut a new release. If your upstream version ends in a dash and a number (like `7.1.1-15`), include an explicit revision such as `7.1.1-15-0` so auto-allocated revisions advance cleanly to `7.1.1-15-1`.
+> **Tip:** Bump `version` in `cps.kdl` when you cut a release. If an upstream version ends in a dash and digits (like `7.1.1-15`), write an explicit revision such as `7.1.1-15-0` so auto-allocated revisions advance cleanly to `7.1.1-15-1`.
 
 ## Require signed commits or tags
 
-To accept commits only from trusted authors, pass `--allowed-signers` with either an SSH allowed-signers file (`ssh:PATH`) or an exported OpenPGP public keyring (`openpgp:PATH`):
+To accept commits only from trusted authors, pass `--allowed-signers` with an SSH allowed-signers file (`ssh:PATH`) or an exported OpenPGP public keyring (`openpgp:PATH`):
 
 ```sh
 sudo cps install --git https://git.example.org/alice/hello.git --track-branch main \
     --allowed-signers ssh:/etc/cps/git/hello.allowed_signers
 ```
 
-SSH entries must specify `namespaces="git"` or omit the namespace restriction (see [`ssh-keygen(1)`](https://man.openbsd.org/ssh-keygen#ALLOWED_SIGNERS)). OpenPGP files are exported keyrings such as `gpg --export --armor KEY_ID`, and CPS checks signatures against a private keyring containing only those keys.
+SSH entries must specify `namespaces="git"` or omit the namespace restriction ([`ssh-keygen(1)`](https://man.openbsd.org/ssh-keygen#ALLOWED_SIGNERS)); OpenPGP files are exported keyrings such as `gpg --export --armor KEY_ID`. The allowed-signers file or keyring must be owned by the CPS account (normally `root`) and not writable by group or others.
 
-By default (`--require-signed commit`), CPS checks the signature on the commit itself. Pass `--require-signed tag` to require a signed annotated tag pointing at the commit instead; CPS fetches tags for that check, and lightweight tags do not count.
-
-### How signature checks are enforced
-
-CPS checks your signature policy before building on the initial install and on every tracked-branch upgrade. A missing or untrusted signature aborts the build and leaves the installed commit untouched. Even with a valid signature, upgrades still must fast-forward from the installed commit, so a signed commit on a rewritten branch is rejected.
-
-Because CPS stores the path to your allowed-signers file rather than copying its contents, editing that file rotates or revokes keys for future upgrades automatically.
-
-<details markdown="1">
-<summary>File ownership and tamper-resistant verification details</summary>
-
-- The allowed-signers file or OpenPGP keyring must be owned by the CPS account (normally `root`) and must not be writable by group or others.
-- The unprivileged build account only dumps raw commit or tag objects with `git cat-file`. CPS verifies that the raw bytes hash to their object IDs, separates each signature from the signed payload just as Git does, and runs `ssh-keygen -Y find-principals`/`verify` or `gpg --verify` in a directory writable only by the CPS account. The build account cannot tamper with the signers or the verification result.
-
-</details>
+By default (`--require-signed commit`), CPS verifies the commit signature. Pass `--require-signed tag` to require a signed annotated tag pointing at the commit instead (lightweight tags do not count). CPS enforces the signature check before building on both initial install and every tracked-branch upgrade (still requiring fast-forward history), and verifies signatures in a root-only directory so the unprivileged build account cannot tamper with them. Because CPS stores the path to your signers file rather than copying it, editing that file rotates or revokes keys for future upgrades automatically.

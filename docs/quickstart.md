@@ -3,42 +3,27 @@
 [Documentation](README.md) · [Concepts](concepts.md) ·
 [Clients](client/README.md)
 
-This guide covers the everyday commands you need on a CPS-managed Linux
-machine: finding and installing software, keeping your system up to date, and
-rolling back if a change causes trouble.
+Everyday commands on a CPS-managed Linux machine: finding and installing
+software, keeping the system up to date, and rolling back if something goes
+wrong.
 
 ## Find and install a package
 
-Start by searching the catalogs your system trusts. Search matches package
-names and summaries without requiring root privileges:
+Search trusted catalogs by name or summary (no `sudo` required), inspect a
+package, and install it:
 
 ```sh
 cps search htop
-```
-
-Package names use a category prefix, like `apps/htop` or `library/sqlite`. To
-read a package's description, version, license, and dependencies before
-installing it, run `cps info`:
-
-```sh
 cps info apps/htop
-```
-
-When you are ready to install it, run `cps install` with `sudo`:
-
-```sh
 sudo cps install apps/htop
 ```
 
-Before downloading or writing anything, CPS resolves dependencies and shows you
-a summary of what will change: packages to add or update, services that will
-reload or restart, triggers that will run, and whether the change applies live
-or requires a reboot. Confirm once, and CPS verifies every file against its
-signed manifest before committing the update.
+Package names use a category prefix such as `apps/htop` or `library/sqlite`.
+Before downloading or writing files, `cps install` previews the transaction —
+packages to add or update, service restarts, triggers, and whether a reboot is
+needed — then verifies every file against its signed manifest.
 
-Removing software works the same way. `cps remove` uninstalls a package (as
-long as nothing else still depends on it), and `cps autoremove` cleans up
-dependencies that were only installed automatically and are no longer needed:
+Remove a package and clean up unused automatic dependencies the same way:
 
 ```sh
 sudo cps remove apps/htop
@@ -47,83 +32,67 @@ sudo cps autoremove
 
 ## Keep your system up to date
 
-To see whether updates are available without changing anything, run
-`cps upgrade --check` (or `--dry-run` to preview the full transaction):
+Check for available updates, then apply them:
 
 ```sh
 sudo cps upgrade --check
 sudo cps upgrade
 ```
 
-How an upgrade applies depends on what it touches:
+How an upgrade applies depends on what it changes:
 
-- **Ordinary updates apply live.** Before changing any file on your running
-  root, CPS automatically takes a Btrfs snapshot backup (`Canopa backup`). It
-  then writes libraries before the programs that use them, runs any needed
-  triggers, and restarts affected services. Restart open interactive
-  applications to pick up their new binaries.
-- **System and kernel updates stage for the next boot.** If an upgrade updates
-  the kernel, initramfs, bootloader, core runtime, or any package marked as
-  needing a reboot, CPS leaves your running root untouched. Instead, it clones
-  your root into a new Btrfs snapshot, applies the upgrade there, and schedules
-  it as a **trial** for the next reboot.
-
-When you reboot cleanly (`systemctl reboot`), CPS merges any edits you made in
-`/etc` since staging into the trial, then boots the new snapshot. Once the
-machine comes up and passes its boot health check, the trial is automatically
-blessed as your new default. If it fails to boot or fails its health check, the
-bootloader automatically returns to your previous working system.
+- **Ordinary updates apply live.** CPS saves a Btrfs backup snapshot first,
+  updates files in dependency order, runs any needed triggers, and restarts
+  affected services. Restart open interactive apps to pick up new binaries.
+- **Kernel and core system updates stage for the next boot.** CPS clones your
+  root into a fresh Btrfs snapshot, applies the upgrade there, and arms it as a
+  **trial**. On clean reboot (`systemctl reboot`), CPS merges any recent `/etc`
+  edits into the trial; if the new boot passes its health check, it becomes your
+  default, otherwise the bootloader falls back to your previous working system.
 
 ## Check status, recover, and roll back
 
-If you ever want to see what is happening on your system — whether a staged
-reboot is waiting, when your mirrors were last refreshed, or whether a live
-update was interrupted — run `cps status`:
+Run `cps status` to check for a pending reboot, mirror freshness, or an
+interrupted update:
 
 ```sh
 cps status
 ```
 
-If a live update was interrupted (for instance by a power cut or a service that
-failed to start), CPS refuses new changes until you decide how to finish it.
-Run `sudo cps resume` to complete the update once the problem is fixed, or
-`sudo cps abort` to cleanly revert the running root back to how it was before
-the change started.
+If a live update stops partway through (for example after a power cut or a
+failing service), finish it with `sudo cps resume` or revert cleanly with
+`sudo cps abort`.
 
-If a completed update misbehaves after the fact, you can switch back to a
-previous boot environment at any time:
+To roll back a completed update, list your registered boot environments and
+switch back to the previous known-good root:
 
 ```sh
 cps boot list
 sudo cps boot rollback
 ```
 
-`cps boot list` shows every registered environment, including automatic backups
-taken before live updates. `cps boot rollback` selects the previous known-good
-fallback for the next boot (or pass a specific environment name or ID to
-`sudo cps boot activate`). If a staged trial is waiting for reboot and you
-change your mind, cancel it with `sudo cps boot discard-trial`.
+You can also pick a specific environment with `sudo cps boot activate` or cancel
+a pending trial with `sudo cps boot discard-trial`.
 
 ## Where to go next
 
-- [Manage a running system](client/system.md) — Deep dive into upgrades, held packages, staged reboots, kernel handover, livepatches, and repairs.
-- [Find and inspect packages](client/queries.md) — Search by filename, check which package owns a file, and trace why a package is installed.
-- [Configure an image](client/configuration.md) — Freeze a package version, toggle optional content like man pages or debug symbols, and review `/etc` updates.
-- [Concepts and vocabulary](concepts.md) — Understand how images, facets, boot environments, and trust roots fit together.
+- [Manage a running system](client/system.md) — Held packages, staged reboots, kernel handover, livepatches, and repairs.
+- [Find and inspect packages](client/queries.md) — File search, package ownership, and dependency tracing.
+- [Configure an image](client/configuration.md) — Freezes, facets, variants, and `/etc` config updates.
+- [Concepts and vocabulary](concepts.md) — How images, facets, boot environments, and trust roots fit together.
 
 ---
 
 ## Try CPS in a disposable directory
 
-If you do not have a CPS-managed machine yet and want to experiment from a
-source checkout on another Linux distribution, you can run a complete local
-test in a temporary directory without root privileges. You need the
+Without a CPS-managed machine, you can still try CPS locally from a source
+checkout without root privileges. You need the
 [CPS build prerequisites](developer/README.md#build-cps) and `openssl` with
 Ed25519 support.
 
-Run these commands from the root of the CPS repository. They compile `cps`,
-create a throwaway signing key and local repository, publish a one-file test
-package, install it into an empty directory image, and verify the result:
+From the repository root, this builds `cps`, creates a throwaway signing key and
+local repository, publishes a one-file package, installs it into an empty
+directory image, and verifies it:
 
 ```sh
 cargo build --locked --bin cps
@@ -159,7 +128,6 @@ CONFIG
 cat image/usr/share/cps-demo/hello
 ```
 
-You should see `Hello from Canopa`. Everything lives inside `$work` and is
-owned by your user account. From there, you can explore
+Everything stays inside `$work` under your user account. From here, explore
 [inactive images](client/images.md), [package queries](client/queries.md), or
 [writing manifests](maintainer/manifests.md).

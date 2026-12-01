@@ -3,10 +3,9 @@
 [Documentation](README.md) · [Quickstart](quickstart.md) ·
 [CLI reference](reference/README.md)
 
-CPS borrows its core design from illumos IPS and pairs it with signed catalogs,
-Btrfs boot environments, and reproducible builds. The first half of this page
-covers the ideas every user runs into; the second half covers packaging,
-builds, and repository trust for maintainers and publishers.
+CPS pairs an illumos IPS-inspired package model with signed catalogs, Btrfs boot
+environments, and reproducible builds. The first half covers concepts every user
+encounters; the second covers packaging, builds, and repository trust.
 
 ## On this page
 
@@ -22,171 +21,128 @@ builds, and repository trust for maintainers and publishers.
 
 ## Images and transactions
 
-CPS thinks in terms of **images**. An image is a Linux root filesystem paired
-with its own package database under `/usr/lib/sysimage/cps`. Keeping the
-database inside the root means that whenever you snapshot a root on Btrfs, the
-snapshot carries the exact package state matching its files.
+An **image** is a Linux root filesystem paired with its package database under
+`/usr/lib/sysimage/cps`. Keeping the database inside the root ensures any Btrfs
+snapshot carries the exact package state matching its files. Packages never ship
+files under `/var`; every image starts with an empty `/var` mount point that
+`tmpfiles.d` and `sysusers.d` populate at boot.
 
-Packages never ship anything in `/var`. Every image starts with `var` as an
-empty mount point, and packages declare whatever directories or accounts they
-need using standard `tmpfiles.d` and `sysusers.d` files so systemd populates
-`/var` at boot.
-
-Every change to an image — whether live on `/` or offline with `--root` — runs
-as a single recoverable **transaction**. First CPS plans the change against the
-current revision, pinning exact signed catalogs and deciding write order. Next
-it downloads and verifies the file payloads. Finally it writes a recovery
-journal, puts new files in place in dependency order (libraries before the
-programs that load them), performs any directory-to-symlink swaps atomically
-using `RENAME_EXCHANGE`, runs sandboxed triggers and systemd actions, and
-commits the next revision.
-
-Everyday commands like `cps install` and `cps upgrade` run plan, fetch, and
-apply in one go. If you prefer to inspect a change first, pass
-`-n --save-plan plan.json` and run `cps fetch` and `cps apply` later. If a
-transaction stops partway through because of a crash or a failing service,
-`cps status` shows where it stopped so you can finish it with `cps resume` or
-undo it cleanly with `cps abort`.
+Every change — live on `/` or offline with `--root` — runs as a recoverable
+**transaction**. CPS plans the change against pinned signed catalogs, fetches
+and verifies payloads, writes a recovery journal, updates files in dependency
+order, runs sandboxed triggers and systemd actions, and commits the new
+revision. If a transaction stops partway through, `cps status` shows where it
+paused so you can run `cps resume` or `cps abort`. You can also save a plan for
+later review with `--save-plan`, and check managed files offline at any time
+with `cps verify`.
 
 Packages you ask for yourself are recorded as **explicit**; dependencies pulled
-in on their behalf are **automatic** and can be removed later with
-`cps autoremove`. At any time, `cps verify` checks managed files offline
-against their signed manifests (`--quick` skips rehashing unchanged files by
-checking recorded fingerprints).
+in automatically can be cleaned up with `cps autoremove`.
 
 See [Manage a running system](client/system.md) and
 [Manage an inactive image](client/images.md).
 
 ## Boot environments
 
-On an installed Btrfs machine, a **boot environment** pairs a root subvolume
-with its kernel, initramfs (or signed Unified Kernel Image), and boot entry on
-the EFI System Partition (ESP). Every environment mounts the same shared `/var`
-subvolume, so logs, databases, and caches survive upgrades, rollbacks, and
-cleanup.
+On a Btrfs host, a **boot environment** pairs a root subvolume with its kernel,
+initramfs (or signed Unified Kernel Image), and boot entry on the EFI System
+Partition. All environments share one `/var` subvolume so logs, databases, and
+caches survive upgrades and rollbacks.
 
-Ordinary package updates apply directly to the running root, after CPS saves an
-unselected **backup** snapshot so you can still return to the previous state.
-Updates that touch boot-critical paths — such as the kernel, initramfs, or core
-runtime — are **staged** into a fresh writable snapshot instead.
+Ordinary updates apply live after CPS saves a **backup** snapshot. Updates that
+touch the kernel, initramfs, or core runtime **stage** into a fresh writable
+snapshot and boot first as a **trial** with a bounded number of attempts. Before
+reboot, CPS merges any `/etc` edits made since staging into the trial. Once the
+trial passes its boot health check, it is **blessed** as **known good**; if it
+fails, the bootloader falls back to the previous known-good root automatically.
 
-A staged snapshot boots first as a **trial** with a limited number of attempts
-(two by default with systemd-boot, or one with direct UEFI boot). On clean
-shutdown before rebooting, CPS merges any local `/etc` edits made after staging
-into the trial and sets conflicts aside for review. Once the trial boots and
-passes its health checks, it is **blessed** as **known good**. If it fails, the
-system automatically falls back to its previous known-good parent.
-
-At any time you can switch back to a previous known-good root with
-`cps boot rollback`, cancel a pending trial with `cps boot discard-trial`, or
-reclaim old unnamed environments with `cps boot prune` (which also runs
-automatically before staging).
+Switch back anytime with `cps boot rollback`, cancel a pending trial with
+`cps boot discard-trial`, or clean up old environments with `cps boot prune`.
 
 See [Setup guides](setups/README.md) and
 [Boot operations](setups/boot-operations.md).
 
 ## Selecting content
 
-CPS gives you several ways to tailor an image without forking packages:
+CPS lets you tailor an image without forking packages:
 
-- **Freezes** hold a package at one exact version across upgrades until you
-  unfreeze it.
-- **Preserved configuration** (`preserve=#true`) keeps your local edits during
-  upgrades and stages new vendor defaults for review with `cps config diff`.
-- **Mediators** pick which installed package supplies a shared symlink, such as
+- **Freezes** hold a package at one exact version across upgrades.
+- **Preserved configuration** (`preserve=#true`) keeps your local `/etc` edits
+  and stages new vendor defaults for review with `cps config diff`.
+- **Mediators** pick which installed package provides a shared symlink, such as
   `/usr/bin/editor`.
 - **Facets** and **variants** filter optional or alternative files inside
   installed packages.
 
 ### Facets, separate packages, and variants
 
-Each content-selection problem has one dedicated mechanism:
+Each content-selection problem has one mechanism:
 
-- A **facet** is optional content inside a single package that never adds
-  dependencies — for example headers and `.so` links (`devel`), manual pages
-  (`doc.man`), locales (`locale.fr`), debug symbols (`debug.symbols`), or
-  32-bit multilib libraries (`isa.i686`). By default, `debug.*` and `isa.*`
-  are off and every other facet is on. You can toggle facets globally or for a
-  single package.
-- A **separate package** is used whenever content must be installed or removed
-  independently or introduces its own dependencies (such as a plugin requiring
-  another service), even if one build recipe compiles both.
-- A **variant** is a mutually exclusive property of the whole image, such as
-  `architecture` (built-in) or `container`. Because an image has exactly one
-  value for each variant, a package can ship alternative files at the same path
-  for different variant values.
+- A **facet** controls optional files inside a package that never add
+  dependencies — such as headers (`devel`), man pages (`doc.man`), locales
+  (`locale.fr`), debug symbols (`debug.symbols`), or 32-bit multilib libraries
+  (`isa.i686`). By default, `debug.*` and `isa.*` are off and all others are on.
+- A **separate package** is used whenever content needs independent installation
+  or its own dependencies, even if one build recipe compiles both.
+- A **variant** is a mutually exclusive image property (such as `architecture`
+  or `container`) letting a package ship alternative files at the same path.
 
-Facets and variants only select files inside packages the solver has already
-chosen; they never change which packages get installed.
+Facets and variants only filter files inside already-selected packages; they
+never change which packages are installed.
 
 See [Configure an image](client/configuration.md#facets-and-variants-on-an-existing-image)
 and [Facets and variants in manifests](maintainer/manifests.md#facets-and-variants).
 
 ## Packages and dependencies
 
-Every package version is described by a declarative KDL **manifest** listing
-its metadata, dependencies, and **actions** (files, directories, symlinks, hard
-links, systemd declarations, and `kernel-install`). CPS has no pre- or
-post-install shell scripts; shared derived files such as icon caches, GSettings
-schemas, or an initramfs are rebuilt by confined Bubblewrap **triggers** that
-run at most once per transaction when watched paths change.
+Every package version has a declarative KDL **manifest** listing metadata,
+dependencies, and actions (files, directories, links, systemd declarations, and
+`kernel-install`). CPS has no install shell scripts; derived caches such as icon
+caches or initramfs images are rebuilt by confined Bubblewrap **triggers** that
+run at most once per transaction.
 
-Package names use slash-grouped components like `apps/editor`, and versions
-follow `[epoch:]release[-revision]` using dpkg-style ordering (numeric digit
-runs, with `~` sorting first). A **package ID** like
-`cps://canopa/apps/editor@1.0.0-0` identifies the publisher, name, and exact
-version spelling, while CLI **selectors** let you omit the publisher or version
-when you don't need them.
+Package names use slash-grouped components like `apps/editor`, and versions use
+dpkg-style `[epoch:]release[-revision]` ordering. A **package ID**
+(`cps://canopa/apps/editor@1.0.0-0`) names the exact publisher, package, and
+version spelling, while CLI selectors let you omit the publisher or version.
 
-Dependencies include `require`, `require-any` (ordered alternatives),
-`require-capability` (virtual `cap/` interfaces), `conditional`, `incorporate`,
-`exclude`, `recommends`, and `optional`. For ELF executables and shared
-libraries, publication automatically generates `cap/elf/ABI/SONAME` capabilities
-from the actual binaries so maintainers don't maintain shared-library
-dependencies by hand. File payloads are stored and verified by SHA-256 digest
-from a **prototype tree** (`DESTDIR`).
+Dependencies support required packages, ordered alternatives (`require-any`),
+virtual capabilities (`require-capability`), conditionals, version pins
+(`incorporate`), exclusions, and optional/recommended add-ons. Publication
+derives ELF shared-library capabilities automatically from binaries and verifies
+file payloads by SHA-256 digest from a **prototype tree** (`DESTDIR`).
 
-See [Write a manifest](maintainer/manifests.md),
-[Generated shared-library dependencies](maintainer/manifests.md#generated-shared-library-dependencies),
-and [Triggers](maintainer/triggers.md).
+See [Write a manifest](maintainer/manifests.md) and
+[Triggers](maintainer/triggers.md).
 
 ## Roles
 
-In a local test setup, one person can do everything. In a real distribution,
-CPS separates four roles so a compromise in one place cannot take over the
-others:
+In a local test, one person can do everything. In a distribution, CPS separates
+four roles so a compromise in one place cannot take over the others:
 
 - **Package maintainers** write manifests and pin build inputs in recipes.
-- **Build workers** compile pinned recipes in offline sandboxes and sign build
+- **Build workers** compile pinned recipes in offline sandboxes and sign
   attestations.
 - **Publishers** review what enters a repository and sign its catalogs.
-- **Clients** pin trusted publishers and apply changes to images or running
-  machines.
+- **Clients** pin trusted publishers and apply changes to images or hosts.
 
 ## Publishers, catalogs, and trust
 
-A **repository** holds a publisher's signed catalogs, manifests, and payloads.
-Rather than one giant file, a **catalog** is a small signed **catalog root**
-pointing by SHA-256 to up to 256 content-addressed **shards**, so publishing a
-batch only rewrites the affected shards. Every publication increments a signed
-**sequence** number to prevent rollbacks and replays, and plans or locks can
-keep referencing a historical **catalog pin** (the root's SHA-256).
+A **repository** stores a publisher's signed catalogs, manifests, and payloads.
+Each **catalog** is a signed **catalog root** referencing content-addressed
+**shards** with a monotonically increasing **sequence** number to prevent
+rollbacks and replays. Plans and locks can pin a specific catalog root by
+SHA-256 (**catalog pin**).
 
-Which keys may sign a catalog is defined by the publisher's **trust root**,
-which separates offline **root keys** from online **catalog keys** (each with a
-threshold and expiry). Key rotation, revocation, and recovery all happen by
-signing a new trust root version; clients verify the chain automatically from
-their pinned version and reject catalogs signed under older versions. Any
-signing key can live on disk or behind an **external signer** backed by an HSM,
-PKCS#11 token, or KMS.
+A publisher's **trust root** separates offline **root keys** from online
+**catalog keys** (each with a threshold and expiry) so key rotation and
+revocation chain automatically from the client's pinned trust root. Any key can
+live on disk or behind an **external signer** (HSM, PKCS#11, or KMS).
 
-Public **mirrors** add a second, independent security layer using **TUF** (The
-Update Framework) to guarantee transport integrity and freshness. Clients sync
-mirrors into a local **mirror cache** (or an **index-only cache** that fetches
-payloads on demand). When multiple publishers are configured, **publisher
-order** selects the first publisher offering a new package, while installed
-packages stay **sticky** to their original publisher. An optional publisher's
-**refresh policy** can allow bounded deferral during a mirror outage.
+Public **mirrors** add a second security layer using **TUF** for transport
+integrity and freshness. Clients sync mirrors locally (or index-only, fetching
+payloads on demand). **Publisher order** picks which publisher supplies a new
+package, while installed packages stay **sticky** to their publisher.
 
 See [Publish and retire packages](publisher/publishing.md),
 [Configure trusted publishers](client/publishers.md),
@@ -195,15 +151,14 @@ See [Publish and retire packages](publisher/publishing.md),
 ## Release profiles and locks
 
 A **release profile** is a named, pre-tested image composition signed by a
-primary publisher (optionally pinning companion catalogs) for a fixed
-architecture, facet set, and variant set. A profile-following machine protects
-that tested base while still allowing compatible local packages, and publishers
-can roll composition changes out gradually with **phased rollouts**.
+primary publisher for a fixed architecture, facet set, and variant set.
+Profile-following hosts keep that base intact while allowing compatible local
+packages, and publishers can roll updates out gradually via **phased rollouts**.
 
-An **image lock** captures one installed image's exact composition — packages,
-catalog pins, facets, variants, mediators, and local requests — so you can
-reproduce it on another machine. An **image bundle** packages that lock with
-all verified repository objects for air-gapped installation.
+An **image lock** captures one image's exact composition (packages, catalog
+pins, facets, variants, mediators, and local requests) for reproduction
+elsewhere; an **image bundle** pairs that lock with verified objects for
+air-gapped installs.
 
 See [Profiles and image locks](client/profiles.md) and
 [Define signed release profiles](publisher/profiles.md).
@@ -211,18 +166,14 @@ See [Profiles and image locks](client/profiles.md) and
 ## Builds
 
 A **build recipe** pins manifest templates, source archives, and a toolchain
-catalog by digest, then runs a build script offline inside a Bubblewrap
-sandbox. Each template claims its installed files explicitly or via `collect`
-patterns, and unwanted files are dropped with `discard`; unclaimed files or
-overlapping claims fail the build. One recipe can emit several ordinary
-packages, while stripped debug symbols remain in the same package under
-`debug.symbols`.
+catalog by digest, then runs offline inside a Bubblewrap sandbox. Every staged
+file must be explicitly claimed by a manifest or dropped with `discard`. One
+recipe can emit multiple packages, while stripped debug symbols stay in the same
+package under `debug.symbols`.
 
-A build produces a **bundle** (effective recipe, expanded manifests, payloads)
-and an optional worker-signed in-toto DSSE **attestation** binding every pinned
-input to the finished manifests and payloads. Across a tree of recipes,
-`cps recipe order`, `cps recipe rebuilds`, and `cps recipe repin` handle build
-ordering, soname rebuild planning, and digest updates.
+Builds output a **bundle** (effective recipe, expanded manifests, payloads) and
+an optional worker-signed in-toto DSSE **attestation** binding inputs to
+outputs.
 
 See [Build from pinned sources](maintainer/builds.md),
 [Plan builds across recipes](maintainer/orchestration.md), and

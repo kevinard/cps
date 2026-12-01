@@ -1,35 +1,27 @@
 # Canopa Package System
 
 [Project README](../README.md) · [Quickstart](quickstart.md) ·
-[Concepts](concepts.md) · [CLI reference](reference/README.md)
+[Features](features.md) · [Concepts](concepts.md) ·
+[CLI reference](reference/README.md)
 
-The Canopa Package System (CPS) is a transactional Linux package manager. It
-keeps your system consistent through upgrades, protects every package with
-cryptographic signatures, and uses Btrfs snapshots so risky updates can be
-tested on reboot and rolled back if anything goes wrong.
+The Canopa Package System (CPS) is a transactional Linux package manager with
+cryptographically signed catalogs, Btrfs boot environments, and reproducible
+builds.
 
-Four ideas define how CPS works in practice:
+- **Recoverable transactions.** Changes are planned and checked before any file
+  moves, and an interrupted update can always be resumed or aborted cleanly.
+- **Automatic boot rollback.** Ordinary updates apply live after saving a
+  snapshot backup; kernel and core system updates stage into a fresh Btrfs
+  snapshot and fall back automatically if the trial boot fails.
+- **No package scripts.** Packages declare files, systemd units, accounts, and
+  sandboxed triggers instead of running shell scripts as root.
+- **Signed end to end.** Publishers sign catalogs under a rotating trust root,
+  and packages can be built reproducibly in offline sandboxes with verifiable
+  attestations.
 
-- **Safe, recoverable transactions.** Every install, upgrade, or removal is
-  planned and checked before a single file changes. If power fails or a service
-  refuses to start, you can finish the change with `cps resume` or cleanly undo
-  it with `cps abort`.
-- **Automatic boot environments and rollback.** Ordinary updates apply live
-  (after saving a snapshot backup). Changes that touch the kernel, initramfs,
-  or core boot paths stage into a fresh Btrfs snapshot and boot as a trial. If
-  the new boot fails its health check, the machine falls back to your previous
-  working system on its own.
-- **No package scripts.** Instead of running arbitrary shell scripts as root
-  during installation, packages declare files, systemd units, accounts, and
-  sandboxed triggers. Every managed file can be verified offline with
-  `cps verify`.
-- **Signed end to end.** Publishers sign sharded package catalogs under a
-  trust root that handles key rotation automatically, and packages can be built
-  reproducibly in offline sandboxes with verifiable attestations.
-
-If you are new to CPS, start with the [Quickstart](quickstart.md) to see how
-installing software, upgrading, and rolling back work in everyday use, or read
-[Concepts](concepts.md) for a plain-English tour of the terminology.
+Start with the [Quickstart](quickstart.md) for everyday commands, browse the
+complete [Features](features.md) list, or read [Concepts](concepts.md) for a
+plain-English tour of the terminology.
 
 ## Choose your guide
 
