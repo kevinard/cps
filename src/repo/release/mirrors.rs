@@ -713,9 +713,7 @@ fn rank(state: &Root, sources: &MirrorSources) -> Result<MirrorRanking> {
         .any(|candidate| candidate.endpoint.metadata.scheme() == "https")
         .then(|| https_client().timeout(PROBE_TIMEOUT).build())
         .transpose()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     let mut probes = runtime.block_on(
         stream::iter(&candidates)
             .map(|candidate| probe(client.as_ref(), &candidate.endpoint, &root))

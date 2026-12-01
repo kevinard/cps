@@ -66,7 +66,7 @@ Tune limits on slow links with environment variables:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CPS_TRANSFER_DEADLINE_SECONDS` | `14400` (4 hours) | Overall deadline for one sync or fetch (`1` s to `7` days). |
+| `CPS_TRANSFER_DEADLINE_SECONDS` | `14400` (4 hours) | Overall deadline for one sync, fetch, or `cps source fetch` (`1` s to `7` days). |
 | `CPS_TRANSFER_MIN_BYTES_PER_SECOND` | `4096` | Minimum average throughput per download (`0` disables). |
 
 ## Catalog checkpoints and archived signatures

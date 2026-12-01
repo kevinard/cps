@@ -1199,9 +1199,7 @@ fn stage_release(
     let state = repo.join(".tuf");
     let directory = initialize_cache(repo, source, &selection)?;
     let mirror = source.sources.resolve(&directory)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     let (release, verified, scratch) = try_mirrors(source.publisher, &mirror, |endpoint| {
         runtime.block_on(async {
             let (verified, scratch) =
@@ -1377,9 +1375,7 @@ fn fetch_payload_set<'a>(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
         runtime.block_on(async {
             let (verified, _scratch) = load_mirror(&state, &directory, endpoint, None).await?;
@@ -1581,9 +1577,7 @@ pub(super) fn fetch_source_archives(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
         runtime.block_on(async {
             let (verified, _scratch) = load_mirror(&state, &directory, endpoint, None).await?;
