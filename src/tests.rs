@@ -135,6 +135,41 @@ fn dependency(kind: &str, name: &str, version: &str) -> String {
 }
 
 #[test]
+fn read_only_opens_recover_a_commit_interrupted_by_a_crash() -> Result<()> {
+    let f = Fixture::new()?;
+    f.create()?;
+    let state = crate::image::STATE_DIRECTORY;
+    let crashed = f._dir.path().join("crashed");
+    {
+        // Spill a transaction's pages into the database file, then copy the
+        // image while the transaction is open: the copy looks like a crash
+        // during a commit.
+        let db = rusqlite::Connection::open(f.root.join(state).join("state.sqlite"))?;
+        db.pragma_update(None, "cache_size", 1)?;
+        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE filler(data BLOB);")?;
+        for _ in 0..64 {
+            db.execute("INSERT INTO filler VALUES (zeroblob(8192))", [])?;
+        }
+        let copied = Command::new("cp")
+            .arg("-a")
+            .arg(&f.root)
+            .arg(&crashed)
+            .status()?;
+        assert!(copied.success());
+        db.execute_batch("ROLLBACK")?;
+    }
+    let journal = crashed.join(state).join("state.sqlite-journal");
+    assert!(
+        fs::metadata(&journal)?.len() > 0,
+        "the copy has a hot journal"
+    );
+    let image = crate::image::Image::open_query(&crashed)?;
+    image.state()?;
+    assert!(fs::metadata(&journal).map_or(true, |journal| journal.len() == 0));
+    Ok(())
+}
+
+#[test]
 fn live_install_recovers_offline_and_preserves_boot_identity() -> Result<()> {
     use std::{collections::BTreeSet, panic};
 

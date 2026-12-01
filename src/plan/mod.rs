@@ -3,7 +3,7 @@ mod config;
 pub(crate) mod freeze;
 mod intent;
 mod order;
-mod paths;
+pub(crate) mod paths;
 mod rename;
 mod repair;
 mod resolve;
@@ -1044,6 +1044,9 @@ fn composition_paths(
 ) -> Result<BTreeMap<String, Managed>> {
     let paths = effective_paths(settings, installed)?;
     kernel::selected(installed, &paths)?;
+    // Inside the resolver, a trigger output conflict rules out these
+    // candidates as a file conflict does, instead of failing the plan.
+    triggers::check_conflicts(installed, &paths)?;
     Ok(paths)
 }
 
