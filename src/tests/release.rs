@@ -5113,7 +5113,7 @@ fn fetch_toolchain_uses_retained_catalogs_and_only_fetches_selected_payloads() -
         "build-trust {{ builder-key {:?}; }};",
         primary.public
     ))?;
-    let error = fetch_toolchain(&recipe, &config).unwrap_err();
+    let error = fetch_toolchain(&recipe, &config, &Default::default()).unwrap_err();
     assert!(
         format!("{error:#}").contains("build attestation"),
         "{error:#}"
@@ -5122,7 +5122,7 @@ fn fetch_toolchain_uses_retained_catalogs_and_only_fetches_selected_payloads() -
     assert!(!compiler_blob.exists());
 
     write_config("")?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 2);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 2);
     assert_eq!(fs::read_to_string(&shell_blob)?, shell);
     assert_eq!(fs::read_to_string(&compiler_blob)?, compiler);
     assert!(
@@ -5141,11 +5141,11 @@ fn fetch_toolchain_uses_retained_catalogs_and_only_fetches_selected_payloads() -
     assert_eq!(current(&tools_cache)?, latest_catalog);
 
     fs::write(&compiler_blob, "corrupt bytes!!")?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 2);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 2);
     assert_eq!(fs::read_to_string(&compiler_blob)?, compiler);
     fs::rename(&primary_mirror, work.join("offline-canopa"))?;
     fs::rename(&tools_mirror, work.join("offline-tools"))?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 2);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 2);
     Ok(())
 }
 
@@ -5295,15 +5295,15 @@ fn archive_mirror_provisions_a_withdrawn_toolchain_without_a_live_pointer() -> R
     let saved = work.join("offline-archive");
     fs::rename(&archive, &saved)?;
     fs::rename(&live, &archive)?;
-    let error = fetch_toolchain(&recipe, &config).unwrap_err();
+    let error = fetch_toolchain(&recipe, &config, &Default::default()).unwrap_err();
     assert!(format!("{error:#}").contains("archive mirror advertises a live catalog"));
     assert!(!blob.exists());
     fs::rename(&archive, &live)?;
     fs::rename(&saved, &archive)?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 1);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 1);
     assert_eq!(fs::read_to_string(blob)?, payload);
     fs::rename(&archive, &saved)?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 1);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 1);
     assert_eq!(
         fs::read_to_string(live_cache.join("current"))?.trim(),
         live_pin
@@ -7488,13 +7488,13 @@ fn absent_bootstrap_requests_are_left_out_of_the_toolchain() -> Result<()> {
     // No pinned catalog offers library/earlier: an ordinary request fails,
     // and a bootstrap request is left out.
     write_recipe("package \"library/earlier\"")?;
-    let error = fetch_toolchain(&recipe, &config).unwrap_err();
+    let error = fetch_toolchain(&recipe, &config, &Default::default()).unwrap_err();
     assert!(
         format!("{error:#}").contains("library/earlier"),
         "{error:#}"
     );
     write_recipe("package \"library/earlier\" bootstrap=#true")?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 1);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 1);
 
     // Once a pinned catalog offers it, the bootstrap request resolves.
     f.package(
@@ -7503,7 +7503,7 @@ fn absent_bootstrap_requests_are_left_out_of_the_toolchain() -> Result<()> {
         f.file("usr/lib/libearlier.so.1", "earlier", "0755", "")?,
     )?;
     write_recipe("package \"library/earlier\" bootstrap=#true")?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 2);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 2);
 
     // An obsoleted build is not offered, so the request is left out again.
     let base = fs::read_to_string(f.repo.join("current"))?;
@@ -7517,7 +7517,7 @@ fn absent_bootstrap_requests_are_left_out_of_the_toolchain() -> Result<()> {
     )?;
     publish_release(&f.repo, &f.private, &release)?;
     write_recipe("package \"library/earlier\" bootstrap=#true")?;
-    assert_eq!(fetch_toolchain(&recipe, &config)?, 1);
+    assert_eq!(fetch_toolchain(&recipe, &config, &Default::default())?, 1);
     Ok(())
 }
 

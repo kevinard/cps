@@ -108,7 +108,7 @@
 .SS "\&cps recipe fetch\-toolchain"
 \&Fetch payloads for the toolchain pinned by a build recipe
 .PP
-.B \&cps recipe fetch\-toolchain \-\-toolchain\-config <TOOLCHAIN_CONFIG> <RECIPE>
+.B \&cps recipe fetch\-toolchain [OPTIONS] \-\-toolchain\-config <TOOLCHAIN_CONFIG> <RECIPE>
 .PP
 .B Arguments
 .PP
@@ -117,6 +117,9 @@
 .B Options
 .PP
 .B \&\-\-toolchain\-config <TOOLCHAIN_CONFIG>
+.TP
+.B \&\-\-worker\-config <WORKER_CONFIG>
+\&Worker configuration whose default environment the build adds [default: $CPS_WORKER_CONFIG]
 .TP
 .B \&\-h, \-\-help
 \&Print help

@@ -62,8 +62,8 @@ fn publish(
     let mut publishers = BTreeSet::new();
     let mut packages = BTreeMap::new();
     for dependency in dependencies {
-        // A leading ~ marks a bootstrap request.
-        let dependency = dependency.strip_prefix('~').unwrap_or(dependency);
+        // A leading ~ marks a bootstrap request, and = the build environment.
+        let dependency = dependency.trim_start_matches(['~', '=']);
         let spec = PackageSpec::parse(dependency)?;
         let publisher = spec.publisher.unwrap_or("canopa");
         publishers.insert(publisher);
@@ -88,9 +88,14 @@ fn publish(
         .collect::<String>();
     let requests = dependencies
         .iter()
-        .map(|dependency| match dependency.strip_prefix('~') {
-            Some(dependency) => format!("        package {dependency:?} bootstrap=#true\n"),
-            None => format!("        package {dependency:?}\n"),
+        .map(|dependency| {
+            if let Some(dependency) = dependency.strip_prefix('~') {
+                format!("        package {dependency:?} bootstrap=#true\n")
+            } else if let Some(dependency) = dependency.strip_prefix('=') {
+                format!("        environment {dependency:?}\n")
+            } else {
+                format!("        package {dependency:?}\n")
+            }
         })
         .collect::<String>();
     let mut manifest_nodes = String::new();
@@ -663,6 +668,30 @@ fn build_dependencies_leave_out_bootstrap_requests_without_an_active_build() -> 
     crate::publish_release(&fixture.repo, &fixture.private, &release)?;
     let planned = plan(&fixture.root, request(&["apps/tool"]))?;
     assert!(!planned.summary().contains("library/earlier"));
+    apply(&fixture.root, &planned)?;
+    assert_eq!(
+        installed(&fixture.root)?,
+        BTreeSet::from(["devel/compiler".into()])
+    );
+    Ok(())
+}
+
+#[test]
+fn build_dependencies_leave_out_the_build_environment() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let builder = Fixture::new()?;
+    for name in ["devel/compiler", "build/sandbox"] {
+        package(&fixture, &builder, name, "1.0.0-0", String::new())?;
+    }
+    archive(
+        &fixture,
+        &builder,
+        &[("apps/tool", "1.0.0-0")],
+        &["devel/compiler", "=build/sandbox"],
+        "x86_64",
+    )?;
+    fixture.create()?;
+    let planned = plan(&fixture.root, request(&["apps/tool"]))?;
     apply(&fixture.root, &planned)?;
     assert_eq!(
         installed(&fixture.root)?,

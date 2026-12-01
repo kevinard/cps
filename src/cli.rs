@@ -1283,6 +1283,10 @@ enum RecipeCommand {
     FetchToolchain {
         #[arg(long)]
         toolchain_config: PathBuf,
+        /// Worker configuration whose default environment the build adds
+        /// [default: $CPS_WORKER_CONFIG]
+        #[arg(long)]
+        worker_config: Option<PathBuf>,
         recipe: PathBuf,
     },
 }
@@ -4631,9 +4635,20 @@ fn run_recipe(command: RecipeCommand) -> Result<Exit> {
         }
         RecipeCommand::FetchToolchain {
             toolchain_config,
+            worker_config,
             recipe,
         } => {
-            let count = fetch_toolchain(&recipe, &toolchain_config)?;
+            let worker = worker_config
+                .or_else(|| {
+                    std::env::var_os("CPS_WORKER_CONFIG")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                })
+                .as_deref()
+                .map(read_worker_config)
+                .transpose()?
+                .unwrap_or_default();
+            let count = fetch_toolchain(&recipe, &toolchain_config, &worker)?;
             println!("Verified {count} toolchain payload(s)");
         }
         RecipeCommand::Repin {

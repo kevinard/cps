@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use kdl::{KdlDocument, KdlNode, KdlValue};
+use kdl::{KdlDocument, KdlNode, KdlNodeFormat, KdlValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -120,6 +120,11 @@ pub(crate) struct BuildRecipe {
     /// The toolchain selectors marked `bootstrap=#true`: requests for an
     /// earlier build that order no recipe and may be absent.
     pub bootstrap: BTreeSet<String>,
+    /// The package that makes the toolchain root a working build environment,
+    /// such as account files: a bare name that resolves like a bootstrap
+    /// request but must be present. It orders no recipe, and
+    /// `cps install --build-deps` leaves it out.
+    pub environment: Option<String>,
     pub version: Option<RecipeVersion>,
     pub manifests: Vec<TemplatePin>,
     pub discard: Vec<String>,
@@ -315,6 +320,17 @@ impl BuildRecipe {
                 "multiple selectors for toolchain package {name}"
             );
         }
+        if let Some(environment) = &self.environment {
+            let spec = PackageSpec::parse(environment)?;
+            ensure!(
+                spec.publisher.is_none() && spec.version.is_none(),
+                "toolchain environment {environment} must be a bare package name"
+            );
+            ensure!(
+                requested.insert(spec.name, spec).is_none(),
+                "toolchain environment {environment} is also a toolchain package"
+            );
+        }
         Ok(requested)
     }
 
@@ -340,9 +356,14 @@ pub(crate) fn read(path: &Path) -> Result<(Vec<u8>, BuildRecipe)> {
     Ok((bytes, recipe))
 }
 
-pub(crate) fn read_with_options(
+/// Read the recipe that a build runs: `path` with its options overridden and,
+/// when the recipe names no environment, the worker's default `environment`
+/// added. The sandbox and the attestation both use this effective document,
+/// so the published recipe states everything that shaped the build.
+pub(crate) fn read_effective(
     path: &Path,
     overrides: &BTreeMap<String, String>,
+    environment: Option<&str>,
 ) -> Result<(Vec<u8>, BuildRecipe)> {
     let (bytes, recipe) = read(path)?;
     for (name, value) in overrides {
@@ -352,9 +373,11 @@ pub(crate) fn read_with_options(
         );
         check_option(name, value)?;
     }
-    if overrides
-        .iter()
-        .all(|(name, value)| recipe.options.get(name) == Some(value))
+    let environment = environment.filter(|_| recipe.environment.is_none());
+    if environment.is_none()
+        && overrides
+            .iter()
+            .all(|(name, value)| recipe.options.get(name) == Some(value))
     {
         return Ok((bytes, recipe));
     }
@@ -381,12 +404,34 @@ pub(crate) fn read_with_options(
             entry.set_value(value);
         }
     }
+    if let Some(environment) = environment {
+        let toolchain = build
+            .iter_children_mut()
+            .find(|node| node.name().value() == "toolchain")
+            .context("missing toolchain node")?;
+        let nodes = toolchain.ensure_children().nodes_mut();
+        // Place it after the last package request, indented like that request.
+        let at = nodes
+            .iter()
+            .rposition(|node| node.name().value() == "package")
+            .map_or(nodes.len(), |index| index + 1);
+        let mut node = KdlNode::new("environment");
+        node.push(environment);
+        if let Some(format) = at.checked_sub(1).and_then(|index| nodes[index].format()) {
+            let indent = format.leading.rsplit('\n').next().unwrap_or_default();
+            node.set_format(KdlNodeFormat {
+                leading: indent.to_owned(),
+                terminator: "\n".to_owned(),
+                ..Default::default()
+            });
+        }
+        nodes.insert(at, node);
+    }
     let text = doc.to_string();
     ensure!(
         text.len() as u64 <= RECIPE_LIMIT,
         "effective build recipe exceeds the size limit"
     );
-    // The sandbox and the attestation both use the effective document.
     let effective = parse(&text).context("reading the effective build recipe")?;
     Ok((text.into_bytes(), effective))
 }
@@ -495,6 +540,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
     );
     let mut packages = BTreeSet::new();
     let mut bootstrap_requests = BTreeSet::new();
+    let mut environment = None;
     let mut pins = Vec::new();
     let mut publishers = BTreeSet::new();
     for node in toolchain
@@ -519,6 +565,13 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
                 if bootstrap {
                     bootstrap_requests.insert(name);
                 }
+            }
+            "environment" => {
+                let name = Fields::read(node, 1, &[], false)?.string_arg(0)?;
+                ensure!(
+                    environment.replace(name).is_none(),
+                    "duplicate toolchain environment"
+                );
             }
             "publisher" => {
                 let fields = Fields::read(node, 1, &["catalog-sha256", "key-sha256"], false)?;
@@ -708,6 +761,7 @@ pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
         toolchain: pins,
         packages,
         bootstrap: bootstrap_requests,
+        environment,
         version,
         manifests,
         discard,
@@ -802,12 +856,12 @@ build architecture="x86_64" epoch=1700000000 {{
         assert!(parse(&recipe.replace(" solver=\"sat-v2\"", "")).is_err());
         std::fs::write(&path, &recipe)?;
         let options = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
-        let (bytes, parsed) = read_with_options(&path, &options("CFLAGS", "-O2"))?;
+        let (bytes, parsed) = read_effective(&path, &options("CFLAGS", "-O2"), None)?;
         assert_eq!(bytes, recipe.as_bytes());
         assert_eq!(parsed.options["CFLAGS"], "-O2");
 
         let flags = "-O3 -DNAME=\"a b\" -DKEY=x=y\n\\literal";
-        let (bytes, effective) = read_with_options(&path, &options("CFLAGS", flags))?;
+        let (bytes, effective) = read_effective(&path, &options("CFLAGS", flags), None)?;
         assert_eq!(effective.options["CFLAGS"], flags);
         assert_eq!(effective.manifests[0].path, "nested/hello.kdl");
         assert!(std::str::from_utf8(&bytes)?.contains("// compiler flags"));
@@ -817,10 +871,62 @@ build architecture="x86_64" epoch=1700000000 {{
             effective.options
         );
 
-        assert!(read_with_options(&path, &options("RUSTFLAGS", "-g")).is_err());
-        assert!(read_with_options(&path, &options("CFLAGS", "\0")).is_err());
+        assert!(read_effective(&path, &options("RUSTFLAGS", "-g"), None).is_err());
+        assert!(read_effective(&path, &options("CFLAGS", "\0"), None).is_err());
         assert!(parse(&recipe.replace("CFLAGS", "CFLAGS=PATH")).is_err());
         assert!(parse(&recipe.replace("script", "option \"CFLAGS\" \"-O0\"; script")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn effective_recipe_adds_the_default_environment_unless_the_recipe_names_one() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let path = work.path().join("build.kdl");
+        let recipe = |environment: &str| {
+            format!(
+                r#"schema-version 1 kind="build-recipe"
+build architecture="x86_64" epoch=1700000000 {{
+    toolchain solver="sat-v2" {{
+        publisher "seed" catalog-sha256="{digest}" key-sha256="{digest}"
+        package "devel/base"
+        {environment}
+    }}
+    manifest "hello.kdl" sha256="{digest}"
+    script "true"
+}}
+"#,
+                digest = "0".repeat(64),
+            )
+        };
+        let none = BTreeMap::new();
+        std::fs::write(&path, recipe(""))?;
+        let (bytes, effective) = read_effective(&path, &none, None)?;
+        assert_eq!(bytes, recipe("").as_bytes());
+        assert_eq!(effective.environment, None);
+
+        let (bytes, effective) = read_effective(&path, &none, Some("build/sandbox"))?;
+        assert_eq!(effective.environment.as_deref(), Some("build/sandbox"));
+        assert!(effective.requested()?.contains_key("build/sandbox"));
+        assert!(!effective.packages.contains("build/sandbox"));
+        let text = std::str::from_utf8(&bytes)?;
+        assert_eq!(parse(text)?.environment, effective.environment);
+        assert_eq!(std::fs::read(&path)?, recipe("").as_bytes());
+
+        // The recipe's own environment wins over the worker's default.
+        let own = recipe(r#"environment "build/other""#);
+        std::fs::write(&path, &own)?;
+        let (bytes, effective) = read_effective(&path, &none, Some("build/sandbox"))?;
+        assert_eq!(bytes, own.as_bytes());
+        assert_eq!(effective.environment.as_deref(), Some("build/other"));
+
+        for invalid in [
+            r#"environment "devel/base""#,
+            r#"environment "cps://seed/build/sandbox""#,
+            r#"environment "build/sandbox@1.0.0-0""#,
+            "environment \"build/a\"\n        environment \"build/b\"",
+        ] {
+            assert!(parse(&recipe(invalid)).is_err(), "accepted {invalid}");
+        }
         Ok(())
     }
 

@@ -30,8 +30,8 @@ use crate::{
     kdl_format::{
         PublisherConfig,
         build::{
-            BuildRecipe, PublisherPin, Template, TemplatePin, parse_template, read,
-            read_toolchain_config, read_with_options,
+            BuildRecipe, PublisherPin, Template, TemplatePin, parse_template, read_effective,
+            read_toolchain_config,
         },
         manifest_text,
     },
@@ -74,6 +74,9 @@ pub(crate) struct BuildWorker {
     /// Parallel jobs for the build script; by default the usable CPUs.
     pub(crate) jobs: Option<u32>,
     pub(crate) cgroup: Option<cgroup::CgroupLimits>,
+    /// The toolchain environment package added to every recipe that names
+    /// none. Unlike the limits, it becomes part of the effective recipe.
+    pub(crate) environment: Option<String>,
 }
 
 impl BuildWorker {
@@ -107,6 +110,7 @@ impl Default for BuildWorker {
             log_bytes: 16 << 20,
             jobs: None,
             cgroup: None,
+            environment: None,
         }
     }
 }
@@ -138,7 +142,7 @@ pub(crate) fn build(
         builder_signing_key.is_none() || check_reproducible,
         "builder signing requires --check-reproducible"
     );
-    let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, overrides)?;
+    let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker, overrides)?;
 
     let destination = fs::canonicalize(parent(output))?;
     let name = output.file_name().context("missing build output name")?;
@@ -296,7 +300,7 @@ pub(crate) fn develop(
     worker: &BuildWorker,
     overrides: &BTreeMap<String, String>,
 ) -> Result<ExitStatus> {
-    let (_, recipe, _) = checked_recipe(recipe_path, overrides)?;
+    let (_, recipe, _) = checked_recipe(recipe_path, worker, overrides)?;
     let workspace = workspace.map(fs::canonicalize).transpose()?;
     let work = TempDir::new()?;
     if let Some(workspace) = &workspace {
@@ -327,6 +331,7 @@ pub(crate) fn develop(
 
 fn checked_recipe(
     recipe_path: &Path,
+    worker: &BuildWorker,
     overrides: &BTreeMap<String, String>,
 ) -> Result<(Vec<u8>, BuildRecipe, Vec<TemplateInput>)> {
     ensure!(
@@ -337,7 +342,8 @@ fn checked_recipe(
         matches!(std::env::consts::ARCH, "x86_64" | "aarch64"),
         "the build sandbox supports x86_64 and aarch64"
     );
-    let (recipe_bytes, recipe) = read_with_options(recipe_path, overrides)?;
+    let (recipe_bytes, recipe) =
+        read_effective(recipe_path, overrides, worker.environment.as_deref())?;
     ensure!(
         recipe.arch == std::env::consts::ARCH,
         "toolchain architecture {} does not match this build worker",
@@ -677,9 +683,14 @@ pub(crate) fn verify_toolchain(
     Ok(())
 }
 
-/// Verify the pinned build selection and fetch only its required toolchain payloads.
-pub(crate) fn fetch_toolchain(recipe_path: &Path, config: &Path) -> Result<usize> {
-    let (_, recipe) = read(recipe_path)?;
+/// Verify the pinned build selection and fetch only its required toolchain
+/// payloads, including the worker's default environment package.
+pub(crate) fn fetch_toolchain(
+    recipe_path: &Path,
+    config: &Path,
+    worker: &BuildWorker,
+) -> Result<usize> {
+    let (_, recipe) = read_effective(recipe_path, &BTreeMap::new(), worker.environment.as_deref())?;
     let selection = resolve_toolchain(BuildToolchain::Config(config), &recipe)?;
     let mut required = BTreeMap::<_, BTreeMap<_, u64>>::new();
     for managed in selection.paths.values() {

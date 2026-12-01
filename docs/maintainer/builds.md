@@ -25,6 +25,7 @@ synchronized cache that holds the signed toolchain catalog.
 - [Debugging a recipe in its build environment](#debugging-a-recipe-in-its-build-environment)
 - [Building with several publishers](#building-with-several-publishers)
 - [Bootstrap requests](#bootstrap-requests)
+- [The build environment](#the-build-environment)
 - [Preparing a source cache](#preparing-a-source-cache)
 - [Preparing a snapshot from Git](#preparing-a-snapshot-from-git)
 - [Building and publishing with signed evidence](#building-and-publishing-with-signed-evidence)
@@ -83,7 +84,7 @@ node. `architecture` names the target, and `epoch` sets
 
 | Node | Meaning |
 | --- | --- |
-| `toolchain solver="sat-v2"` | Required, once. At least one `publisher NAME catalog-sha256=... key-sha256=...` pin and at least one `package` request. A request marked `bootstrap=#true` is a [bootstrap request](#bootstrap-requests). |
+| `toolchain solver="sat-v2"` | Required, once. At least one `publisher NAME catalog-sha256=... key-sha256=...` pin and at least one `package` request. A request marked `bootstrap=#true` is a [bootstrap request](#bootstrap-requests). An optional `environment NAME` names the [build environment](#the-build-environment). |
 | `manifest PATH sha256=...` | A package template. One or more, up to 64; each produces one package. |
 | `version VERSION upstream-version=...` | The version of every produced package. Optional; without it, each template declares its own `version`. |
 | `source PATH sha256=... size=...` | A pinned input, staged under `$CPS_SOURCES`. Add `url` children to [fetch it](#preparing-a-source-cache). |
@@ -600,6 +601,48 @@ only bootstrap requests are absent. A publisher with
 toolchain again from the pinned catalogs and rejects an attestation whose
 absent requests differ, as it does for any other selection.
 
+## The build environment
+
+A toolchain root needs more than tools to run a build script: account files,
+a hosts file, or [environment defaults](#recipe-structure). Those files
+belong to the distribution's build setup, not to any tool, and a system
+that installs the tools must not receive them. An `environment` node in the
+toolchain block names the package that provides them:
+
+```kdl
+toolchain solver="sat-v2" {
+    publisher "canopa" catalog-sha256="<catalog SHA-256>" key-sha256="<trust root SHA-256>"
+    package "build/base"
+    environment "build/sandbox"
+}
+```
+
+The environment resolves like a [bootstrap request](#bootstrap-requests). It
+names a package without a publisher or version, takes it from the first
+pinned publisher that offers it, and orders no recipe, so the recipe that
+builds the environment package uses an earlier build of it. Unlike a
+bootstrap request, it must be present.
+[`cps install --build-deps`](../client/system.md#install-a-packages-build-dependencies)
+leaves it out.
+
+A worker that builds a whole distribution sets a default once in its
+[worker configuration](#worker-limits) instead of in every recipe:
+
+```kdl
+schema-version 1 kind="build-worker"
+worker {
+    environment "build/sandbox"
+}
+```
+
+CPS adds the default to each recipe that names no environment of its own,
+then builds, signs, and saves that effective recipe in the bundle's
+`build.kdl`, as it does for [option overrides](#setting-build-options).
+Review that file when approving the recipe digest. The published recipe
+names its environment, so verifying or rebuilding it needs no worker
+configuration. `cps recipe fetch-toolchain` reads `--worker-config` or
+`CPS_WORKER_CONFIG` to fetch the default's payloads as well.
+
 ## Preparing a source cache
 
 Give a pinned `source` entry one or more `url` children to fetch it:
@@ -763,7 +806,9 @@ bundle and the information needed to
 Each sandbox run has a wall-clock deadline, bounded scratch mounts, a
 per-file size limit, and a log limit. CPS also caps the total size of the
 outputs it collects. Pass `--worker-config worker.kdl` to set limits on the
-build worker. These settings are separate from the package recipe.
+build worker. These settings are separate from the package recipe. The same
+file can name a default [build environment](#the-build-environment), which
+does become part of the effective recipe.
 
 ```kdl
 schema-version 1 kind="build-worker"
