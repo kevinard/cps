@@ -15,7 +15,7 @@ use crate::{
         root::{Fingerprint, Observation, Root},
     },
     model::Node,
-    plan::{Plan, Request},
+    plan::Plan,
     repo::profiles::{
         elf::{self, Elf},
         runtime::{
@@ -27,19 +27,8 @@ use crate::{
 };
 
 pub(super) fn applies(plan: &Plan, state: &State) -> bool {
-    matches!(
-        plan.request,
-        Request::Install { .. }
-            | Request::InstallBuildDeps { .. }
-            | Request::ExactInstall { .. }
-            | Request::Remove { .. }
-            | Request::Autoremove
-            | Request::ChangeFacet { .. }
-            | Request::ChangeVariant { .. }
-            | Request::SetMediator { .. }
-            | Request::Update
-            | Request::UpdateProfile
-    ) && !state.paths.is_empty()
+    plan.request.changes_elf_objects()
+        && !state.paths.is_empty()
         && machine(&state.settings.arch).is_ok()
         && plan.writes.iter().any(|write| write.before != write.after)
 }

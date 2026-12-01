@@ -1467,13 +1467,7 @@ impl System {
 
     fn refresh_for_request(&self, request: &Request, refresh: bool) -> Result<BTreeSet<String>> {
         let upgrade = matches!(request, Request::Update);
-        let installs = matches!(
-            request,
-            Request::Install { .. }
-                | Request::InstallBuildDeps { .. }
-                | Request::ExactInstall { .. }
-        );
-        if refresh && (upgrade || installs) {
+        if refresh && request.refreshes_catalogs() {
             self.refresh_configured_mirrors(upgrade)?;
         }
         if upgrade && (refresh || self.base_only) {
