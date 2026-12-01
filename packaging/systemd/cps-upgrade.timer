@@ -1,0 +1,11 @@
+[Unit]
+Description=Run unattended CPS upgrades daily
+Documentation=man:cps-upgrade(1)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

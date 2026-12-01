@@ -3014,7 +3014,7 @@ fn planner_retries_versions_with_incompatible_file_actions() -> Result<()> {
             explain: Some("desktop/app"),
             advisories: None,
         },
-        &Default::default(),
+        Default::default(),
     )?;
     assert!(!inspected.has_changes());
     assert_eq!(held_back.len(), 1);
@@ -4640,6 +4640,7 @@ mod build_deps;
 mod etc_merge;
 mod facets;
 mod freezes;
+mod live_only;
 mod modes;
 mod records;
 mod triggers;

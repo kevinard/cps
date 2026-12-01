@@ -46,6 +46,15 @@
 .B \&\-\-base\-only
 \&Use only the distribution publishers
 .TP
+.B \&\-\-live\-only
+\&Upgrade only packages that can apply live without staging a reboot
+.TP
+.B \&\-\-fetch\-only
+\&Plan the upgrade and download verified payloads without applying or staging
+.TP
+.B \&\-\-unattended
+\&Apply live\-safe upgrades and pre\-fetch any remaining staged upgrade without creating a trial
+.TP
 .B \&\-h, \-\-help
 \&Print help
 .SH EXAMPLES
@@ -55,6 +64,15 @@
 .TP
 .B \&cps upgrade
 \&Upgrade the running system
+.TP
+.B \&cps upgrade \-\-live\-only
+\&Apply only updates that do not require a reboot
+.TP
+.B \&cps upgrade \-\-fetch\-only
+\&Download verified upgrade payloads without applying
+.TP
+.B \&cps upgrade \-\-unattended
+\&Apply live updates and pre\-fetch any staged update
 .TP
 .B \&cps upgrade \-\-stage
 \&Stage the upgrade in a trial boot environment

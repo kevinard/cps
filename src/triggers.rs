@@ -169,7 +169,7 @@ impl Trigger {
         Ok(())
     }
 
-    fn generates(&self, path: &str) -> bool {
+    pub(crate) fn generates(&self, path: &str) -> bool {
         self.outputs.iter().any(|output| covers(output, path))
     }
 
@@ -510,6 +510,115 @@ pub(crate) fn plan(
         })
         .collect();
     Ok(Planned { run, retire })
+}
+
+/// Packages whose changes caused any of `targets` to run or any of `retired`
+/// to be retired in the planned transaction.
+pub(crate) fn cause_packages(
+    before_installed: &BTreeMap<String, Installed>,
+    before_paths: &BTreeMap<String, Managed>,
+    installed: &BTreeMap<String, Installed>,
+    paths: &BTreeMap<String, Managed>,
+    writes: &[Write],
+    targets: &[&TriggerRun],
+    retired: &[&TriggerRun],
+) -> BTreeSet<String> {
+    let mut causes = BTreeSet::new();
+    for trigger in retired {
+        causes.insert(trigger.package.clone());
+    }
+    if targets.is_empty() {
+        return causes;
+    }
+
+    let before = active(before_installed, before_paths);
+    let after = active(installed, paths);
+    let mut reverse = after
+        .keys()
+        .map(|&key| (key, BTreeSet::new()))
+        .collect::<BTreeMap<_, _>>();
+    let mut forward = after
+        .keys()
+        .map(|&key| (key, BTreeSet::new()))
+        .collect::<BTreeMap<_, _>>();
+    for (&from, source) in &after {
+        for (&to, target) in &after {
+            if to != from
+                && source.trigger.outputs.iter().any(|output| {
+                    target
+                        .trigger
+                        .watch
+                        .iter()
+                        .any(|watch| intersects(output, watch))
+                })
+            {
+                forward.get_mut(&from).expect("known key").insert(to);
+                reverse.get_mut(&to).expect("known key").insert(from);
+            }
+        }
+    }
+
+    let changed: Vec<&str> = writes
+        .iter()
+        .filter(|write| write.before != write.after || write.detach)
+        .map(|write| write.path.as_str())
+        .collect();
+    let mut selected = BTreeSet::new();
+    let mut pending: Vec<Key> = after
+        .iter()
+        .filter(|&(key, current)| {
+            before.get(key).is_none_or(|previous| {
+                previous.trigger != current.trigger
+                    || previous.handler != current.handler
+                    || previous.sha256 != current.sha256
+            }) || changed.iter().any(|path| current.trigger.watches(path))
+        })
+        .map(|(&key, _)| key)
+        .collect();
+    while let Some(key) = pending.pop() {
+        if selected.insert(key) {
+            pending.extend(forward[&key].iter().copied());
+        }
+    }
+
+    // Walk backwards from the target triggers through active edges to find every
+    // selected trigger that could have caused them to run.
+    let mut ancestors = BTreeSet::new();
+    let mut stack: Vec<Key> = targets
+        .iter()
+        .map(|run| (run.package.as_str(), run.name.as_str()))
+        .filter(|key| selected.contains(key))
+        .collect();
+    while let Some(key) = stack.pop() {
+        if ancestors.insert(key) {
+            for &parent in &reverse[&key] {
+                if selected.contains(&parent) {
+                    stack.push(parent);
+                }
+            }
+        }
+    }
+
+    for key in ancestors {
+        let current = &after[&key];
+        if before.get(&key).is_none_or(|previous| {
+            previous.trigger != current.trigger
+                || previous.handler != current.handler
+                || previous.sha256 != current.sha256
+        }) {
+            causes.insert(key.0.to_owned());
+        }
+        for path in &changed {
+            if current.trigger.watches(path) {
+                for map in [before_paths, paths] {
+                    if let Some(managed) = map.get(*path) {
+                        causes.extend(managed.owners.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    causes
 }
 
 /// Reject a composition in which a package ships a path that a trigger

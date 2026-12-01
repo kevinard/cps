@@ -62,6 +62,7 @@ pub(crate) struct System {
     definition: ImageDefinition,
     plan_options: PlanOptions,
     base_only: bool,
+    live_only: bool,
 }
 
 #[derive(Debug)]
@@ -136,9 +137,13 @@ impl UpdateReport {
             .cloned();
         let (status, changes, blockers, reboot_reason) = match result {
             Ok(change) => {
+                let all_deferred_by_live_only =
+                    !held_back.is_empty() && held_back.iter().all(|update| update.live_only);
                 let status = if !change.is_empty() {
                     UpdateStatus::UpdatesAvailable
-                } else if !deferred_publishers.is_empty() && held_back.is_empty() {
+                } else if (!deferred_publishers.is_empty() && held_back.is_empty())
+                    || all_deferred_by_live_only
+                {
                     UpdateStatus::Deferred
                 } else if held_back.is_empty() {
                     UpdateStatus::UpToDate
@@ -282,6 +287,7 @@ impl System {
             definition,
             plan_options: PlanOptions::default(),
             base_only: false,
+            live_only: false,
         })
     }
 
@@ -297,6 +303,11 @@ impl System {
 
     pub(crate) fn with_base_only(mut self, enabled: bool) -> Self {
         self.base_only = enabled;
+        self
+    }
+
+    pub(crate) fn with_live_only(mut self, enabled: bool) -> Self {
+        self.live_only = enabled;
         self
     }
 
@@ -562,13 +573,16 @@ impl System {
         refresh: bool,
         explain: Option<&str>,
         base_only: bool,
+        live_only: bool,
     ) -> UpdateReport {
         let mut held_back = Vec::new();
         let mut advisories = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut freshness = Vec::new();
         let result = (|| {
-            let system = Self::load(config)?.with_base_only(base_only);
+            let system = Self::load(config)?
+                .with_base_only(base_only)
+                .with_live_only(live_only);
             let _lock = system.lock()?;
             system.check_running()?;
             let refreshed = system.refresh_for_request(&Request::Update, refresh);
@@ -580,7 +594,16 @@ impl System {
                 explain,
                 advisories: Some(&mut advisories),
             };
-            let plan = inspect_update(Path::new(ROOT), diagnostics, &deferred)?;
+            let plan = inspect_update(
+                Path::new(ROOT),
+                diagnostics,
+                UpdateSelection {
+                    git_updates: &[],
+                    deferred_publishers: Some(&deferred),
+                    live_only,
+                    stage_packages: live_only.then_some(&system.definition.stage_packages),
+                },
+            )?;
             Ok(Change::from_plan(plan, &system.definition.stage_packages))
         })();
         let mut report = UpdateReport::from_plan(result, held_back, advisories, deferred);
@@ -621,6 +644,8 @@ impl System {
             UpdateSelection {
                 git_updates,
                 deferred_publishers: Some(&deferred),
+                live_only: self.live_only,
+                stage_packages: self.live_only.then_some(&self.definition.stage_packages),
             },
         )?;
         let mut change = Change::from_plan(plan, &self.definition.stage_packages);
@@ -674,21 +699,66 @@ impl System {
         crate::fetch_plan_with_archives(Path::new(ROOT), plan, archives)
     }
 
+    /// Download and verify payloads for a planned system change without
+    /// applying or staging it.
+    pub(crate) fn fetch(&self, _held: &EnvironmentsLock, change: &Change) -> Result<usize> {
+        self.check_running()?;
+        self.fetch_change_payloads(change)
+    }
+
+    fn fetch_change_payloads(&self, change: &Change) -> Result<usize> {
+        match fetch_plan(Path::new(ROOT), &change.plan) {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                if !self.base_only
+                    && matches!(
+                        change.plan.request,
+                        Request::Update | Request::UpdateProfile
+                    )
+                    && let Some(PublisherFetchError(name)) =
+                        error.downcast_ref::<PublisherFetchError>()
+                    && self.is_optional_publisher(name).unwrap_or(false)
+                {
+                    return Err(error.context(RetryBaseOnly));
+                }
+                Err(error.context("fetching the approved packages"))
+            }
+        }
+    }
+
+    /// Return a human-readable reason if a pending trial or different boot
+    /// environment is waiting for reboot, so unattended runs can skip cleanly.
+    pub(crate) fn pending_boot_switch(&self) -> Result<Option<String>> {
+        let (running, entries) = self.boot_status()?;
+        if let Some(next) = entries
+            .iter()
+            .find(|entry| entry.is_default && entry.id != running)
+        {
+            if next.tries_left.is_some() {
+                return Ok(Some(format!(
+                    "a trial is pending ({}); reboot or run `cps boot discard-trial`",
+                    next.id
+                )));
+            }
+            return Ok(Some(format!(
+                "a different boot environment ({}) is selected for the next boot",
+                next.id
+            )));
+        }
+        if entries
+            .iter()
+            .any(|entry| entry.id == running && entry.tries_left.is_some())
+        {
+            return Ok(Some(format!(
+                "the running root ({running}) is an unblessed trial"
+            )));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn apply(&self, held: &EnvironmentsLock, change: &Change) -> Result<Option<String>> {
         self.check_running()?;
-        if let Err(error) = fetch_plan(Path::new(ROOT), &change.plan) {
-            if !self.base_only
-                && matches!(
-                    change.plan.request,
-                    Request::Update | Request::UpdateProfile
-                )
-                && let Some(PublisherFetchError(name)) = error.downcast_ref::<PublisherFetchError>()
-                && self.is_optional_publisher(name).unwrap_or(false)
-            {
-                return Err(error.context(RetryBaseOnly));
-            }
-            return Err(error.context("fetching the approved packages"));
-        }
+        self.fetch_change_payloads(change)?;
         let boot = self.boot();
         if change.boot_reason.is_none() {
             if let Err(error) = etc_merge::remove_leftovers(&Root::open(Path::new(ROOT))?) {
@@ -1476,6 +1546,86 @@ mod tests {
         let json = serde_json::to_value(report)?;
         assert_eq!(json["status"], "deferred");
         assert_eq!(json["phased_update"], serde_json::to_value(deferred)?);
+        Ok(())
+    }
+
+    #[test]
+    fn update_report_marks_live_only_deferrals_deferred_and_freezes_blocked() -> Result<()> {
+        let f = tempfile::tempdir()?;
+        let root = f.path().join("img");
+        let repo = f.path().join("repo");
+        let private = f.path().join("private.der");
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let key =
+            aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).expect("generate key");
+        fs::write(&private, key.as_ref())?;
+        let trust = crate::init_trust(&repo, "canopa", &private, None)?;
+        let proto = f.path().join("proto");
+        fs::create_dir(&proto)?;
+        let manifest = f.path().join("manifest.kdl");
+        fs::write(
+            &manifest,
+            "schema-version 1 kind=\"package-manifest\"\npackage \"test/noop\" publisher=\"canopa\" version=\"1.0.0-0\" {}\n",
+        )?;
+        crate::publish(&repo, &proto, &manifest, &private)?;
+        crate::create_image(
+            &root,
+            &repo,
+            "canopa",
+            &trust,
+            "x86_64",
+            crate::ImagePolicy::default(),
+        )?;
+        let noop = crate::plan(&root, Request::Update)?;
+        let stage = BTreeSet::new();
+        let v1: crate::model::Version = "1.0.0-0".parse()?;
+        let v2: crate::model::Version = "2.0.0-0".parse()?;
+
+        let live_deferred = HeldBackUpdate {
+            name: "core/kernel".into(),
+            publisher: "canopa".into(),
+            installed: v1.clone(),
+            available: v2.clone(),
+            selected: Some(v1.clone()),
+            reason: "Requires a reboot; omitted by --live-only".into(),
+            live_only: true,
+        };
+        let report = UpdateReport::from_plan(
+            Ok(Change::from_plan(noop.clone(), &stage)),
+            vec![live_deferred],
+            Vec::new(),
+            BTreeSet::new(),
+        );
+        assert_eq!(report.status, UpdateStatus::Deferred);
+        assert_eq!(report.reboot_required, Some(false));
+
+        let frozen = HeldBackUpdate {
+            name: "apps/frozen".into(),
+            publisher: "canopa".into(),
+            installed: v1.clone(),
+            available: v2.clone(),
+            selected: Some(v1.clone()),
+            reason: "apps/frozen is frozen at 1.0.0-0".into(),
+            live_only: false,
+        };
+        let mixed = UpdateReport::from_plan(
+            Ok(Change::from_plan(noop, &stage)),
+            vec![
+                HeldBackUpdate {
+                    name: "core/kernel".into(),
+                    publisher: "canopa".into(),
+                    installed: v1.clone(),
+                    available: v2,
+                    selected: Some(v1),
+                    reason: "Requires a reboot; omitted by --live-only".into(),
+                    live_only: true,
+                },
+                frozen,
+            ],
+            Vec::new(),
+            BTreeSet::new(),
+        );
+        assert_eq!(mixed.status, UpdateStatus::Blocked);
         Ok(())
     }
 }

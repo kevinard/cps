@@ -114,6 +114,9 @@ pub(crate) struct HeldBackUpdate {
     pub available: Version,
     pub selected: Option<Version>,
     pub reason: String,
+    /// Held back solely because `--live-only` excluded a reboot-requiring change.
+    #[serde(skip)]
+    pub(crate) live_only: bool,
 }
 
 pub(super) fn candidates(
@@ -165,6 +168,7 @@ pub(super) fn candidates(
                 available: available.clone(),
                 selected: None,
                 reason,
+                live_only: false,
             }
         })
         .collect()

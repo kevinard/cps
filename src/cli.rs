@@ -103,6 +103,9 @@ const UPGRADE_EXAMPLES: &str = "\
 Examples:
   cps upgrade --check                      Report available upgrades and blockers
   cps upgrade                              Upgrade the running system
+  cps upgrade --live-only                  Apply only updates that do not require a reboot
+  cps upgrade --fetch-only                 Download verified upgrade payloads without applying
+  cps upgrade --unattended                 Apply live updates and pre-fetch any staged update
   cps upgrade --stage                      Stage the upgrade in a trial boot environment
   cps upgrade --root image -y              Upgrade an offline image";
 
@@ -216,6 +219,18 @@ enum Command {
         /// Use only the distribution publishers
         #[arg(long, conflicts_with = "root")]
         base_only: bool,
+        /// Upgrade only packages that can apply live without staging a reboot
+        #[arg(long, conflicts_with_all = ["root", "stage", "unattended"])]
+        live_only: bool,
+        /// Plan the upgrade and download verified payloads without applying or staging
+        #[arg(long, conflicts_with_all = ["check", "dry_run", "yes", "stage", "unattended"])]
+        fetch_only: bool,
+        /// Apply live-safe upgrades and pre-fetch any remaining staged upgrade without creating a trial
+        #[arg(
+            long,
+            conflicts_with_all = ["root", "check", "stage", "yes", "save_plan", "live_only", "fetch_only"]
+        )]
+        unattended: bool,
     },
     /// Restore damaged managed files
     Repair {
@@ -2570,6 +2585,14 @@ fn confirm(yes: bool, question: &str) -> Result<bool> {
 
 type GitSource<'a> = (&'a str, GitSnapshotRef<'a>, Option<system::GitSignatures>);
 
+#[derive(Clone, Copy, Default)]
+struct ChangeFlags {
+    force_rollout: bool,
+    base_only: bool,
+    live_only: bool,
+    fetch_only: bool,
+}
+
 /// Plan and apply a change on the running system, or on the image `--root` names.
 fn change(
     options: ChangeOptions,
@@ -2578,9 +2601,28 @@ fn change(
     base_only: bool,
     git: Option<GitSource<'_>>,
 ) -> Result<()> {
+    change_with_flags(
+        options,
+        request,
+        ChangeFlags {
+            force_rollout,
+            base_only,
+            live_only: false,
+            fetch_only: false,
+        },
+        git,
+    )
+}
+
+fn change_with_flags(
+    options: ChangeOptions,
+    request: Request,
+    flags: ChangeFlags,
+    git: Option<GitSource<'_>>,
+) -> Result<()> {
     match options.target.root.clone() {
-        Some(root) => change_image(&root, &options, request, force_rollout),
-        None => change_system(options, request, force_rollout, base_only, git),
+        Some(root) => change_image(&root, &options, request, flags),
+        None => change_system(options, request, flags, git),
     }
 }
 
@@ -2589,14 +2631,14 @@ fn change_image(
     root: &Path,
     options: &ChangeOptions,
     request: Request,
-    force_rollout: bool,
+    flags: ChangeFlags,
 ) -> Result<()> {
     let plan = plan_with_options(
         root,
         request,
         PlanOptions {
             install_recommends: !options.no_recommends,
-            force_phased_update: force_rollout,
+            force_phased_update: flags.force_rollout,
         },
     )?;
     if let Some(path) = &options.save_plan {
@@ -2611,6 +2653,15 @@ fn change_image(
     if options.dry_run {
         return Ok(());
     }
+    if flags.fetch_only {
+        let count = fetch_plan_with_archives(root, &plan, &[])?;
+        if count == 0 {
+            println!("Payloads are already cached.");
+        } else {
+            println!("Fetched {count} payload(s).");
+        }
+        return Ok(());
+    }
     if !confirm(options.yes, "Proceed?")? {
         return Err(Canceled.into());
     }
@@ -2622,8 +2673,7 @@ fn change_image(
 fn change_system(
     options: ChangeOptions,
     mut request: Request,
-    force_rollout: bool,
-    base_only: bool,
+    flags: ChangeFlags,
     git: Option<GitSource<'_>>,
 ) -> Result<()> {
     let recovery = matches!(
@@ -2632,8 +2682,9 @@ fn change_system(
     );
     let system = System::load(&options.target.config)?
         .with_install_recommends(!options.no_recommends)
-        .with_force_phased_update(force_rollout)
-        .with_base_only(base_only);
+        .with_force_phased_update(flags.force_rollout)
+        .with_base_only(flags.base_only)
+        .with_live_only(flags.live_only);
     let held = system.lock()?;
     let refresh = !options.no_refresh;
     let mut git_preview = false;
@@ -2669,14 +2720,19 @@ fn change_system(
             packages: vec![package],
         };
     }
-    let git_updates = if refresh && !base_only && matches!(request, Request::Update) {
+    let git_updates = if refresh
+        && !flags.base_only
+        && !flags.live_only
+        && !flags.fetch_only
+        && matches!(request, Request::Update)
+    {
         system.prepare_git_updates(approve_git)?
     } else {
         Vec::new()
     };
     let result = if !git_updates.is_empty() {
         system.plan_git_upgrade(&git_updates, refresh)
-    } else if !options.yes && !options.dry_run && io::stdin().is_terminal() {
+    } else if !options.yes && !options.dry_run && !flags.fetch_only && io::stdin().is_terminal() {
         system.plan_with_source_selection(request, refresh, choose_install_source)
     } else {
         system.plan(request, refresh)
@@ -2735,6 +2791,27 @@ fn change_system(
     if options.dry_run {
         return Ok(());
     }
+    if flags.fetch_only {
+        match system.fetch(&held, &change) {
+            Ok(0) => println!("Payloads are already cached."),
+            Ok(count) => println!("Fetched {count} payload(s)."),
+            Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
+                eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
+                drop(held);
+                return change_system(
+                    options,
+                    Request::Update,
+                    ChangeFlags {
+                        base_only: true,
+                        ..flags
+                    },
+                    None,
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        return Ok(());
+    }
     // Other CPS commands may run while the prompt waits. Apply checks that
     // the plan is still current once the lock is held again.
     drop(held);
@@ -2752,10 +2829,138 @@ fn change_system(
             Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                 eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
                 drop(held);
-                return change_system(options, Request::Update, force_rollout, true, None);
+                return change_system(
+                    options,
+                    Request::Update,
+                    ChangeFlags {
+                        base_only: true,
+                        ..flags
+                    },
+                    None,
+                );
             }
             Err(error) => return Err(error),
         }
+    }
+    Ok(())
+}
+
+/// Apply live-safe upgrades immediately, then pre-fetch payloads for any
+/// remaining staged upgrade without creating a trial boot environment.
+fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bool) -> Result<()> {
+    let system = System::load(&options.target.config)?
+        .with_install_recommends(!options.no_recommends)
+        .with_force_phased_update(force_rollout)
+        .with_base_only(base_only)
+        .with_live_only(true);
+    let held = system.lock()?;
+    if let Some(reason) = system.pending_boot_switch()? {
+        println!("Skipping unattended upgrade: {reason}.");
+        return Ok(());
+    }
+    let refresh = !options.no_refresh;
+    let live_change = match system.plan(Request::Update, refresh) {
+        Ok(change) => change,
+        Err(error) => {
+            if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
+                println!("{deferred}");
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    if !live_change.saved_plan().deferred_publishers().is_empty() {
+        eprintln!(
+            "Deferred publishers: {}",
+            live_change
+                .saved_plan()
+                .deferred_publishers()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let had_live = !live_change.is_empty();
+    if had_live {
+        if live_change.packages().is_empty() {
+            println!("{}", live_change.summary());
+        } else {
+            print_package_changes(live_change.packages());
+        }
+        for effect in live_change.service_effects() {
+            println!("{effect}");
+        }
+        if options.dry_run {
+            println!("Live changes would take effect on the running system.");
+        } else {
+            match system.apply(&held, &live_change) {
+                Ok(None) => println!("Live changes are available now."),
+                Ok(Some(id)) => {
+                    println!("Prepared {id}. Reboot when ready to use the new system.");
+                    return Ok(());
+                }
+                Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
+                    eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
+                    drop(held);
+                    return unattended_upgrade(options, force_rollout, true);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    // Re-plan against the cached catalogs (without refreshing again) to
+    // pre-fetch any remaining staged upgrade payloads without locking `/`.
+    let mut staged_system = system.with_live_only(false);
+    let staged_change = match staged_system.plan(Request::Update, false) {
+        Ok(change) => change,
+        Err(error) => {
+            if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
+                println!("{deferred}");
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    if !staged_change.is_empty()
+        && let Some(reason) = staged_change.boot_reason()
+    {
+        if options.dry_run {
+            if !had_live {
+                print_package_changes(staged_change.packages());
+            }
+            println!(
+                "Staged upgrade payloads would be fetched without creating a trial (reboot required because {reason})."
+            );
+            return Ok(());
+        }
+        let fetched = match staged_system.fetch(&held, &staged_change) {
+            Ok(count) => count,
+            Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
+                eprintln!(
+                    "Warning: {error:#}. Pre-fetching staged upgrade with distribution publishers only."
+                );
+                staged_system = staged_system.with_base_only(true);
+                let base_staged = staged_system.plan(Request::Update, false)?;
+                if base_staged.is_empty() || base_staged.boot_reason().is_none() {
+                    return Ok(());
+                }
+                staged_system.fetch(&held, &base_staged)?
+            }
+            Err(error) => return Err(error),
+        };
+        if fetched == 0 {
+            println!(
+                "Staged upgrade payloads are already cached (reboot required because {reason}). Run `cps upgrade` when ready to stage."
+            );
+        } else {
+            println!(
+                "Fetched {fetched} payload(s) for staged upgrade (reboot required because {reason}). Run `cps upgrade` when ready to stage."
+            );
+        }
+    } else if !had_live {
+        println!("Nothing to do.");
     }
     Ok(())
 }
@@ -2809,9 +3014,10 @@ fn check_system_updates(
     refresh: bool,
     json: bool,
     base_only: bool,
+    live_only: bool,
     explain: Option<&str>,
 ) -> Result<Exit> {
-    let report = System::check_updates(config, refresh, explain, base_only);
+    let report = System::check_updates(config, refresh, explain, base_only, live_only);
     if json {
         let mut out = io::stdout().lock();
         serde_json::to_writer_pretty(&mut out, &report)?;
@@ -2935,6 +3141,9 @@ fn run(command: Command) -> Result<Exit> {
             json,
             force_rollout,
             base_only,
+            live_only,
+            fetch_only,
+            unattended,
         } => {
             options.no_refresh = no_refresh;
             if check {
@@ -2943,10 +3152,25 @@ fn run(command: Command) -> Result<Exit> {
                     !no_refresh,
                     json,
                     base_only,
+                    live_only,
                     explain.as_deref(),
                 );
             }
-            change(options, Request::Update, force_rollout, base_only, None)?;
+            if unattended {
+                unattended_upgrade(options, force_rollout, base_only)?;
+                return Ok(Exit::Ok);
+            }
+            change_with_flags(
+                options,
+                Request::Update,
+                ChangeFlags {
+                    force_rollout,
+                    base_only,
+                    live_only,
+                    fetch_only,
+                },
+                None,
+            )?;
         }
         Command::Remove {
             change: options,
@@ -5661,18 +5885,20 @@ mod tests {
 
     #[test]
     fn help_lists_every_command_in_one_group() {
-        let command = Cli::command();
-        let mut grouped: Vec<_> = super::COMMAND_GROUPS
-            .iter()
-            .flat_map(|(_, names)| names.iter().copied())
-            .collect();
-        let mut commands: Vec<_> = command
-            .get_subcommands()
-            .map(|subcommand| subcommand.get_name())
-            .collect();
-        grouped.sort_unstable();
-        commands.sort_unstable();
-        assert_eq!(grouped, commands);
+        with_stack(|| {
+            let command = Cli::command();
+            let mut grouped: Vec<_> = super::COMMAND_GROUPS
+                .iter()
+                .flat_map(|(_, names)| names.iter().copied())
+                .collect();
+            let mut commands: Vec<_> = command
+                .get_subcommands()
+                .map(|subcommand| subcommand.get_name())
+                .collect();
+            grouped.sort_unstable();
+            commands.sort_unstable();
+            assert_eq!(grouped, commands);
+        });
     }
 
     #[test]
@@ -5824,6 +6050,41 @@ mod tests {
         parse(&["install", "--root", "img", "--profile", "-y"]).unwrap();
         parse(&["freeze", "--root", "img", "--reason", "why", "pkg@1"]).unwrap();
         parse(&["upgrade", "--check", "--json", "--explain", "pkg"]).unwrap();
+        parse(&["upgrade", "--live-only"]).unwrap();
+        parse(&["upgrade", "--live-only", "-y"]).unwrap();
+        parse(&["upgrade", "--live-only", "-n", "--save-plan", "p"]).unwrap();
+        parse(&["upgrade", "--check", "--live-only", "--json"]).unwrap();
+        parse(&["upgrade", "--fetch-only"]).unwrap();
+        parse(&["upgrade", "--fetch-only", "--save-plan", "p"]).unwrap();
+        parse(&["upgrade", "--fetch-only", "--live-only"]).unwrap();
+        parse(&["upgrade", "--fetch-only", "--root", "img"]).unwrap();
+        parse(&["upgrade", "--unattended"]).unwrap();
+        parse(&[
+            "upgrade",
+            "--unattended",
+            "--dry-run",
+            "--no-refresh",
+            "--base-only",
+        ])
+        .unwrap();
+        for args in [
+            ["upgrade", "--root", "img", "--live-only"].as_slice(),
+            &["upgrade", "--live-only", "--stage"],
+            &["upgrade", "--live-only", "--unattended"],
+            &["upgrade", "--fetch-only", "--check"],
+            &["upgrade", "--fetch-only", "--dry-run"],
+            &["upgrade", "--fetch-only", "--yes"],
+            &["upgrade", "--fetch-only", "--stage"],
+            &["upgrade", "--fetch-only", "--unattended"],
+            &["upgrade", "--root", "img", "--unattended"],
+            &["upgrade", "--unattended", "--check"],
+            &["upgrade", "--unattended", "--stage"],
+            &["upgrade", "--unattended", "--yes"],
+            &["upgrade", "--unattended", "--save-plan", "p"],
+        ] {
+            let error = parse(args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
     }
 
     #[test]

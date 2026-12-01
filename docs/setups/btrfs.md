@@ -72,7 +72,8 @@ Packaged units in [`packaging/cps.kdl`](../../packaging/cps.kdl):
   `cps-finalize-trial.path` / `.service` (shutdown `/etc` merge),
   `cps-handover-bless.service` (staged kernel handover blessing).
 - Opt-in: `cps-uefi-bless.service` (enable for `uefi=#true`),
-  `cps-mirror-rank.timer` / `.service` (weekly mirror ranking).
+  `cps-mirror-rank.timer` / `.service` (weekly mirror ranking),
+  `cps-upgrade.timer` / `.service` (daily unattended live updates and staged payload pre-fetching).
 
 </details>
 

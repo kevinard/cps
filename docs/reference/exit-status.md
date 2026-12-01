@@ -17,7 +17,7 @@ Status 3 separates a result a script acts on from a failure:
 
 | Command | Exits with 3 when |
 | --- | --- |
-| `cps upgrade --check` | Updates are available. Updates held back by a phased rollout or deferred by a publisher `refresh-policy` exit with 0; blocked updates are an error (status 1). |
+| `cps upgrade --check` | Updates are available. Updates held back by a phased rollout, `--live-only`, or a publisher `refresh-policy` exit with 0; blocked updates are an error (status 1). |
 | `cps verify` | Verification reports an error finding. |
 | `cps publisher audit-builds` | An installed package fails the build audit. |
 | `cps recipe repin --check` | A recipe has a stale pin. |

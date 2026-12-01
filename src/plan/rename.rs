@@ -98,6 +98,24 @@ impl Renames {
         Ok(())
     }
 
+    pub(crate) fn filtered(&self, keep: impl Fn(&str, &str) -> bool) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|(old, to)| keep(old, &to.name))
+                .map(|(old, to)| {
+                    (
+                        old.clone(),
+                        Successor {
+                            publisher: to.publisher.clone(),
+                            name: to.name.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn requirements(&self) -> BTreeMap<&str, PackageSpec<'_>> {
         self.0
             .values()

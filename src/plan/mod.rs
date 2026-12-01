@@ -210,6 +210,13 @@ pub(crate) struct Plan {
     git_updates: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     deferred_publishers: BTreeSet<String>,
+    /// Whether this upgrade held back changes that require staging for reboot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live_only: bool,
+    /// Configured `stage-package` names active when `live_only` filtered the plan,
+    /// so saved-plan replay reproduces the exact same selection.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    live_only_stage_packages: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) catalogs: BTreeMap<String, String>,
     /// Publishers whose pinned trust root the plan advances, which is work
@@ -362,6 +369,8 @@ impl Plan {
             force_phased_update: false,
             git_updates: Vec::new(),
             deferred_publishers: BTreeSet::new(),
+            live_only: false,
+            live_only_stage_packages: BTreeSet::new(),
             catalogs: BTreeMap::new(),
             trust_updates: BTreeSet::new(),
             request,
@@ -788,7 +797,7 @@ pub(crate) struct UpdateDiagnostics<'a> {
 pub(crate) fn inspect_update(
     path: &Path,
     diagnostics: UpdateDiagnostics<'_>,
-    deferred_publishers: &BTreeSet<String>,
+    selection: UpdateSelection<'_>,
 ) -> Result<Plan> {
     let UpdateDiagnostics {
         held_back,
@@ -814,10 +823,7 @@ pub(crate) fn inspect_update(
             explain,
             advisories,
         }),
-        UpdateSelection {
-            deferred_publishers: Some(deferred_publishers),
-            ..UpdateSelection::default()
-        },
+        selection,
     )?;
     held_back.retain_mut(|update| {
         let Some(package) = next.installed.get(&update.name) else {
@@ -853,6 +859,10 @@ pub(crate) fn plan_image(
 pub(crate) struct UpdateSelection<'a> {
     pub git_updates: &'a [String],
     pub deferred_publishers: Option<&'a BTreeSet<String>>,
+    /// Hold back changes that require staging for reboot.
+    pub live_only: bool,
+    /// Configured `stage-package` names when `live_only` is enabled.
+    pub stage_packages: Option<&'a BTreeSet<String>>,
 }
 
 pub(crate) fn plan_system(
@@ -1076,7 +1086,10 @@ fn build_with_update_diagnostics(
         .map_or(selection.deferred_publishers.unwrap_or(&empty), |plan| {
             &plan.deferred_publishers
         });
-    let root = &image.root;
+    let live_only = saved.map_or(selection.live_only, |plan| plan.live_only);
+    let stage_packages = saved.map_or(selection.stage_packages.unwrap_or(&empty), |plan| {
+        &plan.live_only_stage_packages
+    });
     let updating = matches!(request, Request::Update | Request::UpdateProfile);
     if !deferred_publishers.is_empty() {
         ensure!(updating, "deferring publishers requires an upgrade");
@@ -1094,6 +1107,15 @@ fn build_with_update_diagnostics(
     ensure!(
         git_updates.is_empty() || updating,
         "Git update selections require an upgrade"
+    );
+    ensure!(!live_only || updating, "--live-only requires an upgrade");
+    ensure!(
+        !live_only || git_updates.is_empty(),
+        "--live-only cannot include tracked Git updates"
+    );
+    ensure!(
+        live_only || stage_packages.is_empty(),
+        "live_only_stage_packages requires a live-only plan"
     );
     let git_selected = if git_updates.is_empty() {
         BTreeMap::new()
@@ -1166,7 +1188,7 @@ fn build_with_update_diagnostics(
     let mut recomposed = BTreeSet::new();
     let mut update_profile = matches!(request, Request::UpdateProfile);
     let mut trust_updates = BTreeSet::new();
-    let (mut installed, paths) = match &request {
+    let (installed, paths) = match &request {
         Request::ChangeFacet { .. } | Request::ChangeVariant { .. } => {
             let mut policy = state.settings.policy();
             let profile = state.publishers.release_profile().is_some();
@@ -1401,6 +1423,20 @@ fn build_with_update_diagnostics(
                 // Keep the known candidates available even if resolution fails.
                 *diagnostics.held_back = update::candidates(&state, &catalogs, update_profile);
             }
+            if live_only {
+                return plan_live_only_update(
+                    image,
+                    state,
+                    request,
+                    &catalogs,
+                    update_profile,
+                    install_recommends,
+                    force_phased_update,
+                    deferred_publishers,
+                    stage_packages,
+                    diagnostics,
+                );
+            }
             let track_profile_intent = install_profile
                 || update_profile
                 || (!requested.is_empty() && !state.settings.profile_packages.is_empty());
@@ -1574,6 +1610,74 @@ fn build_with_update_diagnostics(
             (installed, paths)
         }
     };
+    finalize_plan(
+        image,
+        state,
+        PlanAssembly {
+            request: if update_profile {
+                Request::UpdateProfile
+            } else {
+                request
+            },
+            install_recommends,
+            force_phased_update,
+            git_updates: git_updates.to_vec(),
+            deferred_publishers: deferred_publishers.clone(),
+            live_only: false,
+            live_only_stage_packages: BTreeSet::new(),
+            trust_updates,
+            catalogs: catalogs.pins,
+            profile: catalogs.profile.as_ref(),
+            next_policy,
+            recomposed,
+            installed,
+            paths,
+            receipts,
+        },
+    )
+}
+
+struct PlanAssembly<'a> {
+    request: Request,
+    install_recommends: bool,
+    force_phased_update: bool,
+    git_updates: Vec<String>,
+    deferred_publishers: BTreeSet<String>,
+    live_only: bool,
+    live_only_stage_packages: BTreeSet<String>,
+    trust_updates: BTreeSet<String>,
+    catalogs: BTreeMap<String, String>,
+    profile: Option<&'a ReleaseProfile>,
+    next_policy: Option<crate::model::ImagePolicy>,
+    recomposed: BTreeSet<String>,
+    installed: BTreeMap<String, Installed>,
+    paths: BTreeMap<String, Managed>,
+    receipts: Vec<BuildReceipt>,
+}
+
+fn finalize_plan(
+    image: &Image,
+    mut state: State,
+    assembly: PlanAssembly<'_>,
+) -> Result<(Plan, State, Vec<BuildReceipt>)> {
+    let root = &image.root;
+    let PlanAssembly {
+        request,
+        install_recommends,
+        force_phased_update,
+        git_updates,
+        deferred_publishers,
+        live_only,
+        live_only_stage_packages,
+        trust_updates,
+        catalogs,
+        profile,
+        next_policy,
+        recomposed,
+        mut installed,
+        paths,
+        receipts,
+    } = assembly;
     if let Some(intent) = &mut state.settings.profile_intent {
         intent.local.retain(|name| installed.contains_key(name));
         for (name, package) in &mut installed {
@@ -1595,22 +1699,15 @@ fn build_with_update_diagnostics(
     )?;
     let mut plan = Plan {
         force_phased_update,
-        git_updates: git_updates.to_vec(),
-        deferred_publishers: deferred_publishers.clone(),
+        git_updates,
+        deferred_publishers,
+        live_only,
+        live_only_stage_packages,
         trust_updates,
-        catalogs: catalogs.pins,
+        catalogs,
         systemd: systemd::plan_actions(&state, &installed, &paths),
         kernel_install,
-        ..Plan::with_selection(
-            &state.settings,
-            if update_profile {
-                Request::UpdateProfile
-            } else {
-                request
-            },
-            install_recommends,
-            &installed,
-        )
+        ..Plan::with_selection(&state.settings, request, install_recommends, &installed)
     };
     for name in state
         .installed
@@ -1919,7 +2016,7 @@ fn build_with_update_diagnostics(
         state.settings.set_policy(policy);
     }
     plan.recomposed = recomposed;
-    check_profile_facets(image, &state, catalogs.profile.as_ref(), &installed)?;
+    check_profile_facets(image, &state, profile, &installed)?;
     config::retain_disabled(&mut state.settings, &installed, &paths);
 
     state
@@ -1939,6 +2036,521 @@ fn build_with_update_diagnostics(
     state.installed = installed;
     state.paths = paths;
     Ok((plan, state, receipts))
+}
+
+#[derive(Default)]
+struct LiveFilter {
+    /// Whether a signed release profile transition is still allowed.
+    allow_profile_update: bool,
+    /// Installed packages pinned to their current version (neither upgraded nor removed).
+    pinned_installed: BTreeSet<String>,
+    /// Uninstalled packages excluded from selection in any version.
+    blocked_packages: BTreeSet<String>,
+    /// Specific candidate `(name, sha256)` pairs excluded because selecting them requires a reboot.
+    blocked_candidates: BTreeSet<(String, String)>,
+    /// Direct reboot reason recorded for each excluded package (for `--check` diagnostics).
+    reasons: BTreeMap<String, String>,
+    /// Reason the signed release profile update was held back, if any.
+    profile_reason: Option<String>,
+}
+
+struct BootCulprit {
+    pin_installed: bool,
+    reason: String,
+}
+
+/// Plan an upgrade that holds back every change triggering `Plan::boot_reason`
+/// (and any package depending on those held-back versions), so the resulting
+/// transaction can always apply live to `/`.
+#[allow(clippy::too_many_arguments)]
+fn plan_live_only_update(
+    image: &Image,
+    state: State,
+    request: Request,
+    catalogs: &catalogs::Catalogs,
+    initial_update_profile: bool,
+    install_recommends: bool,
+    force_phased_update: bool,
+    deferred_publishers: &BTreeSet<String>,
+    stage_packages: &BTreeSet<String>,
+    mut diagnostics: Option<UpdateDiagnostics<'_>>,
+) -> Result<(Plan, State, Vec<BuildReceipt>)> {
+    let mut filter = LiveFilter {
+        allow_profile_update: initial_update_profile,
+        ..LiveFilter::default()
+    };
+    let mut unconstrained_versions: Option<BTreeMap<String, crate::model::Version>> = None;
+
+    loop {
+        let mut attempt = state.clone();
+        let update_profile = filter.allow_profile_update && catalogs.profile.is_some();
+        if update_profile && attempt.settings.profile_intent.is_none() {
+            attempt.settings.profile_intent = Some(Image::profile_intent(&attempt));
+        }
+
+        // Filter candidates according to the current live-only exclusions.
+        let filtered_packages: Vec<&crate::repo::Candidate> = catalogs
+            .candidates
+            .packages
+            .iter()
+            .filter(|candidate| {
+                let name = candidate.name();
+                if filter.blocked_packages.contains(name) {
+                    return false;
+                }
+                if filter.pinned_installed.contains(name) {
+                    return attempt
+                        .installed
+                        .get(name)
+                        .is_some_and(|old| old.published.sha256 == candidate.sha256());
+                }
+                !filter
+                    .blocked_candidates
+                    .contains(&(name.to_owned(), candidate.sha256().to_owned()))
+            })
+            .collect();
+
+        // Exempt pinned packages, protected profile packages (when the profile
+        // update is held back), and installed packages whose non-obsolete
+        // upgrades were all blocked so `--live-only` never uninstalls them.
+        let exempt_obsoletion = |name: &str| -> bool {
+            if filter.pinned_installed.contains(name) {
+                return true;
+            }
+            if !update_profile && attempt.settings.profile_packages.contains_key(name) {
+                return true;
+            }
+            if attempt.installed.contains_key(name)
+                && filter
+                    .blocked_candidates
+                    .iter()
+                    .any(|(blocked, _)| blocked == name)
+            {
+                let cutoff = catalogs.candidates.obsoletions.get(name);
+                let has_newer = filtered_packages.iter().any(|candidate| {
+                    candidate.name() == name
+                        && cutoff.is_none_or(|c| candidate.version().semantic() > c.semantic())
+                });
+                if !has_newer {
+                    return true;
+                }
+            }
+            false
+        };
+        let filtered_obsoletions: BTreeMap<String, crate::model::Version> = catalogs
+            .candidates
+            .obsoletions
+            .iter()
+            .filter(|(name, _)| !exempt_obsoletion(name))
+            .map(|(name, cutoff)| (name.clone(), cutoff.clone()))
+            .collect();
+        let filtered_renames = catalogs.renames.filtered(|old, to| {
+            !exempt_obsoletion(old)
+                && !filter.blocked_packages.contains(to)
+                && filtered_packages
+                    .iter()
+                    .any(|candidate| candidate.name() == to)
+        });
+        filtered_renames.check_freezes(&attempt.settings.freezes)?;
+        filtered_renames.check_profile(
+            |name| attempt.settings.profile_packages.contains_key(name),
+            catalogs.profile.as_ref().filter(|_| update_profile),
+        )?;
+
+        let mut requirements = filtered_renames.requirements();
+        for name in &filter.pinned_installed {
+            if let Some(installed) = state.installed.get(name) {
+                let manifest = &installed.published.manifest;
+                requirements.insert(
+                    name.as_str(),
+                    PackageSpec {
+                        publisher: Some(&manifest.publisher),
+                        name: name.as_str(),
+                        version: Some(manifest.version.clone()),
+                    },
+                );
+            }
+        }
+
+        let retained = attempt
+            .settings
+            .profile_intent
+            .as_ref()
+            .filter(|_| update_profile)
+            .map(|intent| {
+                let mut retained = intent.local.clone();
+                retained.extend(
+                    attempt
+                        .installed
+                        .iter()
+                        .filter(|(_, package)| {
+                            deferred_publishers.contains(&package.published.manifest.publisher)
+                        })
+                        .map(|(name, _)| name.clone()),
+                );
+                retained
+            });
+        let candidate_set = CandidateSet {
+            packages: filtered_packages,
+            obsoletions: filtered_obsoletions,
+        };
+        let select = |state: &State, reqs: &BTreeMap<&str, PackageSpec<'_>>| {
+            if update_profile {
+                let profile = catalogs
+                    .profile
+                    .as_ref()
+                    .context("missing signed release profile")?;
+                candidate_set.update_profile(
+                    &state.installed,
+                    profile,
+                    &state.settings.freezes,
+                    retained.as_ref(),
+                    reqs,
+                    install_recommends,
+                    |installed| composition_paths(&state.settings, installed),
+                )
+            } else {
+                resolve_local(
+                    state,
+                    Candidates {
+                        packages: &candidate_set.packages,
+                        obsoletions: &candidate_set.obsoletions,
+                        freezes: &state.settings.freezes,
+                        profile_packages: &state.settings.profile_packages,
+                    },
+                    reqs,
+                    true,
+                    false,
+                    install_recommends,
+                )
+            }
+        };
+
+        let (mut installed, paths) = select(&attempt, &requirements)?;
+        if let Some(intent) = &mut attempt.settings.profile_intent {
+            filtered_renames.transfer_local(&mut intent.local);
+        } else if !update_profile {
+            filtered_renames.transfer_explicit(&attempt.installed, &mut installed);
+        }
+        let receipts = catalogs.verify_builds(image, &attempt, &installed)?;
+        if update_profile {
+            let profile = catalogs.profile.as_ref().expect("applied profile");
+            attempt
+                .settings
+                .profile_packages
+                .clone_from(&profile.composition);
+            if let Some(intent) = &mut attempt.settings.profile_intent {
+                intent.roots = profile.roots.keys().cloned().collect();
+            }
+            attempt.settings.check_profile_packages(&installed)?;
+        }
+        let previous_publishers = attempt.publishers.clone();
+        attempt.settings.catalog_checkpoints = catalogs.checkpoints.clone();
+        attempt
+            .publishers
+            .advance_pins(&attempt.settings.catalog_checkpoints)?;
+        let trust_updates = trust_updates_between(&previous_publishers, &attempt);
+
+        let (plan, next, receipts) = finalize_plan(
+            image,
+            attempt,
+            PlanAssembly {
+                request: if update_profile {
+                    Request::UpdateProfile
+                } else {
+                    Request::Update
+                },
+                install_recommends,
+                force_phased_update,
+                git_updates: Vec::new(),
+                deferred_publishers: deferred_publishers.clone(),
+                live_only: true,
+                live_only_stage_packages: stage_packages.clone(),
+                trust_updates,
+                catalogs: catalogs.pins.clone(),
+                profile: catalogs.profile.as_ref().filter(|_| update_profile),
+                next_policy: None,
+                recomposed: BTreeSet::new(),
+                installed,
+                paths,
+                receipts,
+            },
+        )?;
+
+        if let Some(reason) = plan.boot_reason(stage_packages) {
+            if unconstrained_versions.is_none() {
+                unconstrained_versions = Some(
+                    next.installed
+                        .iter()
+                        .map(|(name, pkg)| (name.clone(), pkg.published.manifest.version.clone()))
+                        .collect(),
+                );
+            }
+            refine_live_filter(
+                &mut filter,
+                &state,
+                &next,
+                &plan,
+                catalogs.profile.as_ref(),
+                update_profile,
+                stage_packages,
+                &reason,
+            )?;
+            continue;
+        }
+
+        // Update `--check` diagnostics so held-back items explain `--live-only`
+        // deferrals cleanly and distinguish them from freezes or real blockers.
+        if let Some(diagnostics) = &mut diagnostics {
+            let profile_packages_union = |name: &str| {
+                state.settings.profile_packages.contains_key(name)
+                    || catalogs
+                        .profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.composition.contains_key(name))
+            };
+            for update in diagnostics.held_back.iter_mut() {
+                if state.settings.freezes.contains_key(&update.name) {
+                    continue;
+                }
+                let final_version = next
+                    .installed
+                    .get(&update.name)
+                    .map(|pkg| &pkg.published.manifest.version);
+                let held = final_version
+                    .is_some_and(|version| version.semantic() < update.available.semantic());
+                if !held {
+                    continue;
+                }
+                if let Some(reason) = filter.reasons.get(&update.name) {
+                    update.reason = format!("Requires a reboot ({reason}); omitted by --live-only");
+                    update.live_only = true;
+                } else if let Some(profile_reason) = &filter.profile_reason
+                    && profile_packages_union(&update.name)
+                {
+                    update.reason = profile_reason.clone();
+                    update.live_only = true;
+                } else if let Some(unconstrained) = &unconstrained_versions
+                    && unconstrained.get(&update.name).is_some_and(|v| {
+                        final_version.is_some_and(|final_v| v.semantic() > final_v.semantic())
+                    })
+                {
+                    update.reason =
+                        "Depends on an update that requires a reboot; omitted by --live-only"
+                            .into();
+                    update.live_only = true;
+                }
+            }
+            if let Some(name) = diagnostics.explain
+                && !state.settings.freezes.contains_key(name)
+                && let Some(candidate) = diagnostics
+                    .held_back
+                    .iter_mut()
+                    .find(|update| update.name == name)
+                && !candidate.live_only
+                && next.installed.get(name).is_some_and(|package| {
+                    package.published.manifest.version.semantic() < candidate.available.semantic()
+                })
+            {
+                let mut forced = requirements.clone();
+                forced.insert(
+                    name,
+                    PackageSpec {
+                        publisher: Some(&candidate.publisher),
+                        name,
+                        version: Some(candidate.available.clone()),
+                    },
+                );
+                candidate.reason = match select(&state, &forced).and_then(|(installed, _)| {
+                    catalogs.verify_builds(image, &state, &installed)
+                }) {
+                    Ok(_) => "The newer version fits when explicitly required; the automatic upgrade selected another combination".into(),
+                    Err(error) => format!("{error:#}"),
+                };
+            }
+        }
+
+        let _ = request;
+        return Ok((plan, next, receipts));
+    }
+}
+
+/// Attribute every boot-staging trigger in `plan` back to the changed packages
+/// responsible for it, and tighten `filter` for the next live-only iteration.
+#[allow(clippy::too_many_arguments)]
+fn refine_live_filter(
+    filter: &mut LiveFilter,
+    before: &State,
+    after: &State,
+    plan: &Plan,
+    profile: Option<&ReleaseProfile>,
+    update_profile: bool,
+    stage_packages: &BTreeSet<String>,
+    boot_reason: &str,
+) -> Result<()> {
+    let culprits = boot_culprits(before, after, plan, stage_packages)?;
+    if update_profile
+        && let Some(profile) = profile
+        && culprits.keys().any(|name| {
+            profile.composition.contains_key(name)
+                || before.settings.profile_packages.contains_key(name)
+        })
+    {
+        filter.allow_profile_update = false;
+        filter.profile_reason = Some(format!(
+            "Signed release profile update requires a reboot because {boot_reason}; omitted by --live-only"
+        ));
+        return Ok(());
+    }
+
+    let mut progress = false;
+    for (name, culprit) in culprits {
+        filter.reasons.entry(name.clone()).or_insert(culprit.reason);
+        if culprit.pin_installed {
+            if before.installed.contains_key(&name) {
+                progress |= filter.pinned_installed.insert(name);
+            } else {
+                progress |= filter.blocked_packages.insert(name);
+            }
+        } else if let Some(selected) = after.installed.get(&name) {
+            progress |= filter
+                .blocked_candidates
+                .insert((name, selected.published.sha256.clone()));
+        } else if before.installed.contains_key(&name) {
+            progress |= filter.pinned_installed.insert(name);
+        }
+    }
+    ensure!(
+        progress,
+        "could not isolate a live-only upgrade from boot-sensitive change: {boot_reason}"
+    );
+    Ok(())
+}
+
+/// Identify every changed package in `plan` that directly triggers a condition
+/// checked by `Plan::boot_reason`.
+fn boot_culprits(
+    before: &State,
+    after: &State,
+    plan: &Plan,
+    stage_packages: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BootCulprit>> {
+    let changed: BTreeMap<&str, &PackageChange> = plan
+        .package_changes
+        .iter()
+        .map(|change| (change.name.as_str(), change))
+        .collect();
+    let mut culprits = BTreeMap::<String, BootCulprit>::new();
+    let mut record = |name: String, pin_installed: bool, reason: String| {
+        culprits
+            .entry(name)
+            .and_modify(|existing| existing.pin_installed |= pin_installed)
+            .or_insert(BootCulprit {
+                pin_installed,
+                reason,
+            });
+    };
+
+    for change in &plan.package_changes {
+        if change.requires_reboot {
+            let pin = before
+                .installed
+                .get(&change.name)
+                .is_some_and(|pkg| pkg.published.manifest.requires_reboot)
+                || change.to.is_none();
+            record(
+                change.name.clone(),
+                pin,
+                format!("{} declares requires-reboot in its manifest", change.name),
+            );
+        }
+        if stage_packages.contains(&change.name) {
+            record(
+                change.name.clone(),
+                true,
+                format!("{} is configured for staged changes", change.name),
+            );
+        }
+    }
+
+    if plan.kernel_install.is_some() {
+        for (&name, change) in &changed {
+            let old_kernel = before
+                .installed
+                .get(name)
+                .and_then(|pkg| pkg.published.manifest.kernel.as_ref());
+            let new_kernel = after
+                .installed
+                .get(name)
+                .and_then(|pkg| pkg.published.manifest.kernel.as_ref());
+            if old_kernel != new_kernel {
+                let pin = old_kernel.is_some() || change.to.is_none();
+                record(
+                    name.to_owned(),
+                    pin,
+                    "changes the boot kernel or initramfs".into(),
+                );
+            }
+        }
+    }
+
+    let initrd_path = plan
+        .kernel_install
+        .as_ref()
+        .filter(|artifacts| artifacts.generated_initrd)
+        .map(|artifacts| artifacts.kernel.initrd_path());
+    let mut boot_runs = Vec::new();
+    for run in &plan.triggers {
+        let regens_initrd = match &initrd_path {
+            Some(path) => run.find(&after.installed)?.generates(path),
+            None => false,
+        };
+        if run.boot || regens_initrd {
+            boot_runs.push(run);
+        }
+    }
+    let boot_retired: Vec<&TriggerRun> = plan
+        .retired_triggers
+        .iter()
+        .filter(|run| run.boot)
+        .collect();
+    if !boot_runs.is_empty() || !boot_retired.is_empty() {
+        let causes = triggers::cause_packages(
+            &before.installed,
+            &before.paths,
+            &after.installed,
+            &after.paths,
+            &plan.writes,
+            &boot_runs,
+            &boot_retired,
+        );
+        for pkg in causes {
+            if changed.contains_key(pkg.as_str()) {
+                let pin = !after.installed.contains_key(&pkg)
+                    || boot_retired.iter().any(|run| run.package == pkg);
+                record(pkg, pin, "triggers boot artifact generation".into());
+            }
+        }
+    }
+
+    for write in plan.writes.iter().filter(|write| write.boot_sensitive()) {
+        for map in [&before.paths, &after.paths] {
+            if let Some(managed) = map.get(&write.path) {
+                for owner in &managed.owners {
+                    if changed.contains_key(owner.as_str()) {
+                        let pin = !after.installed.contains_key(owner);
+                        record(
+                            owner.clone(),
+                            pin,
+                            format!("changes boot-sensitive path {}", write.path),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(culprits)
 }
 
 /// The selected kernel of a composition, when planned triggers regenerate

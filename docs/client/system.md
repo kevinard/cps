@@ -12,6 +12,7 @@ journaled transaction model.
 
 - [Search, install, and upgrade](#search-install-and-upgrade)
 - [Check updates and diagnose held packages](#check-updates-and-diagnose-held-packages)
+- [Live-only and unattended upgrades](#live-only-and-unattended-upgrades)
 - [Remove packages and select publishers](#remove-packages-and-select-publishers)
 - [Freeze packages and change settings](#freeze-packages-and-change-settings)
 - [How live changes apply](#how-live-changes-apply)
@@ -78,6 +79,32 @@ why an upgrade held a package back.
 - `deferred_publishers`, `publisher_freshness`, `reboot_required`, `reboot_reason`: Mirror freshness/deferral state and reboot requirement.
 
 </details>
+
+## Live-only and unattended upgrades
+
+To apply only updates that can land live on `/` without staging a trial, or to
+download verified payloads ahead of time without touching `/` or locking out
+package commands:
+
+```sh
+sudo cps upgrade --check --live-only
+sudo cps upgrade --live-only
+sudo cps upgrade --fetch-only
+sudo cps upgrade --unattended
+```
+
+- `--live-only` holds back any package (and anything depending on it) that would
+  require staging for reboot. On a host following a signed release profile, the
+  profile still moves as one unit: if the new profile requires a reboot, the
+  base profile stays pinned while compatible local packages still upgrade live.
+  With `--check --live-only`, updates skipped solely because they require a
+  reboot report `deferred` (exit `0`) rather than `blocked`.
+- `--fetch-only` plans the upgrade and downloads verified payloads into the
+  shared repository cache without modifying `/` or creating a trial.
+- `--unattended` combines both: it skips cleanly if a trial or boot switch is
+  already pending, applies live-safe updates immediately, and pre-fetches
+  payloads for any remaining staged upgrade without locking `/`. Enable
+  `cps-upgrade.timer` to run it daily.
 
 ## Remove packages and select publishers
 

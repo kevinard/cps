@@ -418,7 +418,7 @@ fn live_triggers_reload_running_services_after_they_run() -> Result<()> {
 /// Copy host executables and their shared library closure into the
 /// prototype tree, so trigger handlers run inside a test image, and return
 /// the file actions that ship them.
-fn runtime(f: &Fixture, executables: &[&str]) -> Result<String> {
+pub(super) fn runtime(f: &Fixture, executables: &[&str]) -> Result<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut actions = String::new();
     for executable in executables {
@@ -446,7 +446,7 @@ fn runtime(f: &Fixture, executables: &[&str]) -> Result<String> {
 }
 
 /// Whether this host can run trigger handlers under Bubblewrap.
-fn sandbox_available() -> bool {
+pub(super) fn sandbox_available() -> bool {
     let available = Command::new("/usr/bin/bwrap")
         .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
         .output()

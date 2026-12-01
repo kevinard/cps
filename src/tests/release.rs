@@ -735,7 +735,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
             explain: None,
             advisories: Some(&mut advisories),
         },
-        &Default::default(),
+        Default::default(),
     )
     .unwrap_err();
     assert!(error.downcast_ref::<PhasedUpdateDeferred>().is_some());
@@ -769,7 +769,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
             explain: None,
             advisories: Some(&mut advisories),
         },
-        &Default::default(),
+        Default::default(),
     )?;
     assert!(advisories.is_empty());
 

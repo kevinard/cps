@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply live CPS upgrades and pre-fetch staged upgrades
+Documentation=man:cps-upgrade(1)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/cps upgrade --unattended
