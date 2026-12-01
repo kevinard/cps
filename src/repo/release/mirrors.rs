@@ -793,7 +793,7 @@ async fn probe(
         Ok(timestamp) => {
             result.version = Some(timestamp.signed.version.get());
             result.expires = Some(timestamp.signed.expires.to_string());
-            result.status = if timestamp.signed.expires > jiff::Timestamp::now() {
+            result.status = if timestamp.signed.expires > crate::clock::now() {
                 MirrorStatus::Current
             } else {
                 MirrorStatus::Expired

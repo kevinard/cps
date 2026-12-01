@@ -2762,7 +2762,7 @@ pub(crate) fn trust_root_path(repo: &Path, version: u64) -> PathBuf {
 /// Re-sign the newest trust root version with a later expiry when it expires
 /// within `days`. The key must meet both root thresholds on its own.
 pub(crate) fn renew_trust(repo: &Path, key: &Path, days: i64) -> Result<bool> {
-    let soon = jiff::Timestamp::now().checked_add(jiff::Span::new().hours(24 * days))?;
+    let soon = crate::clock::now().checked_add(jiff::Span::new().hours(24 * days))?;
     let renewed = rotate_trust_unless(repo, &TrustDraft::default(), key, |current| {
         current.expires() > soon
     })?;
@@ -3982,31 +3982,20 @@ mod tests {
             &key,
             Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap(),
         )?;
-        // Repository setup syncs to disk and can be slow under load. Retry
-        // with a longer lifetime if the trust root expired during setup.
-        let mut attempt = None;
-        for (index, seconds) in [5, 30, 120].into_iter().enumerate() {
-            let repo = work.path().join(format!("repo-{index}"));
-            let expires = jiff::Timestamp::now()
-                .checked_add(jiff::Span::new().seconds(seconds))?
-                .round(jiff::Unit::Second)?;
-            let pin = read_trust_root(&init_trust(
-                &repo,
-                "canopa",
-                &key,
-                Some(&expires.to_string()),
-            )?)?;
-            let publication = Publication::open(&repo, &key)?;
-            let first = write_catalog(&repo, Catalog::empty("canopa"), &publication)?;
-            if read_current_catalog(&repo, "canopa", &pin).is_ok() {
-                attempt = Some((repo, expires, pin, first));
-                break;
-            }
-        }
-        let (repo, expires, pin, first) = attempt.context("trust root setup kept expiring")?;
-        while jiff::Timestamp::now() <= expires {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let repo = work.path().join("repo");
+        let expires = crate::clock::now()
+            .checked_add(jiff::Span::new().hours(1))?
+            .round(jiff::Unit::Second)?;
+        let pin = read_trust_root(&init_trust(
+            &repo,
+            "canopa",
+            &key,
+            Some(&expires.to_string()),
+        )?)?;
+        let publication = Publication::open(&repo, &key)?;
+        let first = write_catalog(&repo, Catalog::empty("canopa"), &publication)?;
+        read_current_catalog(&repo, "canopa", &pin)?;
+        crate::clock::advance(jiff::SignedDuration::from_hours(2));
         let error = read_current_catalog(&repo, "canopa", &pin).unwrap_err();
         assert!(format!("{error:#}").contains("expired"), "{error:#}");
         // An exact pin is still readable.

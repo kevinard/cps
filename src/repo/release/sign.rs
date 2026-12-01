@@ -414,7 +414,7 @@ pub(crate) fn refresh_metadata(request: RefreshMetadata<'_>) -> Result<()> {
         .timestamp_expires
         .parse()
         .context("invalid timestamp expiry")?;
-    let now = jiff::Timestamp::now();
+    let now = crate::clock::now();
     ensure!(
         timestamp_expires > now,
         "the timestamp expiry is in the past"

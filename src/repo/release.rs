@@ -685,9 +685,7 @@ fn classify_refresh_failure(error: &anyhow::Error) -> RefreshFailure {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+    crate::clock::unix_seconds()
 }
 
 fn record_refresh(repo: &Path) -> Result<()> {

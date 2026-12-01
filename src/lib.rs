@@ -7,6 +7,7 @@ mod attestation;
 mod boot;
 mod build;
 pub mod cli;
+mod clock;
 mod debug;
 mod file_caps;
 mod generate;
