@@ -1496,6 +1496,24 @@ mod tests {
     }
 
     #[test]
+    fn mutated_manifests_parse_or_fail_without_panicking() {
+        let golden = include_bytes!("../tests/golden/package-manifest.kdl");
+        let mut mutator = crate::test_support::Mutator::new(0xcd1);
+        // The KDL parser is slow in debug builds, so a few hundred cases.
+        for _ in 0..300 {
+            let mutated = mutator.mutate(golden);
+            if let Ok(text) = std::str::from_utf8(&mutated)
+                && let Ok(manifest) = parse_manifest(text)
+            {
+                let _ = manifest.validate(false);
+                // What parses writes back to text that parses the same.
+                let written = manifest_text(&manifest);
+                assert_eq!(parse_manifest(&written).ok().as_ref(), Some(&manifest));
+            }
+        }
+    }
+
+    #[test]
     fn manifest_rejects_duplicate_properties() {
         let input = r#"
             schema-version 1 kind="package-manifest"

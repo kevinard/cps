@@ -257,6 +257,55 @@ mod tests {
     }
 
     #[test]
+    fn generated_versions_form_a_total_order() -> Result<()> {
+        // Versions built from parts that exercise every separator, numeric
+        // padding, letters, epochs and revisions.
+        let parts = ["0", "1", "01", "2", "10", "a", "b1", "rc1"];
+        let separators = [".", "~", "+", "_"];
+        let mut mutator = crate::test_support::Mutator::new(0x7e5);
+        let mut versions = Vec::new();
+        while versions.len() < 300 {
+            let mut text = String::new();
+            if mutator.below(4) == 0 {
+                text.push_str(["1:", "0:", "2:"][mutator.below(3)]);
+            }
+            text.push_str(["0", "1", "2", "10"][mutator.below(4)]);
+            for _ in 0..mutator.below(4) {
+                text.push_str(separators[mutator.below(separators.len())]);
+                text.push_str(parts[mutator.below(parts.len())]);
+            }
+            if mutator.below(2) == 0 {
+                text.push('-');
+                text.push_str(["0", "1", "2.1", "10"][mutator.below(4)]);
+            }
+            if let Ok(version) = text.parse::<Version>() {
+                assert_eq!(version.to_string().parse::<Version>()?, version);
+                versions.push(version);
+            }
+        }
+        for a in &versions {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for b in &versions {
+                assert_eq!(a.cmp(b), b.cmp(a).reverse(), "{a} {b}");
+                assert_eq!(a.cmp(b) == Ordering::Equal, a == b, "{a} {b}");
+                let (sa, sb) = (a.semantic(), b.semantic());
+                assert_eq!(sa.cmp(&sb), sb.cmp(&sa).reverse(), "{a} {b}");
+                // The spelling tiebreak never reverses the release order.
+                if sa.cmp(&sb) != Ordering::Equal {
+                    assert_eq!(a.cmp(b), sa.cmp(&sb), "{a} {b}");
+                }
+            }
+        }
+        let mut sorted = versions.clone();
+        sorted.sort();
+        for window in sorted.windows(3) {
+            assert!(window[0] <= window[1] && window[1] <= window[2]);
+            assert!(window[0] <= window[2], "transitivity");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn semantic_equality_ignores_spelling() -> Result<()> {
         for group in [
             &["2.0.0", "2.0.0-0", "0:2.0.0", "00:02.00.000-00"][..],

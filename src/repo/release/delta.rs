@@ -414,6 +414,40 @@ mod tests {
     }
 
     #[test]
+    fn mutated_patches_fail_cleanly_and_never_overrun() -> Result<()> {
+        let base: Vec<_> = (0..BLOCK * 8).map(|i| (i * 7 % 251) as u8).collect();
+        let mut new = base.clone();
+        new.splice(BLOCK..BLOCK, b"inserted bytes".iter().copied());
+        let (base_file, new_file) = (input(&base)?, input(&new)?);
+        let mut patch = Vec::new();
+        let (base_length, new_length) = (base.len() as u64, new.len() as u64);
+        assert!(encode(
+            &base_file,
+            base_length,
+            &new_file,
+            new_length,
+            &mut patch
+        )?);
+        let mut mutator = crate::test_support::Mutator::new(0x5eed);
+        for _ in 0..2000 {
+            let mutated = mutator.mutate(&patch);
+            let mut output = Vec::new();
+            let result = reconstruct(
+                &base_file,
+                base_length,
+                mutated.as_slice(),
+                &mut output,
+                new_length,
+            );
+            assert!(output.len() as u64 <= new_length);
+            if result.is_ok() {
+                assert_eq!(output.len() as u64, new_length);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reconstructs_from_beyond_four_gibibytes() -> Result<()> {
         let base = tempfile::tempfile()?;
         let offset = 1u64 << 32;

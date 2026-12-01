@@ -682,6 +682,29 @@ mod tests {
             assert!(read_primary_gpt(&disk, grown, sector).is_err());
         }
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        // Damage anywhere in the primary header or entries reads as an error,
+        // never a panic or an out-of-range extent.
+        let disk = gpt_image(dir.path(), 512)?;
+        let bytes = disk.metadata()?.len();
+        let mut table = vec![0; 34 * 512];
+        disk.read_exact_at(&mut table, 0)?;
+        let mut mutator = crate::test_support::Mutator::new(0x6e7);
+        for _ in 0..300 {
+            let mut damaged = mutator.mutate(&table);
+            damaged.resize(table.len(), 0);
+            let copy = tempfile::tempfile()?;
+            copy.set_len(bytes)?;
+            std::os::unix::fs::FileExt::write_all_at(&copy, &damaged, 0)?;
+            if let Ok(partitions) = read_primary_gpt(&copy, bytes, 512) {
+                for part in partitions.values() {
+                    assert!(
+                        part.offset
+                            .checked_add(part.bytes)
+                            .is_some_and(|end| end <= bytes)
+                    );
+                }
+            }
+        }
         // An image file is read with 512-byte sectors unless it is a block device.
         let disk = gpt_image(dir.path(), 512)?;
         assert_eq!(logical_sector_size(&disk)?, SECTOR_SIZE);
