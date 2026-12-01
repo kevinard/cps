@@ -1469,7 +1469,7 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                     remove_tree(root, path, &mut syncs)?;
                 }
                 match root.inspect(path)? {
-                    None => root.replace(path, node, None, staging, true, &mut syncs)?,
+                    None => root.replace(path, node, None, staging, None, "retired", &mut syncs)?,
                     Some(current) if current == *node => {}
                     Some(_) => root.set_directory_metadata(&root.dir(path)?, node)?,
                 }
@@ -1495,12 +1495,11 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                     group: group.clone(),
                     capabilities: None,
                 };
-                root.replace(
+                root.overwrite(
                     path,
                     &node,
                     Some(ReplacementSource::Staged(File::open(source)?)),
                     staging,
-                    false,
                     &mut syncs,
                 )?;
             }
@@ -1508,7 +1507,7 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                 if kind(root, path)? == Some(FileType::Directory) {
                     remove_tree(root, path, &mut syncs)?;
                 }
-                root.replace(path, node, None, staging, false, &mut syncs)?;
+                root.overwrite(path, node, None, staging, &mut syncs)?;
             }
         }
     }

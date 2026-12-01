@@ -1639,6 +1639,9 @@ fn write_files(
     Ok(())
 }
 
+/// The staging entry that holds the object a write replaced or removed.
+const RETIRED: &str = "retired";
+
 /// Executes a transaction's writes against the image root.
 struct Writer<'a, F> {
     root: &'a Root,
@@ -1736,6 +1739,8 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             self.syncs.mark_staging();
             return Ok(());
         }
+        // Taken before the inspection, so a write between the two shows.
+        let identity = root.identity(&write.path)?;
         let observed = root.inspect(&write.path)?;
         // Only restore immutable paths still owned by the pending composition.
         // Removals and edits to preserved or locally moved config remain strict.
@@ -1810,12 +1815,26 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                     node,
                     payload,
                     self.stage.as_file(),
-                    write.config_move.is_some(),
+                    identity,
+                    RETIRED,
                     &mut self.syncs,
                 )?;
             }
-            None => root.remove_file_deferred(&write.path, &mut self.syncs)?,
+            None => root.remove_checked(
+                &write.path,
+                self.stage.as_file(),
+                identity.with_context(|| format!("{} disappeared", write.path))?,
+                RETIRED,
+                &mut self.syncs,
+            )?,
         }
+        // The replaced contents stay staged under their digest, so an abort
+        // restores them without a repository, even when they were local edits.
+        let keep = match &observed {
+            Some(Node::File { sha256, .. }) => Some(sha256.as_str()),
+            _ => None,
+        };
+        self.stage.keep_staged(RETIRED, keep)?;
         (self.after_write)(write);
         Ok(())
     }

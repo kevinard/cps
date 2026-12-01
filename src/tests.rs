@@ -3728,12 +3728,13 @@ fn reconciles_preserved_config_metadata_atomically() -> Result<()> {
     assert_ne!(fs::metadata(&config)?.ino(), fs::metadata(&alias)?.ino());
     assert_eq!(mode(&alias)?, 0o644);
     assert_eq!(fs::read_to_string(&alias)?, LOCAL);
-    assert!(
-        !f.root
-            .join("usr/lib/sysimage/cps/stage")
-            .join(digest(LOCAL.as_bytes()))
-            .exists()
-    );
+    // The replaced inode stays staged under its digest until the commit, so
+    // an abort can restore the local configuration.
+    let retained = f
+        .root
+        .join("usr/lib/sysimage/cps/stage")
+        .join(digest(LOCAL.as_bytes()));
+    assert_eq!(fs::read_to_string(&retained)?, LOCAL);
 
     fs::rename(&f.repo, f.repo.with_extension("offline"))?;
     assert_eq!(apply(&f.root, &upgrade)?, 2);
