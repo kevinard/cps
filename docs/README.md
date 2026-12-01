@@ -1,60 +1,36 @@
-# CPS documentation
+# Canopa Package System
 
 [Project README](../README.md) · [Quickstart](quickstart.md) ·
-[Concepts and vocabulary](concepts.md) · [Setup guides](setups/README.md) ·
+[Features](features.md) · [Concepts](concepts.md) ·
 [CLI reference](reference/README.md)
 
-Start with the [quickstart](quickstart.md) to install a package in a disposable
-image, and keep the [concepts page](concepts.md) at hand for the vocabulary the
-guides use. If CPS already manages your machine, go directly to the
-[running system guide](client/system.md).
+The Canopa Package System (CPS) is a transactional Linux package manager with
+cryptographically signed catalogs, Btrfs boot environments, and reproducible
+builds.
 
-## Start here
+- **Recoverable transactions.** Changes are planned and checked before any file
+  moves, and an interrupted update can always be resumed or aborted cleanly.
+- **Automatic boot rollback.** Ordinary updates apply live after saving a
+  snapshot backup; kernel and core system updates stage into a fresh Btrfs
+  snapshot and fall back automatically if the trial boot fails.
+- **No package scripts.** Packages declare files, systemd units, accounts, and
+  sandboxed triggers instead of running shell scripts as root.
+- **Signed end to end.** Publishers sign catalogs under a rotating trust root,
+  and packages can be built reproducibly in offline sandboxes with verifiable
+  attestations.
 
-- [Publish and install a package in a disposable image](quickstart.md)
-- [Concepts and vocabulary](concepts.md)
+Start with the [Quickstart](quickstart.md) for everyday commands, browse the
+complete [Features](features.md) list, or read [Concepts](concepts.md) for a
+plain-English tour of the terminology.
 
-## [Setup guides](setups/README.md)
+## Choose your guide
 
-- [Assemble a bootable base root](setups/boot-root.md)
-- [Set up Btrfs boot environments](setups/btrfs.md)
-- [Build an offline Btrfs disk image](setups/disk-image.md)
-- [List, roll back, and clean up boot environments](setups/boot-operations.md)
+- [Using CPS (Clients)](client/README.md) — Install packages, update a running system, inspect what is installed, manage configuration, and roll back when needed.
+- [Packaging software (Maintainers)](maintainer/README.md) — Write declarative manifests, sandboxed build recipes, systemd actions, and triggers.
+- [Running a repository (Publishers)](publisher/README.md) — Manage signing keys and trust roots, validate release profiles, archive rebuild inputs, and serve mirrors.
+- [Contributing to CPS (Developers)](developer/README.md) — Build CPS from source, navigate the Rust codebase, and run unit, shell, and QEMU boot tests.
 
-## [Clients](client/README.md)
+## Installation and reference
 
-- [Install, upgrade, and recover a running system](client/system.md)
-- [Change an inactive image and resume or abort a change](client/images.md)
-- [Find packages, inspect ownership, and explain dependencies](client/queries.md)
-- [Manage freezes, facets, variants, configuration updates, and mediators](client/configuration.md)
-- [Configure publishers, trust roots, and refresh policy](client/publishers.md)
-- [Install a signed profile or replicate an exact composition](client/profiles.md)
-- [Sync mirrors and manage cached payloads](client/mirrors.md)
-
-## [Package maintainers](maintainer/README.md)
-
-- [Write a manifest and review its generated dependencies](maintainer/manifests.md)
-- [Build one or more packages from a pinned recipe](maintainer/builds.md)
-- [Order recipe builds, plan rebuilds, and refresh recipe pins](maintainer/orchestration.md)
-- [Enable direct installation from Git](maintainer/git.md)
-- [Declare systemd and kernel actions](maintainer/systemd.md)
-- [Regenerate shared caches with triggers](maintainer/triggers.md)
-
-## [Publishers](publisher/README.md)
-
-- [Publish packages and manage the trust root](publisher/publishing.md)
-- [Check release compositions and phase upgrades](publisher/profiles.md)
-- [Archive inputs and verify independent rebuilds](publisher/rebuilds.md)
-- [Export and serve signed mirrors](publisher/mirrors.md)
-- [Rehearse and promote releases](publisher/release-process.md)
-
-## [Developers](developer/README.md)
-
-- [Build CPS, navigate the code, and run tests](developer/README.md)
-- [Exercise boot, health checks, and rollback in QEMU](developer/boot-tests.md)
-- [Build signed packages and toolchains for test fixtures](developer/build-fixtures.md)
-
-## [Reference](reference/README.md)
-
-- [Commands by task, man pages, and data formats](reference/README.md)
-- [Regenerate and check the CLI man pages](reference/README.md#regenerate-the-man-pages)
+- [Setup guides](setups/README.md) — Provision a new Btrfs root, configure systemd-boot or direct UEFI UKIs, or build offline disk images.
+- [CLI reference and formats](reference/README.md) — Command lookup, section-1 man pages, `--json` output shapes, exit statuses, and exact format specs.

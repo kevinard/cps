@@ -1,48 +1,73 @@
 # Canopa Package System
 
-CPS is an image-oriented Linux package manager written in Rust and inspired by
-IPS. It installs signed packages into images, applies every change as a
-recoverable transaction, stages changes that need a reboot into trial boot
-environments, and builds packages reproducibly from pinned inputs.
+The Canopa Package System (CPS) is a transactional Linux package manager written
+in Rust and inspired by illumos IPS. It pairs declarative, script-free packages
+with cryptographically signed catalogs, Btrfs boot environments, and
+reproducible builds.
 
-- **Signed publishing.** Each publisher signs sharded catalogs under a
-  threshold-signed trust root that supports key rotation, revocation, and
-  recovery. Signing keys can stay in an HSM or KMS behind an external signer.
-  Signed TUF mirrors and index-only caches distribute the catalogs.
-- **Image composition.** Signed release profiles, image locks, and offline
-  image bundles reproduce an exact composition. Facets select optional content
-  such as documentation or debug symbols, and variants such as `arch` select
-  between alternatives.
-- **Recoverable transactions.** Plans are saved, fetched, and validated before
-  apply. A journaled transaction can be resumed or aborted after an
-  interruption. Writes follow the dependency order, directories can turn into
-  files or symlinks atomically, and sandboxed triggers regenerate shared caches
-  and the initramfs. `cps verify` checks every managed file offline.
-- **Boot environments.** The root lives on Btrfs. Changes that need a reboot
-  stage into a snapshot and boot as a trial with systemd-boot. A trial
-  becomes known good after its health check passes, and otherwise the next
-  boot falls back to the previous root. CPS can also sign a unified kernel
-  image (UKI) for each environment, have UEFI firmware boot it directly,
-  prune old environments automatically, and write offline disk images for
-  installers.
-- **Reproducible builds.** Offline sandboxed builds from pinned sources and
-  toolchains can produce several packages from one recipe and record
-  worker-signed attestations that anyone can check with an independent
-  rebuild. Publication derives shared-library dependencies from the ELF
-  objects, and CPS plans build order and rebuilds across recipes. Projects can
-  also be installed directly from Git.
+```sh
+cps search htop
+sudo cps install apps/htop
+sudo cps upgrade
+sudo cps boot rollback
+```
+
+## What makes CPS different
+
+- **Recoverable transactions.** Every install, upgrade, or removal is planned,
+  previewed, and verified before touching disk. Interrupted changes can be
+  finished with `cps resume` or cleanly undone with `cps abort`, and every
+  managed file can be verified offline with `cps verify`.
+- **Automatic Btrfs boot environments and rollback.** Ordinary updates apply
+  live after saving a snapshot backup. Kernel and core system updates stage into
+  a fresh Btrfs snapshot and boot as a trial — blessed automatically if the
+  health check passes, or rolled back on its own if it fails.
+- **No package install scripts.** Packages declare files, dependencies, systemd
+  units, accounts, and confined Bubblewrap triggers in KDL manifests instead of
+  running arbitrary shell scripts as root.
+- **Signed end to end.** Publishers sign catalogs under a rotating trust root
+  (with optional threshold keys and HSM/KMS signers), mirrors verify transport
+  and freshness with TUF, and offline sandboxed builds produce verifiable
+  attestations.
+
+See the complete [Features](docs/features.md) list for everything CPS supports,
+including signed release profiles, facets and variants, kernel livepatches,
+offline GPT disk images, and direct Git installs.
 
 ## Documentation
 
-- [Quickstart](docs/quickstart.md) — publish and install a small package in a disposable image.
-- [Concepts and vocabulary](docs/concepts.md) — packages, catalogs and trust roots, transactions, facets and variants, and boot environments.
-- [Full documentation](docs/README.md) — guides for clients, package maintainers, publishers, and developers.
-- [Setup guides](docs/setups/README.md) — local images, mirror-backed profiles, Btrfs systems, and offline disk images.
-- [CLI reference and man pages](docs/reference/README.md) — command syntax and local manual installation.
-- [Data format reference](docs/reference/README.md#configuration-and-data-formats) — manifests, signed catalogs, image state and locks, saved plans, build provenance, payload deltas, and boot metadata.
-- [HTML documentation](docs/developer/README.md#build-the-html-manual) — build a searchable site from the same guides.
+- [Quickstart](docs/quickstart.md) — everyday commands on a CPS system, plus a
+  rootless disposable walkthrough from a source checkout.
+- [Features](docs/features.md) — full capability index with direct links to each
+  guide.
+- [Concepts and vocabulary](docs/concepts.md) — plain-English tour of images,
+  transactions, boot environments, facets, and trust roots.
+- [Full documentation](docs/README.md) — guides for [clients](docs/client/README.md),
+  [package maintainers](docs/maintainer/README.md),
+  [publishers](docs/publisher/README.md), [setups](docs/setups/README.md), and
+  [developers](docs/developer/README.md).
+- [CLI reference and formats](docs/reference/README.md) — command lookup,
+  section-1 man pages, `--json` output, exit statuses, and exact format specs.
 
-Build from source with `cargo build --locked --bin cps`. See the
-[developer guide](docs/developer/README.md#build-cps) for prerequisites.
+## Building from source
 
-[MIT license](LICENSE)
+Build CPS from a checkout (see [Build CPS](docs/developer/README.md#build-cps)
+for prerequisites and tests):
+
+```sh
+cargo build --locked --bin cps
+```
+
+You can also build a local, searchable HTML version of the documentation and
+man pages (see [Build the HTML manual](docs/developer/README.md#build-the-html-manual)):
+
+```sh
+python3 docs/website/build.py --output target/docs
+```
+
+Want to try CPS on another Linux distribution without root? Follow
+[Try CPS in a disposable directory](docs/quickstart.md#try-cps-in-a-disposable-directory).
+
+## License
+
+[MIT](LICENSE)

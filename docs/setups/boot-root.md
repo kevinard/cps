@@ -2,38 +2,32 @@
 
 [Documentation](../README.md) · [Setup guides](README.md)
 
-Start with a trusted repository or signed mirror that supplies a bootable
-release profile for the target architecture. A CPS image becomes bootable
-when its installed packages supply the filesystem layout, kernel and
-initramfs, userspace, and boot health service for the chosen machine.
-The one-file quickstart image is suitable for package testing.
+Before booting a machine or writing a disk image, assemble a verified base root
+containing your filesystem layout, kernel and initramfs, userspace, and CPS boot
+health service. (For a quick non-bootable test image, use the
+[disposable directory walkthrough](../quickstart.md#try-cps-in-a-disposable-directory)
+instead.)
 
 ## Assemble the package composition
 
-Use an `image.kdl` that names the signed profile and its publishers, with
-the profile's architecture and facets. Sync any mirrors before creating
-the root. Keep the configuration, trust roots, and repository paths available
-while assembling and verifying the image.
-[Configure and sync the profile](../client/mirrors.md#synchronizing-a-signed-profile)
+### 1. Prepare your configuration and target directory
 
-The root lives on Btrfs. Keep the CPS image state and managed paths in the
-root itself, and mount shared data from other subvolumes or filesystems.
+Prepare an `image.kdl` naming your signed release profile, publishers,
+architecture, and facets. Sync any remote mirrors first (see
+[Synchronizing a signed profile](../client/mirrors.md#synchronizing-a-signed-profile)).
 
-- On an installed system, use a new, empty named root subvolume under the
-  mounted top level. CPS keeps the image state and managed paths in that
-  subvolume. Create the `/var` subvolume beside it, as described in
-  [Share /var between boot environments](btrfs.md#share-var-between-boot-environments),
-  and add its line to the root's `/etc/fstab`. `image create` makes `var`
-  the empty mount point, or accepts the new, empty `/var` subvolume already
-  mounted there. The packages' tmpfiles.d declarations populate it on the
-  first boot.
-- For an [offline disk image](disk-image.md), use an empty directory beside
-  an empty environments directory, inside a volume directory that stands for
-  the Btrfs top level.
+- **Mounted Btrfs volume:** Create an empty root subvolume beneath the mounted
+  Btrfs top level (for example `/cps/@`) and a sibling `/var` subvolume beside
+  it (see [Share /var between boot environments](btrfs.md#share-var-between-boot-environments)).
+  `cps image create` leaves `var` as an empty mount point that `tmpfiles.d`
+  populates on first boot.
+- **Offline disk image:** Create empty root and environments directories inside
+  a staging directory; see [Build an offline Btrfs disk image](disk-image.md).
 
-Run the package operations with privileges to write the ownership, modes,
-and capabilities declared in the base manifests. Set `root` to the absolute
-path of the target directory or subvolume.
+### 2. Create, populate, and verify the root
+
+Run as root so CPS preserves exact file owners, modes, and capabilities, with
+`root` set to the absolute path of your target subvolume or directory:
 
 ```sh
 cps image create --root "$root" --config image.kdl
@@ -41,26 +35,27 @@ cps install --root "$root" -y --profile
 cps verify --root "$root" --pristine
 ```
 
-If you assemble the base directly from a local repository, use
-`cps install --root "$root" PACKAGE...` with the set of packages that supplies your
-bootable system. For a managed kernel, include the package that provides
-the kernel actions, and a package with an
-[initramfs trigger](../maintainer/triggers.md#generate-an-initramfs) if the
-kernel package ships no initrd. CPS runs the host's `kernel-install` while
-applying the plan and verifies the result.
-[Kernel package declarations](../maintainer/systemd.md#kernel-packages)
+Without a release profile, replace `--profile` with the package list for your
+base system (including your [kernel package](../maintainer/systemd.md#kernel-packages)
+and, if needed, an [initramfs trigger](../maintainer/triggers.md#generate-an-initramfs)).
+A clean `cps verify --pristine` confirms every managed file matches its signed
+manifest and no unmanaged paths leaked into the root.
 
 ## Configure and register the root
 
-Before registering the root, configure its machine-specific mounts and
-kernel command line. For live Btrfs system commands, provision
-`/etc/cps/image.kdl` in the installed root with publisher, mirror, and
-[`boot-btrfs`](btrfs.md#configure-live-system-commands) settings that resolve
-on that system. Keep repository caches accessible
-at stable paths across environments. The [Btrfs guide](btrfs.md#activating-btrfs-roots)
-covers the root and ESP mounts and the health service.
+Add the machine-specific configuration before activating the root:
 
-Register the first known-good root using the guide for your layout.
+1. **`/etc/fstab`:** Mount `/`, the shared `/var` subvolume, the Btrfs top-level
+   mount, and the ESP. Omit `subvol=` and `subvolid=` on `/` so each boot entry
+   selects its own snapshot.
+2. **`/etc/cps/image.kdl`:** Configure publishers, mirrors, and
+   [`boot-btrfs`](btrfs.md#configure-live-system-commands) paths as seen from
+   the booted system, keeping repository caches on shared `/var` (such as
+   `/var/lib/cps/NAME`).
+3. **Boot health units:** Ensure the CPS package and its boot health units are
+   installed (see [Configure live system commands](btrfs.md#configure-live-system-commands)).
+
+Then register the root using the guide for your target layout:
 
 - [A mounted Btrfs volume with systemd-boot or direct UEFI](btrfs.md#activating-btrfs-roots)
 - [An offline Btrfs disk image](disk-image.md)

@@ -2,9 +2,12 @@
 
 [Documentation](../README.md) · [Publishers](README.md)
 
-A publisher can archive the reviewed inputs of every build so that anyone
-can rebuild a published package and compare the result with the signed
-release. Images and workers can independently require builder signatures.
+Archive the reviewed recipes, templates, and sources of your builds so anyone
+can reproduce a published package and verify it against your signed catalog.
+Images and build workers can also enforce builder signatures independently of a
+publisher's admission policy. See
+[cps-repo(1)](../reference/man/cps-repo.1) and
+[cps-publisher(1)](../reference/man/cps-publisher.1) for all command flags.
 
 ## On this page
 
@@ -17,42 +20,48 @@ release. Images and workers can independently require builder signatures.
 
 ## Archive build inputs
 
-Set `archive-build-inputs=#true` on the publishing policy's `publisher`
-node to make reviewed recipes and their pinned manifest templates available
-to rebuilders. CPS requires version 1 build provenance and signs the
-digests of the exact documents into the catalog. Every package of a recipe
-that builds several packages records the same recipe and templates. Once
-the archive is in use, later releases keep existing records and include
-inputs for new packages. For a previously published version, republish the
-original bundle with its original attestation to add its inputs.
-
-Both full and index-only mirror sync carry the archived inputs, including
-those for withdrawn versions.
+Set `archive-build-inputs=#true` on the `publisher` node in
+`publish-policy.kdl` to archive the exact reviewed recipe and manifest templates
+for every published package. CPS requires version 1 build provenance and signs
+the input digests into the catalog; both full and index-only mirror sync carry
+them (including for withdrawn versions). To backfill a version published before
+archiving was enabled, republish its original bundle and attestation.
 
 ## Archive build sources
 
-When the source files are available for redistribution, the publisher can
-include them in the publication using its build source cache. Set
-`archive-build-inputs=#true require-source-archives=#true` on the publish
-policy's `publisher` node to require the complete archive for every
-published version.
+When licenses permit redistribution, archive source tarballs directly in your
+repository so rebuilders do not depend on upstream URLs staying online.
+
+### Require source archives on new publications
+
+Enable both flags in `publish-policy.kdl` (`require-source-archives=#true`
+requires `archive-build-inputs=#true`), then pass `--source-cache` to
+`cps publish release` or `cps publish bundle`:
+
+```kdl
+archive-build-inputs=#true require-source-archives=#true
+```
 
 ```sh
 cps publish release --repo repo --key release-private.der \
     --source-cache publisher-source-cache release.kdl
 ```
 
-`publish bundle` accepts the same `--source-cache` option. CPS verifies the
-source bytes against the reviewed recipe and advances the catalog after the
-entire release passes validation. It reuses verified sources already stored
-in the repository. A recipe without sources needs no cache. With
-`archive-build-inputs=#true` alone, supplying a cache archives sources for
-that publication.
+CPS verifies every source byte against the reviewed recipe before advancing the
+catalog (reusing sources already stored in the repo). Note that
+`cps publish release --source-cache` fails if the release has no `bundle`
+actions.
 
-Once a signed catalog requires archives, later releases preserve that
-requirement. To enable it in an existing repository, first backfill every
-published version, including withdrawn versions. For packages with archived
-recipes and manifests, use `repo archive-sources` to attach the sources.
+> **Warning:** Once a signed catalog requires source archives, every later
+> release carries that requirement forward.
+
+### Enable source archiving on an existing repository
+
+Before enabling `require-source-archives=#true` on an existing repository,
+backfill every published version (including withdrawn ones). Because
+`cps repo archive-sources` requires an existing `build_inputs` record, republish
+the original bundle and attestation first for any version that predates input
+archiving. Then attach verified sources and export with `--include-sources`:
 
 ```sh
 cps repo archive-sources --repo repo --key release-private.der \
@@ -61,99 +70,71 @@ cps repo export --repo repo --trust-root canopa.trust.json \
     --include-sources --output source-mirror-targets
 ```
 
-`repo archive-sources` attaches the shared sources to every package of the
-build. It works offline with the current catalog and its version 1
-attestation, including for packages published before recipe archiving. A
-repository signs the archive record only after verifying
-every pinned source, and later catalogs preserve the record. The source
-archive is available after withdrawal.
-
-Sign the exported targets through the same [TUF release process](mirrors.md).
-When the catalog requires source archives, `repo export` includes the
-source targets automatically. Sync checks the signed target digests and
-sizes before promoting the catalog. Both full and index-only sync leave
-source targets for an explicit `source fetch-archived`.
+Sign the export through your usual [TUF release process](mirrors.md). Once the
+catalog requires source archives, `cps repo export` includes them automatically.
+Mirror sync verifies signed source target digests while leaving source downloads
+to an explicit `cps source fetch-archived`.
 
 ## Rebuilding a published package
 
-Clients can install a package's verified build requirements into their current
-system or an image with [`cps install --build-deps PACKAGE`](../client/system.md#install-a-packages-build-dependencies).
-That uses normal client installation policy and current catalogs, not the
-historical toolchain pins. Follow this workflow instead to recreate the pinned
-build environment.
+> **Note:** To install build dependencies onto a live system using current
+> catalogs, run
+> [`cps install --build-deps PACKAGE`](../client/system.md#install-a-packages-build-dependencies).
+> Use the steps below to reproduce the exact historical pinned build.
 
-Extract the archived inputs, fetch the sources and toolchain, rebuild, and
-compare the result with the signed release.
+1. **Sync the pinned toolchain catalogs.** Each archived recipe pins the exact
+   toolchain catalog digests from the original build. Sync each toolchain cache
+   with `--require-catalog` (repeat for multiple pins) and point `toolchain.kdl`
+   at those caches:
 
-```sh
-recipe=$(cps repo rebuild-inputs --repo /var/lib/cps/canopa \
-    --trust-root canopa.trust.json --output reviewed cps://canopa/demo/hello@1.0.0-0)
-cps source fetch --cache source-cache "$recipe"
-cps recipe fetch-toolchain --toolchain-config toolchain.kdl "$recipe"
-cps build --toolchain-config toolchain.kdl --source-cache source-cache \
-    --check-reproducible --output rebuilt "$recipe"
-cps repo verify-rebuild --repo /var/lib/cps/canopa \
-    --trust-root canopa.trust.json --bundle rebuilt cps://canopa/demo/hello@1.0.0-0
-```
+   ```sh
+   cps repo sync --repo /var/lib/cps/build/canopa --tuf-root tuf-root.json \
+       --url "$mirror_url" --trust-root canopa.trust.json \
+       --index-only --require-catalog "$catalog_sha256"
+   ```
 
-`repo rebuild-inputs` verifies the signed catalog, archived bytes, and
-their binding to the admitted attestation before writing a new directory.
-The command prints the recipe path, preserves each template's relative
-path, and writes the original attestation alongside the recipe directory.
-Any package of a multi-package build selects the same inputs. Use
-`--catalog SHA256` to select a cached historical catalog.
+2. **Extract inputs, fetch sources and toolchain, rebuild offline, and verify:**
 
-When the publisher archives sources, prepare the cache from a local
-repository or a synchronized source-inclusive mirror instead of contacting
-the recipe's upstream URLs. Use this command in place of `cps source fetch`.
+   ```sh
+   recipe=$(cps repo rebuild-inputs --repo /var/lib/cps/canopa \
+       --trust-root canopa.trust.json --output reviewed cps://canopa/demo/hello@1.0.0-0)
+   cps source fetch --cache source-cache "$recipe"
+   cps recipe fetch-toolchain --toolchain-config toolchain.kdl "$recipe"
+   cps build --toolchain-config toolchain.kdl --source-cache source-cache \
+       --check-reproducible --output rebuilt "$recipe"
+   cps repo verify-rebuild --repo /var/lib/cps/canopa \
+       --trust-root canopa.trust.json --bundle rebuilt cps://canopa/demo/hello@1.0.0-0
+   ```
+
+`cps repo rebuild-inputs` verifies archived files against the signed catalog and
+attestation and extracts the recipe, templates, and attestation.
+`cps recipe fetch-toolchain` requires an explicit `--toolchain-config` (ignoring
+`CPS_TOOLCHAIN_CONFIG`) and verifies pinned toolchain payloads.
+
+When the publisher archives sources, replace `cps source fetch` with:
 
 ```sh
 cps source fetch-archived --repo /var/lib/cps/canopa \
     --trust-root canopa.trust.json --cache source-cache cps://canopa/demo/hello@1.0.0-0
 ```
 
-CPS checks the TUF target digest and size against the verified recipe
-before writing to the worker's source cache. Valid cached sources can be
-reused offline. The same `--catalog` pin selects a historical archived
-release. Supply source archives without URLs through `cps source import` or
-`cps source fetch --from`.
-
-The recipe pins the toolchain catalogs. Configure local toolchain
-repositories with the pinned catalogs and provisioned trust roots. For a
-new mirror cache, sync each toolchain publisher with its catalog digest
-from the recipe.
-
-```sh
-cps repo sync --repo /var/lib/cps/build/canopa --tuf-root tuf-root.json \
-    --url "$mirror_url" --trust-root canopa.trust.json \
-    --index-only --require-catalog "$catalog_sha256"
-```
-
-Repeat `--require-catalog` when provisioning one cache for several recipes.
-The signed mirror release must advertise each digest as current or include
-it through `repo export --retain-catalog`. Point the toolchain configuration
-at the synchronized caches. `recipe fetch-toolchain` resolves the pinned
-selection with the same solver and builder trust policy as the build. It
-downloads and verifies the selected payloads across publishers. The build
-verifies those payloads again and runs offline.
-
-To find which packages a library change requires you to rebuild, and in
-which order, see [Plan builds across recipes](../maintainer/orchestration.md).
+Pass `--catalog SHA256` to `rebuild-inputs`, `source fetch-archived`, or
+`verify-rebuild` to target a historical catalog. See
+[Plan builds across recipes](../maintainer/orchestration.md) to compute rebuild
+order across dependent packages.
 
 ## Archive mirrors for older pins
 
-For pins outside the live mirror's retention window, publish a separate TUF
-archive for the exact catalog. Export from a repository that still has the
-catalog and its objects. CPS checks an older catalog against the
-publisher's current catalog before exporting it.
+When a recipe pins a toolchain catalog that has aged out of your live mirror,
+export and sign it as a dedicated TUF archive mirror:
 
 ```sh
 cps repo export --repo toolchain-repo --trust-root tools.trust.json \
     --archive-catalog "$catalog_sha256" --output archive-targets
 ```
 
-Sign the targets as a separate TUF repository and provision its trusted
-root to rebuilders. Use one archive cache per catalog pin.
+Sign `archive-targets` as its own TUF repository and sync one archive cache per
+pin on rebuilders:
 
 ```sh
 cps repo sync --repo "cache/tools/$catalog_sha256" --tuf-root archive-root.json \
@@ -161,40 +142,40 @@ cps repo sync --repo "cache/tools/$catalog_sha256" --tuf-root archive-root.json 
     --archive-catalog "$catalog_sha256"
 ```
 
-Point the toolchain configuration at that cache. The archive has no live
-catalog pointer and uses independent TUF replay state. CPS checks the exact
-pin in the signed archive metadata on sync and on later downloads.
-`repo rebuild-inputs` and `source fetch-archived` can also use an archive
-cache with an explicit `--catalog` pin. The archive includes required
-source targets, and `--include-sources` adds optional sources recorded by
-the archived catalog.
+Archive mirrors carry no live pointer and check the exact pin on sync and every
+fetch. Pass `--include-sources` on export to include optional archived sources.
 
 ## Verifying a rebuild
 
-`repo verify-rebuild` compares the exact recipe and templates in the
-bundle, each package's expanded manifest and reconstructed published
-manifest, and every payload's length and digest against the signed release.
-The published manifest includes the
-[generated shared-library dependencies](../maintainer/manifests.md#generated-shared-library-dependencies),
-so a rebuild must reproduce those declarations as well. The command rejects
-undeclared entries in the payload tree.
+- **Inspect an admitted attestation without rebuilding:**
 
-The admitted attestation covers every package that the recipe builds, so
-verifying any one of them checks all of them: the rebuild must reproduce
-every package, and each package's catalog entry must name the same
-attestation, which proves the packages came from one build.
+  ```sh
+  cps repo attestation --repo /var/lib/cps/canopa \
+      --trust-root canopa.trust.json cps://canopa/demo/hello@1.0.0-0
+  ```
 
-To verify a signed rebuild, build with `--key` and pass
-that builder's provisioned public key to `repo verify-rebuild --witness-key`.
-CPS verifies the witness signature over the same statement, including the
-resolved toolchain and source pins. It checks that the key is distinct from
-the publisher and the builders who signed the admitted statement.
+- **Compare a local rebuild against the signed release:** `cps repo verify-rebuild`
+  verifies the recipe, templates, expanded and published manifests (including
+  [generated shared-library dependencies](../maintainer/manifests.md#generated-shared-library-dependencies)),
+  and every payload byte for byte. For multi-package recipes, verifying any one
+  package checks the entire set.
+- **Verify a signed witness rebuild:** Build with `--key` on an independent
+  worker and pass its provisioned public key to
+  `cps repo verify-rebuild --witness-key`. CPS verifies the witness signature
+  over the same build statement and confirms the key is distinct from both the
+  publisher and the original builders.
 
 ## Verifying builds on images and workers
 
-Add `build-trust` inside a `publisher` block in the image or toolchain
-configuration to require builder signatures independently of publication
-policy. Provision the worker keys separately from the repository.
+Images and build workers can require builder signatures directly. Provision
+worker public keys through a channel separate from the package repository;
+builder keys must never appear in the publisher's trust root history.
+
+### Configure build trust on a new image or toolchain
+
+Add a `build-trust` block inside a `publisher` block in your image or toolchain
+config (`minimum-builders` defaults to `1`), then pass it to
+`cps image create --config` (or pass `cps publisher add --build-trust FILE`):
 
 ```kdl
 schema-version 1 kind="image-config"
@@ -208,21 +189,14 @@ publisher "canopa" {
 }
 ```
 
-The threshold defaults to one. CPS verifies evidence from the pinned
-catalog for each package entering or changing in an image. It repeats the
-check when applying a saved plan. With `--toolchain-config`, CPS checks
-selected inputs before materializing the toolchain. The signatures must be
-from distinct configured builders, separate from every key in the
-publisher's trust root history. The version 1 attestation covers the exact
-published manifest and payload digests. For a recipe that builds several
-packages, one attestation names all of them, and CPS checks the statement
-entries for the package being installed. Cached evidence works offline.
+CPS checks every entering or changing package (and every resolved toolchain
+package under `--toolchain-config`) against distinct configured builder
+signatures covering the exact published manifest and payloads.
 
-Use `image create --config` to provision this policy on a new image. CPS
-stores the public keys in the image state.
+### Enable, audit, or revoke build trust on an existing image
 
-To enable or replace build trust on an existing image, put the policy in
-its own KDL file. Relative key paths resolve from the file's directory.
+Put the policy in a standalone KDL file (relative key paths resolve from that
+file's directory), apply it, and audit installed packages:
 
 ```kdl
 schema-version 1 kind="build-trust"
@@ -237,33 +211,16 @@ cps publisher set-build-trust --root image --policy builders.kdl canopa
 cps publisher audit-builds --root image canopa
 ```
 
-Applying a guarded plan archives each admitted package's signed
-attestation, catalog digest, and trust root history in the image database.
-The archive follows the installed versions in each boot environment.
-`audit-builds` rechecks those signatures against the installed manifest,
-the recorded trust root history, and the image's current builder policy,
-even without the repository. Where the image has a signed catalog archive,
-the envelope must match the attestation digest admitted by the publisher
-for that exact manifest. The same check applies when reusing archived
-evidence during a signed profile upgrade.
+When a guarded plan is applied, CPS archives each admitted attestation, catalog
+digest, and trust root history inside the image database across boot
+environments, so `cps publisher audit-builds` verifies installed packages
+offline. By default, `set-build-trust` audits already-installed packages before
+saving the policy and archives verified receipts from the repository cache.
 
-By default, CPS checks the current or profile-pinned catalog's trust root
-history and audits every installed package before saving the policy. For a
-package without an archived receipt, it checks the installed manifest
-against the signed catalog and reads the referenced evidence from the
-repository cache. This covers withdrawn packages whose evidence is still
-cached. Run `set-build-trust` with the same policy to archive that evidence
-for future offline audits. When this records evidence from a later catalog,
-CPS keeps one additional signed catalog per publisher to authenticate the
-receipt offline. The installed image's catalog checkpoint stays at its
-applied revision.
+> **Warning:** To revoke a compromised builder key immediately—even while the
+> repository is offline—run `cps publisher set-build-trust --future-only`, then
+> run `cps publisher audit-builds` to identify installed packages that fail the
+> new policy.
 
-For immediate key revocation, use `set-build-trust --future-only` to change
-admission policy even with the repository offline. Use `audit-builds` to
-identify installed packages whose evidence fails the new policy. CPS
-requires a clean transaction state before changing the policy. A change
-invalidates unapplied saved plans and preserves the image's boot identity.
-It applies to the named root.
-
-Use `publisher add --build-trust builders.kdl` to set build trust as part
-of adding a publisher.
+Changing build trust requires a clean transaction state, applies only to the
+named root, invalidates unapplied saved plans, and preserves boot identity.

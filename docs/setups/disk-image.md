@@ -2,14 +2,10 @@
 
 [Documentation](../README.md) · [Setup guides](README.md)
 
-Installers and VM tests turn an inactive CPS root into a bootable GPT disk
-file with `cps image disk`, without root privileges, mounts, or loop
-devices. The disk gets the same layout as an installed
-[Btrfs system](btrfs.md): a Btrfs top-level volume holding the root
-subvolume, an `environments` subvolume, and the shared `/var` subvolume, and
-a systemd-boot ESP with a known-good entry for the root. After the first boot, the
-[system commands](../client/system.md) stage, activate, and roll back
-environments on it as on any installed Btrfs system.
+`cps image disk` turns an inactive CPS root directory into a bootable GPT disk
+file without root privileges, mounts, or loop devices. Installers, CI
+pipelines, and VM tests use it to create the exact same Btrfs + systemd-boot
+layout as an installed [Btrfs system](btrfs.md).
 
 ## On this page
 
@@ -22,13 +18,9 @@ environments on it as on any installed Btrfs system.
 
 ## Assemble the volume directory
 
-Create a directory that stands for the Btrfs top level. It must contain only
-the root directory, an empty environments directory, and an empty `/var`
-directory, which become subvolumes with those names. Assemble the root
-inside it as described in [Assemble a bootable base root](boot-root.md).
-The `/var` subvolume starts empty: on the first boot, the packages'
-tmpfiles.d and sysusers.d declarations populate it, as described in
-[Share /var between boot environments](btrfs.md#share-var-between-boot-environments).
+Create a staging directory representing the Btrfs top level with just three
+entries — your root (`@`), an empty `@environments`, and an empty `@var` — and
+populate the root (see [Assemble a bootable base root](boot-root.md)):
 
 ```sh
 mkdir -p volume/@environments volume/@var
@@ -37,14 +29,11 @@ cps install --root volume/@ -y --profile
 cps verify --root volume/@ --pristine
 ```
 
-Configure the root before writing the image. Its `/etc/cps/image.kdl` needs
-a [`boot-btrfs`](btrfs.md#configure-live-system-commands) node for the
-installed system, for example with `volume="/cps"`,
-`environments="/cps/@environments"`, `esp="/efi"`, and the root partition's
-`root-partuuid`. Its `/etc/fstab` or mount units mount the top level and the
-ESP at those paths, and mount the `/var` subvolume at `/var`. Leave `subvol=`
-and `subvolid=` off any `/` line, because each boot entry selects its
-subvolume.
+Leave `@var` empty so packages' `tmpfiles.d` and `sysusers.d` rules populate it
+on first boot. Before writing the disk, add a
+[`boot-btrfs`](btrfs.md#configure-live-system-commands) block to
+`volume/@/etc/cps/image.kdl` and configure `volume/@/etc/fstab` (omitting
+`subvol=` and `subvolid=` on `/`):
 
 ```text
 PARTUUID=ROOT-PARTUUID  /     btrfs  defaults          0 0
@@ -53,30 +42,21 @@ PARTUUID=ROOT-PARTUUID  /cps  btrfs  subvolid=5        0 0
 PARTUUID=ESP-PARTUUID   /efi  vfat   umask=0077        0 2
 ```
 
-With `--var`, the root's `/etc/fstab` must have exactly one `/var` entry, of
-type `btrfs`, with exactly one `subvol=` option that names that subvolume.
-Its source must name the filesystem that `image disk` creates: the root
-partition as `PARTUUID=ROOT-PARTUUID` or `/dev/disk/by-partuuid/ROOT-PARTUUID`,
-or the filesystem as `UUID=IMAGE-ID` or `/dev/disk/by-uuid/IMAGE-ID`, where
-IMAGE-ID is the root's image identity, which becomes its Btrfs filesystem
-UUID. `subvolid=` and `noauto` are refused. Otherwise the first boot could
-mount another filesystem at `/var`, or none.
+When passing `--var`, `/etc/fstab` must have one `btrfs` `/var` entry whose
+source names the root partition (`PARTUUID=`) or the root's image UUID
+(`UUID=`) with `subvol=/@var` (no `subvolid=` or `noauto`).
 
-The image keeps owners, modes, links, extended attributes, and timestamps
-from the directory. Run as root to give the files their declared owners.
-An unprivileged caller can only build roots whose files it owns, as the VM
-tests do. Such a root still belongs to that user after it boots, and CPS
-running as root refuses it until root
-[adopts it](../client/images.md#who-may-use-an-image) with
-`cps image adopt --root /` on the first boot. The environments directory must be owned by root and writable only
-by root on the installed system.
+> **Note (building without root):** Run as root for production images so files
+> carry their manifest owners. If you build unprivileged (like the VM tests),
+> root must adopt the image once on first boot with
+> `sudo cps image adopt --root /`
+> ([Who may use an image](../client/images.md#who-may-use-an-image)).
 
 ## Prepare the disk template
 
-`image disk` writes into a copy of a GPT disk template. The template has
-512-byte sectors, one EFI System Partition with systemd-boot 262 or newer,
-and a Linux filesystem partition for the root. CPS formats that partition to
-its full size, so size it for the root and the environments staged later.
+Prepare a GPT disk template with 512-byte sectors, one FAT32 ESP (at most
+1 GiB) holding **systemd-boot 262 or newer** (and no existing CPS entries), and
+one Linux partition sized for the root plus future staged environments:
 
 ```sh
 truncate -s 8G template.raw
@@ -92,9 +72,6 @@ mcopy -i esp.fat /usr/lib/systemd/boot/efi/systemd-bootx64.efi ::/EFI/BOOT/BOOTX
 dd if=esp.fat of=template.raw bs=1M seek=1 conv=notrunc
 ```
 
-The ESP may already hold other files, such as firmware updates. It must not
-hold CPS boot entries or CPS boot files.
-
 ## Write the image
 
 ```sh
@@ -103,76 +80,42 @@ cps image disk --btrfs-volume volume --root volume/@ \
     --root-partuuid "$root_partuuid" --output disk.raw --options rw
 ```
 
-The command prints the entry ID, `cps-IMAGE-REVISION`, and publishes the new
-disk file. It leaves the template and the volume directory unchanged.
+CPS prints the new boot entry ID (`cps-IMAGE-REVISION`) and writes `disk.raw`,
+leaving `template.raw` and `volume/` untouched. The Btrfs filesystem UUID
+becomes the root's image identity, top-level ID 5 stays the default subvolume,
+and the ESP gets `EFI/cps/ID`, a known-good entry booting by `PARTUUID`, and
+`loader/loader.conf`. Managed kernels supply prepared artifacts automatically
+(pass `--kernel` / `--initrd` for manual boot files; see
+[cps-image(1)](../reference/man/cps-image.1)).
 
-- The Btrfs filesystem UUID is the image identity. The root, environments,
-  and `/var` are subvolumes of the top level, and the top level stays the
-  default subvolume. `--var` is optional; without it, the root keeps `/var`
-  in its own subvolume, which each environment then copies.
-- The root carries the `user.cps.boot-environment` registration that
-  [activation](btrfs.md#activating-btrfs-roots) writes on a mounted system.
-  CPS sets it on the source directory while `mkfs.btrfs` copies the tree,
-  then removes it.
-- The ESP gets the root's kernel and initramfs under `EFI/cps/ID`, an entry
-  that boots the root by `root=PARTUUID=` and its subvolume ID, and a
-  `loader/loader.conf` whose `default` names that entry. The entry records the
-  filesystem UUID, subvolume UUID and ID, and path, as an activated entry
-  does.
-
-A manifest-managed kernel supplies its prepared kernel-install artifacts.
-For an image that ships boot files manually, pass `--kernel` and `--initrd`,
-as for [`boot activate`](btrfs.md#activating-btrfs-roots). `--options` adds
-kernel arguments. CPS supplies `root=`, `rootfstype=`, and `rootflags=`.
-
-The root is booted by its PARTUUID, so the kernel needs no initramfs to find
-it. To boot by filesystem UUID instead, or with an encrypted root, register
-the root on the installed system with `boot activate`.
+Because the disk boots by `PARTUUID`, no initramfs is needed just to find the
+root. For filesystem-UUID boot or encrypted roots, register the root on the
+installed system with `cps boot activate`.
 
 ## Checks and failure cleanup
 
-Before formatting, CPS checks the root like an activation: it requires an
-inactive, clean, verified image that is not a staged trial, with its prepared
-kernel artifacts. It rejects special files and nested mounts, and holds the
-image lock while it works. CPS fingerprints the tree before formatting and
-again after, and rejects a root that changed in between.
+Before publishing `disk.raw` atomically (never overwriting an existing file),
+CPS verifies that the root is clean and unchanged, checks primary and backup
+GPT tables, validates the ESP with `fsck.fat`, checks the Btrfs filesystem with
+`btrfs check --readonly` and `btrfs inspect-internal`, and verifies the written
+partition digest, cleaning up temporary staging files on failure.
 
-CPS reads the template's GPT with `sfdisk` and checks that the primary and
-backup tables agree. It edits a private copy of the ESP with mtools, checks
-it with `fsck.fat`, and reads back every file it writes. It checks the new
-filesystem with `btrfs check --readonly`, then reads back the filesystem
-UUID, the subvolume IDs and UUIDs, and the registration with
-`btrfs inspect-internal`. The written partition must match the checked
-filesystem's SHA-256. CPS writes the disk under a private `.cps-disk-*`
-directory beside the output and publishes it with a rename that never
-replaces an existing file. A failure removes the private copy and the
-temporary registration.
-
-The tools come from the system path: `mkfs.btrfs` and `btrfs` from
-btrfs-progs with `--rootdir` and `--subvol` support, `sfdisk`, GNU `cp`,
-dosfstools, and mtools. An unprivileged caller can set `CPS_DISK_TOOLS_DIR`
-to the absolute path of a trusted directory with btrfs-progs, dosfstools,
-and mtools.
+Required host tools on `PATH`: `btrfs-progs` (`--rootdir` and `--subvol`
+support), `sfdisk`, GNU `cp`, `dosfstools`, and `mtools`. Unprivileged callers
+can point `CPS_DISK_TOOLS_DIR` at a trusted directory holding `btrfs-progs`,
+`dosfstools`, and `mtools`.
 
 ## Reproducible images
 
-Set `SOURCE_DATE_EPOCH` to repeat an image from the same root, template, and
-tools. CPS passes the epoch and `DETERMINISTIC_SEED=1` to `mkfs.btrfs`, which
-then uses the epoch for filesystem timestamps and derives its internal UUIDs
-from the filesystem UUID. New and updated FAT entries get the epoch in UTC,
-rounded down to two seconds, or January 1, 1980 for earlier epochs.
-
-btrfs-progs 7.3 still gives the subvolumes it creates random UUIDs and the
-current time as their creation time. Two images of the same root differ only
-in those root items, in the filesystem's UUID tree, in the `# cps-btrfs-uuid`
-line of the entry, and in the metadata checksums that cover them. File data,
-inodes, and every other tree repeat.
-[mkfs.btrfs manual](https://btrfs.readthedocs.io/en/latest/mkfs.btrfs.html)
+Export `SOURCE_DATE_EPOCH` to repeat an image from identical inputs. CPS passes
+the epoch and `DETERMINISTIC_SEED=1` to `mkfs.btrfs` and normalizes FAT
+timestamps. Note that `btrfs-progs` 7.3 still assigns newly created subvolumes
+random UUIDs and creation times, so two runs match in all file data and inodes
+while differing only in subvolume UUID metadata.
 
 ## Boot the image
 
-Write the disk to its target or boot it in a VM with UEFI firmware. The
-first boot runs the known-good root. From there, use the
+Write `disk.raw` to disk or boot it under UEFI in QEMU. From the first boot
+onward, manage the system with everyday
 [system commands](../client/system.md#stage-changes-for-the-next-boot) and
-[boot operations](boot-operations.md) as on any installed Btrfs system. The
-[VM tests](../developer/boot-tests.md) build their disks this way.
+[boot operations](boot-operations.md).
