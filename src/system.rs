@@ -307,7 +307,7 @@ impl Change {
 /// change boot environments take it, so a caller cannot forget the lock and
 /// no method takes it a second time.
 pub(crate) struct EnvironmentsLock {
-    _file: File,
+    _file: crate::lock_order::Held,
 }
 
 impl System {
@@ -394,7 +394,9 @@ impl System {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(EnvironmentsLock { _file: lock })
+        Ok(EnvironmentsLock {
+            _file: crate::lock_order::Held::new(crate::lock_order::Level::Environments, lock),
+        })
     }
 
     /// Prune a system cache while retaining payloads for its registered boot roots

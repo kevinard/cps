@@ -714,7 +714,7 @@ pub(crate) struct Image {
     /// recorded ones in its settings. `None` while root adopts the image.
     owner: Option<(u32, u32)>,
 
-    _lock: File,
+    _lock: crate::lock_order::Held,
 }
 
 /// Take the image lock, saying so when another CPS operation holds it.
@@ -1186,7 +1186,7 @@ impl Image {
             owner: (owner == StateOwner::Caller)
                 .then(|| (state_metadata.uid(), state_metadata.gid())),
 
-            _lock: lock,
+            _lock: crate::lock_order::Held::new(crate::lock_order::Level::Image, lock),
         };
         let settings = image.settings()?;
         let adopting = image.adoption()?;

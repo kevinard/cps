@@ -14,6 +14,7 @@ mod git_install;
 mod image;
 mod kdl_format;
 mod kernel;
+mod lock_order;
 mod model;
 mod orchestrate;
 mod plan;

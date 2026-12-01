@@ -167,8 +167,9 @@ fn destroy(
         }
         Err(error) => return Err(error).context("checking the Btrfs root to destroy"),
     };
-    // Activation takes its image lock before the ESP lock. Never wait for an
-    // image lock here while holding the ESP: a concurrent operation must retry.
+    // The image lock comes after the ESP lock (see crate::lock_order), but a
+    // live change can hold this image's lock for minutes. Fail rather than
+    // block every other boot operation behind the exclusive ESP lock.
     let _image_lock = root
         .as_ref()
         .map(|root| -> Result<File> {
@@ -250,16 +251,11 @@ fn destroy(
         if firmware.is_none() && policy.preferred.as_deref() == Some(id) {
             LoaderPolicy::pinned(&policy.default).write(&esp.join("loader/loader.conf"))?;
         }
-        renameat_with(
+        super::rename_record_at(
             &loader_entries,
             target.path.file_name().context("missing boot entry name")?,
-            &loader_entries,
-            &marker,
-            RenameFlags::NOREPLACE,
+            marker.as_ref(),
         )?;
-        // On VFAT the renamed record's size is durable only with its inode.
-        File::open(Root::fd_path(&loader_entries).join(&marker))?.sync_all()?;
-        loader_entries.sync_all()?;
     }
     let withdrawn_from_firmware = firmware.is_some();
     if let Some(firmware) = firmware {
