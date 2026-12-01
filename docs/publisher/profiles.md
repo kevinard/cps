@@ -2,25 +2,39 @@
 
 [Documentation](../README.md) · [Publishers](README.md)
 
-A [release profile](../concepts.md#release-profiles-and-locks) is a named
-image composition that the publisher resolves, checks, and signs into the
-catalog before publishing. Images that follow the profile install exactly
-that composition and can still add compatible local packages.
+A [release profile](../concepts.md#release-profiles-and-locks) is a named image
+composition that CPS resolves, checks, and signs into your catalog before
+publishing. Images following a profile get that exact package set while still
+being able to install compatible local packages.
 
 ## On this page
 
 - [Checking release composition](#checking-release-composition)
+  - [What CPS checks at publication time](#what-cps-checks-at-publication-time)
+  - [What the signed profile records](#what-the-signed-profile-records)
 - [Checking upgrades from deployed releases](#checking-upgrades-from-deployed-releases)
+  - [Check additional historical baselines](#check-additional-historical-baselines)
+  - [How CPS replays each upgrade](#how-cps-replays-each-upgrade)
+  - [Stage before promoting](#stage-before-promoting)
 - [Checking shared libraries](#checking-shared-libraries)
+  - [What `elf-check` verifies](#what-elf-check-verifies)
+  - [Require explicit dependency declarations](#require-explicit-dependency-declarations)
 - [Companion publishers](#companion-publishers)
+  - [Resolution and baseline pins](#resolution-and-baseline-pins)
+  - [Companion lineage across updates](#companion-lineage-across-updates)
+  - [Require build provenance for companions](#require-build-provenance-for-companions)
 - [Phased profile updates](#phased-profile-updates)
+  - [How cohorts are assigned](#how-cohorts-are-assigned)
+  - [Widen a rollout](#widen-a-rollout)
+  - [Override a rollout gate on an image](#override-a-rollout-gate-on-an-image)
 - [Security advisories](#security-advisories)
+  - [Validation and lifecycle rules](#validation-and-lifecycle-rules)
 
 ## Checking release composition
 
-Add a `profile` inside the policy's `publisher` block in
-[`publish-policy.kdl`](publishing.md#publishing-policy) to require a
-representative image composition before changing the catalog.
+Add one or more `profile` blocks inside the `publisher` block of
+[`publish-policy.kdl`](publishing.md#publishing-policy) to gate every catalog
+update on a clean image solve:
 
 ```kdl
 profile "desktop" architecture="x86_64" {
@@ -33,73 +47,100 @@ profile "desktop" architecture="x86_64" {
 }
 ```
 
-CPS resolves each profile against the candidate catalog using the image
-solver and the specified architecture, facet rules, and variants. An
-unversioned profile package selects its newest active version.
-Dependencies can select any compatible active version. The check covers
-dependencies, file ownership, and the consistency of selected kernel
-actions. Profile roots come from the release's publisher.
+> **Warning:** Once a catalog passes profile checks, CPS signs that requirement
+> into the catalog. Every later publication and withdrawal needs a policy with
+> at least one profile, so batch coordinated package updates into one release
+> whenever individual changes would break a profile.
 
-Facet rules accept exact names and trailing wildcards, with the same
-precedence and built-in `debug.*` and `isa.*` defaults as images. Facets
-and variants select content within the resolved packages and never change
-the package set. `allow-facet-override PATTERN` lets images add per-package
-facet rules for matching facets, such as `devel` or `doc.*`, on
-profile-protected packages. Without it, images may only override facets of
-packages they install locally. See
-[facet rules on profile images](../client/profiles.md#facet-rules-on-profile-images).
+### What CPS checks at publication time
 
-Publish coordinated changes in one batch when the individual changes would
-break a profile. The first catalog that passes these checks records the
-requirement in its signature. Subsequent publications and withdrawals
-require a policy with at least one profile.
+Before signing a candidate catalog, CPS runs the image solver against each
+profile using its architecture, facet rules, and variants. It verifies
+dependencies, file ownership, and kernel action consistency.
 
-Signed profiles record the exact versions of the requested roots and the
-manifest digest of every package in the checked composition. The primary
-catalog signs the checked architecture, facets, variants, and allowed
-facet overrides. A profile that records its roots retains its image
-configuration across releases. Use a separate profile name for a new
-configuration.
+<details markdown="1">
+<summary>Root selection, facets, variants, and overrides</summary>
+
+- Unversioned profile packages select their newest active version from the
+  release's publisher; dependencies may pick any compatible active version.
+- Facet rules accept exact names and trailing wildcards using the same
+  precedence and built-in `debug.*` and `isa.*` defaults as images. Facets and
+  variants filter files inside resolved packages and never change the resolved
+  package set.
+- `allow-facet-override PATTERN` lets images add per-package facet rules for
+  matching facets (like `devel` or `doc.*`) on profile-protected packages.
+  Without it, images can only override facets on locally installed packages.
+  See [facet rules on profile images](../client/profiles.md#facet-rules-on-profile-images).
+
+</details>
+
+### What the signed profile records
+
+Each signed profile records the exact versions of the requested root packages,
+the manifest digest of every package in the resolved composition, and the
+checked architecture, facets, variants, and allowed facet overrides (stored in
+the primary catalog).
+
+A profile keeps its image configuration across releases. If you need a different
+architecture, facet set, or variant setup, declare a new profile name instead of
+changing an existing one.
 
 ## Checking upgrades from deployed releases
 
-Once a profile has a signed composition, CPS checks an upgrade from the
-current release before publishing its successor. Set
-`upgrade-from-sha256="<signed catalog SHA-256>"` on the profile to check an
-additional historical release, or to provide a baseline before the first
-composition is signed. For a fleet with several supported deployed
-releases, add one `upgrade-from "<catalog SHA-256>"` child per historical
-composition inside the profile block. Each child requires a signed
-composition for that profile and uses its recorded companion pins. The
-current release is still checked.
+Once a profile has a signed composition, CPS automatically simulates an upgrade
+from the current release before publishing the next one.
 
-When the baseline has the same named profile, CPS replays its recorded
-composition using its companion pins. The architecture, facets, variants,
-and publisher order must match the baseline image configuration. For a
-baseline catalog without the named profile, CPS selects the newest baseline
-versions of the current profile's root names.
+### Check additional historical baselines
 
-CPS runs the update planner with the resulting installed set. For a signed
-baseline profile, the candidate's signed package set supplies exact
-constraints. A baseline catalog without a signed profile uses the ordinary
-solver with the candidate's root versions as the acceptance check. The
-result must retain only packages available in the candidate and pass the
-planner's directory and kernel transition checks. This models the managed
-package state of a clean image. Live changes and boot health are checked
-during staging and boot.
+To keep checking upgrades from older releases still running in your fleet, pin
+them on the `profile` block:
 
-Use `publish release --prepare` to stage the signed candidate and its
-objects while keeping the current catalog pointer on the previous release.
-Test the candidate digest in a private repository used by your upgrade and
-boot checks. Then rerun publication with `--expect-catalog SHA256` to
-advance the pointer only if the release base is still current and the
-recomputed catalog equals the tested digest. The
-[release process](release-process.md) automates these steps.
+- Add `upgrade-from-sha256="<signed catalog SHA-256>"` on the `profile` node to
+  check one extra historical release (or supply a baseline before the first
+  composition is signed).
+- Add one `upgrade-from "<catalog SHA-256>"` child per historical composition
+  inside the `profile` block to check several deployed releases. Each child
+  requires a signed composition for that profile and replays its recorded
+  companion pins. CPS still checks the current release as well.
+
+### How CPS replays each upgrade
+
+CPS reconstructs each baseline's managed package state, runs the update planner
+toward the candidate, and verifies that directory and kernel transitions succeed
+with only packages available in the candidate.
+
+These publication-time checks model a clean image's managed state. Verify live
+service behavior and boot health during staging and boot rehearsal.
+
+<details markdown="1">
+<summary>Baseline reconstruction details</summary>
+
+1. If the baseline catalog already has the same named profile, CPS replays its
+   recorded composition and companion pins (architecture, facets, variants, and
+   publisher order must match), and the candidate's signed package set supplies
+   exact update constraints.
+2. If the baseline has no signed profile under that name, CPS selects the newest
+   baseline versions of the current profile's root names, runs the ordinary
+   solver, and verifies that it reaches the candidate's root versions.
+
+</details>
+
+### Stage before promoting
+
+Stage a candidate with `publish release --prepare` to keep the production
+pointer on the previous release while you copy the candidate digest into a
+private repository and run upgrade and boot checks. Once it passes, rerun
+publication with `--expect-catalog SHA256`.
+
+CPS advances the pointer only if the release base is still current and the
+recomputed catalog matches the tested digest. The
+[release process](release-process.md) automates this flow end to end.
 
 ## Checking shared libraries
 
-For a native x86-64 or AArch64 profile, add `elf-check` with the image's
-ordered default library directories.
+For native `x86_64` or `aarch64` profiles, add an `elf-check` block with 1 to 32
+ordered default `library-dir` entries to check dynamic library links before
+publishing:
 
 ```kdl
 profile "desktop" architecture="x86_64" {
@@ -111,44 +152,49 @@ profile "desktop" architecture="x86_64" {
 }
 ```
 
-CPS hashes the selected payloads and reads ELF program headers as data. It
-checks `PT_INTERP` and `DT_NEEDED` against the signed file map, including
-symlinks, hard links, and pinned companion packages. Each object can use
-its own `DT_RUNPATH` or `DT_RPATH`, with absolute paths and `$ORIGIN`
-supported. The check covers file availability, ELF class and machine
-compatibility, and the GNU version nodes required by each direct
-dependency. It follows version-table pointers in the dynamic segment, so it
-works on objects with section headers removed. The selected library must
-define each non-weak required version with its recorded name and hash.
-Symbol-by-symbol relocation, libraries loaded with `dlopen`, inherited
-search paths, and loader state from the running system are outside its
-scope.
+`elf-check` supports only `x86_64` and `aarch64`. To exercise the gate locally
+with a compiled executable, shared library, and stripped section headers
+(`objcopy --strip-section-headers`), run
+[`tests/elf-profile.sh`](../../tests/elf-profile.sh).
 
-Set `require-declarations=#true` on the `elf-check` block to also require a
-declaration for each external package supplying a managed ELF interpreter
-or shared library. An interpreter needs a matching direct `require`. A
-library is declared by a matching `require` or by the
+### What `elf-check` verifies
+
+CPS hashes the selected payloads, reads ELF program headers as data, and checks
+both the fresh composition and the result of every simulated upgrade.
+
+<details markdown="1">
+<summary>What is checked and what is out of scope</summary>
+
+| Checked | Out of scope |
+| --- | --- |
+| `PT_INTERP` and `DT_NEEDED` resolved against the signed file map (including symlinks, hard links, and pinned companion packages) | Symbol-by-symbol relocation |
+| Per-object `DT_RUNPATH` / `DT_RPATH` (up to 64 directories), supporting absolute paths and `$ORIGIN` / `${ORIGIN}` | Libraries loaded dynamically with `dlopen` |
+| File availability, ELF class, and machine compatibility | Inherited search paths |
+| Non-weak GNU version nodes required by each direct dependency (checked by name and hash via dynamic-segment pointers, even when section headers are stripped) | Loader state from the running system |
+
+</details>
+
+### Require explicit dependency declarations
+
+Set `require-declarations=#true` on `elf-check` so every external package
+providing an ELF interpreter or shared library must be declared in the manifest.
+Interpreters need a direct `require`; shared libraries need either a direct
+`require` or a
 [generated capability requirement](../maintainer/manifests.md#generated-shared-library-dependencies)
-for that library, which the provider satisfies. The publisher checks the
-actual provider in the signed composition. This requirement carries forward
-to later catalogs for the profile.
+satisfied by the provider in the signed composition.
 
-Generated capabilities let the profile solver skip a provider version that
-lost a required soname or version node, so the gate inspects compositions
-that already resolve. The gate still checks the profile's own ordered
-library directories, interpreters, and content selected by facets.
+Generated capabilities let the solver skip providers that dropped a needed
+soname or version node, while `elf-check` still verifies your ordered library
+directories, interpreters, and facet-filtered files.
 
-The gate applies to the fresh composition and the result of a checked
-upgrade. The signed profile records its library directories and version
-checking requirement. Later catalogs must retain those checks for that
-profile. Run [`tests/elf-profile.sh`](../../tests/elf-profile.sh) to
-exercise the publication gate with a compiler-generated executable and
-shared library and GNU `objcopy` with `--strip-section-headers` support.
+> **Warning:** Once enabled, the signed profile records its library directories,
+> version-checking requirement, and `require-declarations` gate. Later catalogs
+> must keep those checks for that profile.
 
 ## Companion publishers
 
-List companion publishers inside a profile when dependencies are supplied
-by another repository.
+When a profile pulls packages from another repository, declare each companion
+publisher inside the `profile` block:
 
 ```kdl
 profile "cps-runtime" architecture="x86_64" {
@@ -162,36 +208,46 @@ profile "cps-runtime" architecture="x86_64" {
 }
 ```
 
-Paths resolve relative to the directory containing `publish-policy.kdl`.
-The signer checks each pinned catalog against the configured trust root. It
-uses the release publisher first, then companions in declaration order.
-During an upgrade check, installed packages keep their original publishers.
-Set `upgrade-from-sha256` on a companion to pin a different baseline catalog for
-that publisher when the baseline lacks a signed record for the profile. If
-the baseline has that record, any companion `upgrade-from-sha256` must match its
-signed pin. A baseline without a profile record or a companion override
-uses the candidate's `catalog-sha256` pin.
+### Resolution and baseline pins
 
-The primary catalog signs the ordered companion catalog digests. For each
-companion it also records the signed catalog sequence and the SHA-256 of
-the companion's version 1 trust root, which identifies the publisher across
-trust root rotations. Images verify both against the pinned companion
-catalog and their configured trust root.
+Paths resolve relative to the directory holding `publish-policy.kdl`. CPS
+verifies each pinned companion catalog against its trust root, then resolves
+packages from the release publisher first and companions in declaration order.
+During upgrade checks, installed packages keep their original publishers.
 
-When advancing a profile's companion pin, keep the previous catalog object
-in the publishing machine's companion repository or cache. CPS checks that
-the new companion catalog advances the sequence and preserves known package
-identities, withdrawals, attestations, and trust root history. Primary
-mirror sync rejects successors that drop recorded companion lineage,
-replace its version 1 trust root, or reuse a sequence with another digest.
-A companion's key rotation through a new trust root version keeps its
-lineage. Saved plans continue to use their original catalog set.
+<details markdown="1">
+<summary>Pinning a different companion baseline during upgrades</summary>
+
+- If the baseline catalog has no signed record for the profile, you can set
+  `upgrade-from-sha256` on the companion publisher (the `profile` itself must
+  also set `upgrade-from-sha256`).
+- If the baseline already has a signed profile record, any companion
+  `upgrade-from-sha256` must match its signed pin.
+- Without a baseline profile record or companion override, CPS falls back to the
+  candidate's `catalog-sha256` pin.
+
+</details>
+
+### Companion lineage across updates
+
+The primary catalog signs the ordered companion catalog digests, each
+companion's catalog sequence, and the SHA-256 of its version 1 trust root so
+images can verify the companion even across key rotations. Saved plans keep
+using their original catalog set.
+
+> **Warning:** Before advancing a profile's companion pin, keep the previous
+> companion catalog object in your publishing machine's companion repository or
+> cache. CPS verifies that the new companion catalog advances the sequence and
+> preserves known package identities, withdrawals, attestations, and trust root
+> history. Primary mirror sync rejects successors that drop recorded companion
+> lineage, replace the version 1 trust root, or reuse a sequence number with a
+> different digest.
+
+### Require build provenance for companions
 
 Add a `build-trust` block inside a companion publisher to require version 1
-build provenance for the companion packages in the fresh composition and in
-the result of a checked upgrade. This includes packages the update solver
-retains from the baseline. Builder keys must be separate from every key in
-the primary and companion publishers' trust root histories.
+build provenance for companion packages in the fresh composition and every
+checked upgrade (including packages carried over from the baseline):
 
 ```kdl
 build-trust minimum-builders=2 {
@@ -200,25 +256,34 @@ build-trust minimum-builders=2 {
 }
 ```
 
-The primary signs the companion's builder keys and threshold with its
-catalog pin. Images following the profile verify that policy for all
-companion packages selected by an install or update, including unchanged
-packages and packages outside the release's tested composition. For
-unchanged packages, CPS reuses archived evidence that satisfies the signed
-policy or checks the attestation in the pinned catalog. New and changed
-packages must also satisfy any independently configured image policy for
-their publisher. Applying a guarded plan also archives the primary catalog
-that signed the companion policy. Use
-`cps publisher audit-builds --root image seed` to verify installed packages
-against that signed policy and any local policy for the companion, even
-when the repositories are offline. Later catalogs can rotate the signed
-policy and must retain a builder policy for the guarded companion in that
-profile.
+> **Warning:** Companion builder keys must be separate from every key in both
+> the primary and companion publishers' trust root histories.
+
+The primary catalog signs the companion's builder keys and threshold alongside
+its catalog pin. Later catalogs may rotate those builder keys, but they must
+keep a builder policy for that guarded companion.
+
+<details markdown="1">
+<summary>How images enforce and audit companion build provenance</summary>
+
+- Images following the profile enforce the signed policy on all companion
+  packages selected by an install or update, including unchanged packages and
+  packages outside the tested composition.
+- For unchanged packages, CPS reuses archived evidence that satisfies the signed
+  policy or checks the attestation in the pinned catalog. New and changed
+  packages must also satisfy any local image policy configured for that
+  publisher.
+- Applying a guarded plan archives the primary catalog that signed the companion
+  policy, so you can audit installed packages offline with
+  `cps publisher audit-builds --root image seed` against both the signed policy
+  and any local companion policy.
+
+</details>
 
 ## Phased profile updates
 
-Set `rollout-percentage` on a profile in the publisher's release policy.
-The value is signed with the checked composition.
+Throttle how fast a fleet adopts a composition-changing upgrade by adding
+`rollout-percentage` to a profile in `publish-policy.kdl`:
 
 ```kdl
 profile "desktop" architecture="x86_64" rollout-percentage=10 {
@@ -226,53 +291,73 @@ profile "desktop" architecture="x86_64" rollout-percentage=10 {
 }
 ```
 
-An image outside the rollout defers the entire composition-changing
-upgrade, including the packages from pinned companion catalogs. A
-percentage of `0` pauses these upgrades and `100` makes the profile
-available to every cohort. Omitting the property also makes the profile
-available to everyone. New images can install a profile at any percentage.
-Mirror refreshes continue while the package upgrade is deferred.
+| `rollout-percentage` | Effect on fleet upgrades |
+| --- | --- |
+| `0` | Pauses composition-changing upgrades for all cohorts |
+| `1`–`99` | Releases the upgrade only to images whose cohort is below the percentage; all others defer the entire composition change (including pinned companion packages) |
+| `100` or omitted | Makes the profile available to every cohort |
 
-CPS assigns a cohort from 0 to 99 using the image's original identity and
-the target profile's roots, manifest digests, and companion catalog pins.
-Boot environments inherit their source image's cohort for the same target.
-Images cloned from the same provisioned image share a cohort. Independently
-created images get separate identities by default.
+New images can always install a profile regardless of percentage, and mirror
+refreshes keep running while a package upgrade is deferred.
 
-To widen the rollout, change the percentage and publish with
-`refresh-profiles=#true` using the current catalog as the release base, or
-run `cps repo widen-rollout` on the exact current catalog. Keeping the same
-composition, roots, and companion pins keeps the same cohorts. If an
-earlier composition is still deployed, the publish policy's `upgrade-from-sha256`
-can also check the transition from that catalog. The
-[release process](release-process.md#widen-a-phased-rollout) can widen in
-approved steps after a health check.
+### How cohorts are assigned
 
-A deferred `cps upgrade` reports the reason without saving a plan.
-Operators can override the gate explicitly.
+CPS deterministically maps each image to a cohort from `0` to `99` using the
+image's original identity plus the target profile's roots, manifest digests, and
+companion catalog pins. Independently created images get separate identities,
+boot environments inherit their source image's cohort for the same target, and
+cloned images share a cohort.
+
+### Widen a rollout
+
+Keep the exact same composition, roots, and companion pins, then either raise
+`rollout-percentage` in `publish-policy.kdl` and publish with
+`refresh-profiles=#true` against the current catalog, or run
+`cps repo widen-rollout` directly on the current catalog. Existing cohort
+assignments stay intact.
+
+If an earlier composition is still deployed in the fleet, keep
+`upgrade-from-sha256` in your policy so CPS continues checking upgrades from it.
+The [release process](release-process.md#widen-a-phased-rollout) can widen a
+rollout automatically in approved steps after a cohort health check.
+
+### Override a rollout gate on an image
+
+A deferred `cps upgrade` explains why it paused and saves no plan. To apply a
+deferred release early on a specific host, pass `--force-rollout`:
 
 ```sh
 sudo cps upgrade --force-rollout
 cps upgrade --root image --force-rollout -n --save-plan upgrade.json
 ```
 
-The override is recorded in the saved plan and transaction history. The
-normal signature, dependency, and image checks still apply.
+CPS logs the override in the saved plan and transaction history while keeping
+every signature, dependency, and image check active.
 
 ## Security advisories
 
-Attach an advisory to the profile that contains the fix. The publisher
-checks that the package is in the selected composition and that its
-selected version falls outside the affected range.
+Attach security advisories right inside the profile that ships the fix:
 
 ```kdl
 advisory "CPS-2026-01" package="library/runtime" affected="<2.0.0-0" summary="Runtime security fix" action="Restart dependent applications"
 ```
 
-`upgrade --check` reports matching advisories for installed packages,
-including when the target profile is deferred. The signed advisory reports
-the fixed version and any operator action. Later releases carry the
-advisory forward while the profile still contains the affected package from
-the same publisher. Publication rejects a new profile version that matches
-the affected range. Publishers can revise a notice by declaring it again
-for the same ID and package.
+At publication time, CPS verifies that `package` is in the resolved composition
+and that its version is outside the `affected` range. Clients see matching
+advisories in `cps upgrade --check`, even while a rollout is deferred, along
+with the fixed version and any operator `action`.
+
+### Validation and lifecycle rules
+
+<details markdown="1">
+<summary>Field limits, carry-forward, and revision rules</summary>
+
+- `id` must be 1 to 64 bytes of `[A-Za-z0-9._-]`.
+- `affected`, `summary`, and the optional `action` must each be a single line of
+  at most 256 bytes.
+- Later releases carry the advisory forward automatically as long as the profile
+  still includes the package from the same publisher, and publication rejects
+  any new profile version matching the `affected` range.
+- To update an advisory's notice, redeclare it with the same `id` and `package`.
+
+</details>

@@ -56,8 +56,8 @@ state print [JSON](json.md) with `--json`.
 
 ## Commands by task
 
-The links open the man page sources. Use the `man` commands above for
-formatted output.
+Each link opens the command's manual page (or its roff source when browsing the
+repository directly; use the `man` commands above in a terminal).
 
 | Task | Commands | Guide |
 | --- | --- | --- |
@@ -65,8 +65,9 @@ formatted output.
 | Recover a change | [repair](man/cps-repair.1), [revert](man/cps-revert.1), [status](man/cps-status.1), [resume](man/cps-resume.1), [abort](man/cps-abort.1), [history](man/cps-history.1) | [Recover an interrupted change](../client/system.md#recover-an-interrupted-change) · [Abort a transaction](../client/images.md#abort-a-transaction) |
 | Find packages and inspect their dependencies | [list](man/cps-list.1), [search](man/cps-search.1), [info](man/cps-info.1), [policy](man/cps-policy.1), [owner](man/cps-owner.1), [contents](man/cps-contents.1), [deps](man/cps-deps.1), [rdeps](man/cps-rdeps.1), [why](man/cps-why.1) | [Package queries](../client/queries.md) |
 | Change package preferences and review configuration proposals | [freeze](man/cps-freeze.1), [unfreeze](man/cps-unfreeze.1), [mark](man/cps-mark.1), [facet](man/cps-facet.1), [variant](man/cps-variant.1), [mediator](man/cps-mediator.1), [config](man/cps-config.1) | [Image configuration](../client/configuration.md) |
-| Initialize, compare, lock, or write images | [image](man/cps-image.1) (`image create`, `image diff`, `image lock`, `image disk`) | [Profiles and image locks](../client/profiles.md) · [Offline disk images](../setups/disk-image.md) |
+| Initialize, adopt, compare, lock, or write images | [image](man/cps-image.1) (`image create`, `image adopt`, `image diff`, `image lock`, `image disk`) | [Profiles and image locks](../client/profiles.md) · [Offline disk images](../setups/disk-image.md) |
 | Save, review, and apply a plan, or verify an image | [fetch](man/cps-fetch.1), [apply](man/cps-apply.1), [verify](man/cps-verify.1) | [Inactive images](../client/images.md) |
+| Restore split debug symbols for static archives and objects | [debug](man/cps-debug.1) (`debug restore`) | [Restoring debug symbols](../client/configuration.md#restoring-debug-symbols-for-static-archives) · [Stripping and debug information](../maintainer/builds.md#stripping-and-debug-information) |
 | Configure trust | [publisher](man/cps-publisher.1) | [Trusted publishers](../client/publishers.md) |
 | Prepare and build packages | [manifest](man/cps-manifest.1), [source](man/cps-source.1), [build](man/cps-build.1), [develop](man/cps-develop.1) | [Package maintainers](../maintainer/README.md) |
 | Order recipe builds, plan rebuilds, and refresh recipe pins | [recipe](man/cps-recipe.1) (`recipe order`, `recipe rebuilds`, `recipe repin`, `recipe fetch-toolchain`) | [Plan builds across recipes](../maintainer/orchestration.md) |
@@ -88,7 +89,8 @@ digest ends in `-sha256` (`catalog-sha256`, `key-sha256`,
 root is a `trust-root`. Each kind has its own schema version, so a change to one format
 leaves files of every other kind valid. Every kind is at version 1.
 [Format specifications](formats.md) gives the exact bytes of the signed and
-persisted formats whose spelling matters, each with a golden fixture.
+persisted formats whose spelling matters (with golden fixtures under
+`tests/golden` for canonical package manifests and Ed25519 keys/signatures).
 
 | File | Where to start |
 | --- | --- |
@@ -133,8 +135,9 @@ python3 docs/reference/generate-man.py --cps target/debug/cps --check
 ```
 
 Regeneration writes `cps.1` and one `cps-COMMAND.1` per top-level command
-to `docs/reference/man/`, or to `--output DIR`, and removes pages for
-commands that the CLI does not have. With `--check`, the script writes nothing
-and exits with status 1, naming the pages to regenerate, if a page is
-missing, stale, or differs from the CLI. CI runs the check after building
-CPS. Commit the regenerated pages with the help change.
+to `docs/reference/man/`, or to `--output DIR`, removes pages for
+commands that the CLI does not have, and updates the `doc.man` file list in
+[`packaging/cps.kdl`](../../packaging/cps.kdl). With `--check`, the script writes nothing
+and exits with status 1 if any page is missing, stale, or differs from the CLI,
+or if `packaging/cps.kdl` does not match. CI runs the check after building
+CPS. Commit the regenerated pages (and any manifest update) with the help change.

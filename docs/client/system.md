@@ -2,144 +2,154 @@
 
 [Documentation](../README.md) · [Clients](README.md)
 
-Use these commands on an installed CPS-managed Btrfs system. For the
-installer-side configuration, see [Set up Btrfs boot environments](../setups/btrfs.md).
-Every change runs the same journaled transaction as an inactive image,
-described in [How a transaction runs](images.md#how-a-transaction-runs).
-This page covers what differs on the running root.
+On an installed Canopa machine, CPS commands act directly on your running Btrfs
+root using `/etc/cps/image.kdl` (pass `--config PATH` to point at another
+configuration file). For initial installer setup, see
+[Set up Btrfs boot environments](../setups/btrfs.md).
+
+Every change runs the same journaled transaction as an offline image — see
+[How a transaction runs](images.md#how-a-transaction-runs) — with extra
+coordination for live services and automatic rollback snapshots.
 
 ## On this page
 
 - [Search, install, and upgrade](#search-install-and-upgrade)
-- [Install a package's build dependencies](#install-a-packages-build-dependencies)
+  - [How catalog refresh and mirror failures work](#how-catalog-refresh-and-mirror-failures-work)
 - [Check updates and diagnose held packages](#check-updates-and-diagnose-held-packages)
+  - [Understanding the JSON report and exit codes](#understanding-the-json-report-and-exit-codes)
+  - [Diagnose why a package is held back](#diagnose-why-a-package-is-held-back)
 - [Remove packages and select publishers](#remove-packages-and-select-publishers)
 - [Freeze packages and change settings](#freeze-packages-and-change-settings)
 - [How live changes apply](#how-live-changes-apply)
+  - [Automatic rollback backups](#automatic-rollback-backups)
 - [Stage changes for the next boot](#stage-changes-for-the-next-boot)
   - [Local changes before the reboot](#local-changes-before-the-reboot)
+  - [Switch to a staged kernel with handover](#switch-to-a-staged-kernel-with-handover)
+  - [Apply a livepatch](#apply-a-livepatch)
 - [Recover an interrupted change](#recover-an-interrupted-change)
 - [Follow a saved plan](#follow-a-saved-plan)
 - [Repair, restore defaults, and verify](#repair-restore-defaults-and-verify)
+- [Install a package's build dependencies](#install-a-packages-build-dependencies)
 
 ## Search, install, and upgrade
 
-On a distribution configured for CPS system commands, search by a name
-fragment and use the package name from the result.
+Everyday package management follows a simple loop: search for a package,
+install it, check for system updates, and apply them:
 
 ```sh
-sudo cps search htop
+cps search htop
 sudo cps install apps/htop
-htop
-sudo cps upgrade --check --json
+sudo cps upgrade --check
 sudo cps upgrade
-sudo cps status
+cps status
 ```
 
-`install` and `upgrade` select dependencies, preview the package changes,
-service actions, triggers, and activation mode, and ask once before
-downloading and applying them. Use `--dry-run` to review the proposed
-transaction without applying it and `--yes` to confirm it in a script.
-Ordinary changes apply to the running system. Restart any open applications
-to use updated files.
+Before downloading or modifying a single file, `install` and `upgrade` solve
+dependencies and show you a complete preview: packages to add or update,
+services that will reload or restart, triggers that will run, and whether the
+change applies live or needs a reboot. Confirm once to proceed, or pass
+`--dry-run` to preview without touching the system and `--yes` to skip the
+prompt in scripts.
 
-With configured mirrors, `upgrade` refreshes the catalogs before planning
-and `install` reuses recently synchronized catalogs. Pass `--no-refresh` to
-`install` or `upgrade` to use the current cached catalogs. Fetching
-uncached package files can still contact the mirror.
-
-By default, a mirror that cannot be refreshed stops the upgrade, so the
-system never keeps using an outdated catalog without notice. An optional
-publisher whose [refresh policy](publishers.md#refresh-policy-for-mirror-publishers)
-allows it is deferred instead. CPS then continues with the distribution
-repositories and keeps installed packages from the deferred publisher at
-their current versions. If an optional publisher fails during payload
-download, CPS previews a new distribution-only plan and asks for
-confirmation again unless you passed `--yes`. To use distribution
-publishers from the start, pass `--base-only` to `upgrade` or
-`upgrade --check`. This scope includes the primary publisher, signed profile
-companions, and publishers declared in the system image configuration.
-Package dependencies still apply, so an incompatible installed add-on can
-hold back a base upgrade.
-
-To build and install a package straight from a Git repository, see
+Ordinary changes apply straight to the running root. Restart any interactive
+applications that were already open so they pick up the new binaries. If you
+want to build and install a project directly from a Git repository, see
 [Install and track a branch](../maintainer/git.md#install-and-track-a-branch).
 
-## Install a package's build dependencies
+### How catalog refresh and mirror failures work
 
-Install the packages requested by a published package's build recipe without
-installing the package itself or running its build script:
+`cps upgrade` and `cps upgrade --check` refresh all configured mirrors before
+planning. `cps install` reuses `image.kdl` mirrors whose cached catalog is less
+than an hour old (refreshing older ones) and skips refreshing URL-added
+publishers. Pass `--no-refresh` to plan strictly from your cached catalogs
+(downloading uncached payloads can still reach the mirror).
 
-```sh
-sudo cps install --build-deps apps/htop
-sudo cps install --build-deps --dry-run cps://canopa/apps/htop@1.0.0-0
-cps install --root build-image --build-deps --yes apps/htop apps/other
-```
+By default, if a mirror fails to refresh, CPS stops the upgrade rather than
+silently keeping you on an outdated catalog.
 
-The publisher must have [archived the build inputs](../publisher/rebuilds.md#archive-build-inputs).
-CPS selects the newest available version of each named package, or the exact
-version when specified, using the configured publisher order and installed
-packages' sticky publishers. It verifies the archived recipe, templates, and
-their binding to the admitted build attestation, including configured builder
-trust policies, then installs the union of the recipes' `toolchain` package
-requests and their dependencies. It leaves out each recipe's
-[build environment](../maintainer/builds.md#the-build-environment), which
-sets up the build sandbox rather than providing a tool. A [bootstrap request](../maintainer/builds.md#bootstrap-requests)
-that no configured catalog offers is left out, as the build leaves it out.
-Selecting any output of a multi-package build uses the same recipe. Missing
-or invalid build evidence stops the transaction.
+<details markdown="1">
+<summary>Optional publisher deferral and <code>--base-only</code> upgrades</summary>
 
-These are normal installations into the running system or the selected image:
-the client's current catalogs, signed release profile, freezes, facets, and
-publisher policies apply. Explicit publisher and version selectors in the
-recipe remain requirements. The recipe's historical toolchain catalog and
-key pins do not replace the client's configuration, so this does not recreate
-the original build environment. Use [`cps develop`](../maintainer/builds.md#debugging-a-recipe-in-its-build-environment)
-with the archived recipe and a toolchain configuration for that.
+- If an optional publisher's
+  [refresh policy](publishers.md#refresh-policy-for-mirror-publishers) allows
+  deferral, CPS skips it during an outage and upgrades your distribution
+  repositories while leaving that publisher's packages at their current
+  versions. If a deferrable publisher fails later during payload download, CPS
+  previews a new distribution-only plan and asks for confirmation again (unless
+  you passed `--yes`).
+- Pass `--base-only` to `upgrade` or `upgrade --check` to upgrade only
+  distribution publishers from the start (your primary publisher, signed
+  profile companions, and publishers declared in `/etc/cps/image.kdl`). Package
+  dependencies still apply, so an incompatible add-on can still hold back a
+  base upgrade.
 
-The requested build packages are marked explicitly installed; their transitive
-dependencies are automatic. Normal confirmation, `--no-recommends`, `--stage`,
-`--dry-run`, and `--save-plan` behavior applies. Saved plans retain both the
-original package request and the catalogs used to verify its build requirements.
-`--build-deps` cannot be combined with `--exact`, `--profile`, `--lock`, or `--git`.
+</details>
 
 ## Check updates and diagnose held packages
 
-`upgrade --check --json` runs the upgrade planner on the running system.
-It refreshes configured mirrors as `upgrade` does. Use `--no-refresh` to
-check the cached catalogs. It only plans the transaction, so the installed
-system and boot selection stay as they are while the mirror cache can advance.
+To check for pending updates in a script or monitoring job without modifying
+your system or boot selection, run:
 
-The JSON `status` is `up_to_date`, `updates_available`, `deferred`, or
-`blocked`. When a signed rollout defers an upgrade, `phased_update`
-identifies the profile, target catalog, rollout percentage, and image cohort.
-`changes` lists the planned package changes, including dependency installs
-and removals. `held_back` lists packages for which the current catalogs and
-profile offer a newer version than the plan selects. Each entry gives the
-installed, newest available, and selected versions and the freeze reason
-when applicable. The selected version is `null` if planning fails.
-`blockers` contains errors that prevented a plan, such as a
-pending trial boot or an unsatisfiable release profile. When publishers were
-deferred, the report names them in `deferred_publishers`. `publisher_freshness`
-reports the [refresh age and policy](publishers.md#refresh-policy-for-mirror-publishers)
-of each mirror publisher. A check with no actionable changes and only
-deferred publishers reports `deferred`. A check can report both actionable
-changes and held-back packages.
+```sh
+sudo cps upgrade --check --json
+```
 
-Use `upgrade --check --explain library/libdisplay` to probe the newest
-held-back version of one package with the same catalog pins. The report
-includes the resulting solver or build-trust error, or indicates that the
-version fits when explicitly required. The probe leaves the normal upgrade
-plan as selected.
+This refreshes configured mirrors just like `upgrade` (or pass `--no-refresh`
+to stay on cached catalogs). Progress messages go to stderr while the JSON
+report goes to stdout.
 
-`reboot_required` is a boolean for the actionable plan and `reboot_reason`
-explains a required reboot. Both fields are `null` when the upgrade is
-blocked. The command exits with status 3 when updates are available, 0
-when there are none or a rollout holds them back, and 1 if blocked; see
-[exit statuses](../reference/exit-status.md). Refresh progress goes to
-stderr.
+### Understanding the JSON report and exit codes
+
+`upgrade --check` uses its exit code so scripts can act on the result directly:
+`0` means you are up to date (or updates are deferred by a phased rollout or
+refresh policy), `3` means actionable updates are ready, and `1` means the
+upgrade is blocked (including when packages are held back and nothing else can
+advance). See [exit statuses](../reference/exit-status.md). A single check can
+report both actionable updates and held-back packages.
+
+<details markdown="1">
+<summary>JSON output fields for <code>upgrade --check --json</code></summary>
+
+- `status`: `up_to_date`, `updates_available`, `deferred`, or `blocked`. No
+  actionable changes with held-back packages reports `blocked` (exit `1`); no
+  actionable changes, no held-back packages, and only deferred publishers
+  reports `deferred` (exit `0`).
+- `changes`: Planned package installs, updates, and removals.
+- `advisories`: Security or release advisories from the target signed profile
+  matching installed packages (`id`, `affected`, `summary`, optional `action`).
+- `phased_update`: Present when a signed rollout defers an upgrade (profile,
+  target catalog, rollout percentage, and image cohort).
+- `held_back`: Packages where current catalogs offer a newer version than the
+  plan selects (installed, newest available, selected version or `null`, plus
+  any freeze reason).
+- `blockers`: Errors preventing a plan (such as a pending trial boot or an
+  unsatisfiable release profile).
+- `deferred_publishers` and `publisher_freshness`: Any deferred optional
+  publishers and the
+  [refresh age and policy](publishers.md#refresh-policy-for-mirror-publishers)
+  of each mirror publisher.
+- `reboot_required` / `reboot_reason`: Boolean (`false` when `deferred`, `null`
+  when `blocked`) and the reason a reboot is needed (`null` when `blocked`).
+
+</details>
+
+### Diagnose why a package is held back
+
+When an upgrade leaves a package on an older version, ask CPS why the newest
+version could not be selected:
+
+```sh
+sudo cps upgrade --check --explain library/libdisplay
+```
+
+CPS probes that version against the same catalog pins and prints the solver or
+build-trust error blocking it (or tells you it would install cleanly if
+requested explicitly), without changing the normal upgrade plan.
 
 ## Remove packages and select publishers
+
+Removing software works offline from your installed package database and uses
+the same preview and staging rules as `install`:
 
 ```sh
 sudo cps remove --dry-run apps/htop
@@ -147,22 +157,23 @@ sudo cps remove apps/htop
 sudo cps autoremove
 ```
 
-`remove` checks that the remaining packages still have their required
-dependencies, including the providers of generated shared-library
-capabilities. `autoremove` removes dependencies that are no longer needed
-by explicitly installed packages or the signed release profile. Both use
-the same preview, confirmation, and reboot staging as `install`, and work
-offline from the installed package state.
+`remove` refuses to uninstall anything still needed by another package
+(including shared libraries). `autoremove` cleans up automatic dependencies
+that neither your explicit packages nor your signed release profile need
+anymore.
 
-When a new package is available from several publishers, an interactive
-`install` shows a choice with the newest matching version from each.
-Press Enter for the first choice or enter a number. Use
-`cps://PUBLISHER/NAME` to select a publisher explicitly, and
-`NAME@VERSION` to select a release; see [package selectors](queries.md#package-selectors-and-versions).
-`--yes` and `--dry-run` use the configured search order. Installed packages
-keep their original publisher.
+If you install a new package that multiple publishers offer, an interactive
+`cps install` asks which publisher to use (press Enter for the first, or type a
+number). In scripts, `--yes` and `--dry-run` follow your configured publisher
+order, or you can name a publisher or version explicitly such as
+`cps://canopa/apps/htop` or `apps/htop@1.0.0-0` (see
+[package selectors](queries.md#package-selectors-and-versions)). Once
+installed, a package stays with its original publisher.
 
 ## Freeze packages and change settings
+
+You can hold a package at its current version while waiting on a driver fix or
+regression test, list active freezes, and lift the freeze later:
 
 ```sh
 sudo cps freeze --reason "Wait for the driver update" library/libdisplay
@@ -170,147 +181,201 @@ cps list --frozen
 sudo cps unfreeze library/libdisplay
 ```
 
-`freeze`, `unfreeze`, and `mark` only change recorded package state, so
-they apply at once and need no backup environment. `facet set`,
-`variant set`, `mediator set`, and `config resolve` can change files, and
-apply like `install`: live, or staged when a written path needs a reboot.
-`--stage` stages any of them. See [Configure an image](configuration.md)
-for what each one does.
+`freeze`, `unfreeze`, and `mark` only update recorded state, so they take
+effect immediately without a backup snapshot. `facet set`, `variant set`, and
+`mediator set` can change files on disk and follow the same live-or-staged
+rules as `install` (pass `--stage` to force a trial reboot). `config resolve`
+is the one exception: it always runs on an inactive root with `--root`, such as
+a staged or captured environment. See [Configure an image](configuration.md)
+for details on each setting.
 
 ## How live changes apply
 
-System commands that change the running root or its boot environments take
-turns: one that starts while another runs prints `Waiting for another CPS
-command to release the boot environments` and continues when the other
-finishes. The `Proceed?` prompt does not keep others waiting. Once you
-confirm, CPS takes its turn again and checks that the plan still matches the
-system, so a change that another command made meanwhile stops the stale
-plan instead of being overwritten.
+When an update applies directly to `/`, CPS coordinates everything needed to
+keep the running machine coherent. It stops services whose unit files are being
+removed, writes new files in [dependency order](images.md#write-order) so
+libraries land before the binaries that load them, runs any matching
+[triggers](images.md#triggers), reloads systemd when unit files change, and
+restarts affected services.
 
-The preview lists what the change does to running services:
+Because CPS tracks unchanged files by
+[fingerprint](images.md#unchanged-files-are-not-hashed-again), update time
+depends on how much changed rather than the total size of your system. Live
+updates advance the package revision while keeping the same boot entry.
 
-- CPS stops active services whose unit files the change removes, before it
-  removes their files, because `ExecStop` can need them.
-- After the files are written and the [triggers](images.md#triggers) have
-  run, CPS reloads the systemd manager when unit files change and restarts
-  the active services whose packages changed. Then it reloads or restarts
-  the active services that the triggers name.
-- CPS waits for systemd's job results before committing. A failed job, or a
-  job that takes longer than two minutes, leaves the transaction pending.
-  Correct the cause and [resume](#recover-an-interrupted-change).
-- New services follow the image's preset policy.
-- New tmpfiles.d declarations create their paths in the mounted `/var` at
-  once, so a newly installed service can start without a reboot. Packages
-  never ship files in `/var`; see
-  [shared /var](../setups/btrfs.md#share-var-between-boot-environments).
+<details markdown="1">
+<summary>Command locking, service timeouts, and atomic directory swaps</summary>
 
-Live writes follow the packages' [dependency order](images.md#write-order),
-so a program started during the transaction finds each new library before
-the new executables that need it. A directory that becomes a symlink, such
-as `/bin` turning into a link to `/usr/bin`, is swapped in one
-`RENAME_EXCHANGE` rename after its target is complete, so the path never
-disappears. CPS refuses the change before it starts if the directory holds
-unmanaged files or edited configuration, and lists them; see
-[path transitions](images.md#replace-a-directory-with-a-file-or-symlink).
+- Mutating commands take turns automatically: a second command prints
+  `Waiting for another CPS command to release the boot environments` until the
+  first finishes. The `Proceed?` prompt does not hold the lock; once you
+  confirm, CPS re-acquires it and stops if another command changed the system
+  in the meantime.
+- Services whose units are removed stop *before* their files are deleted so
+  `ExecStop` still works.
+- Directory-to-symlink transitions (such as `/bin` becoming a symlink to
+  `/usr/bin`) swap atomically via `RENAME_EXCHANGE` once the target is ready.
+  CPS refuses before starting if unmanaged files or edited configuration sit
+  inside the directory (see
+  [path transitions](images.md#replace-a-directory-with-a-file-or-symlink)).
+- CPS waits up to two minutes for systemd jobs before committing. A failed or
+  timed-out job leaves the transaction pending so you can fix the issue and
+  [resume](#recover-an-interrupted-change).
+- New services follow the image's preset policy, and new `tmpfiles.d` rules
+  create their `/var` paths immediately so new services can start without
+  rebooting (packages never ship `/var` directly; see
+  [shared /var](../setups/btrfs.md#share-var-between-boot-environments)).
 
-A transaction's cost follows the packages it changes. CPS trusts recorded
-[file fingerprints](images.md#unchanged-files-are-not-hashed-again) of
-unchanged files instead of hashing the whole system. Live transactions
-advance the package revision while preserving the boot entry's identity.
+</details>
 
-Before each live change, CPS saves the running root as a read-only
-**backup** environment: a Btrfs snapshot registered as a known-good boot
-entry titled `Canopa backup`, which the next boot does not select. If a
-change breaks the system, select the backup and reboot:
+### Automatic rollback backups
+
+Before every live change, CPS snapshots your running root into a known-good
+boot environment titled `Canopa backup` without changing what boots next. If a
+live update causes problems, select the backup and reboot:
 
 ```sh
-sudo cps boot list
+cps boot list
 sudo cps boot activate "$backup_id"
 ```
 
-Backups count toward the
-[retention policy](../setups/btrfs.md#retention-and-pruning) like other
-known-good environments, and each one needs ESP space for its boot files.
-Set `live-backup=#false` in `boot-btrfs` to change the running root without
-them. See [Backups before live changes](../setups/btrfs.md#backups-before-live-changes).
+Backups count toward your
+[retention policy](../setups/btrfs.md#retention-and-pruning) and use ESP space
+for their boot files. Set `live-backup=#false` in `boot-btrfs` if you prefer to
+apply live updates without them (see
+[Backups before live changes](../setups/btrfs.md#backups-before-live-changes)).
 
 ## Stage changes for the next boot
 
-A transaction that changes the kernel, initramfs, other boot paths, or
-a package marked for staging is applied in a new Btrfs environment.
-So is a change that runs a trigger whose outputs can cover boot paths, such
-as an initramfs generator. CPS selects the new environment for a trial on
-the next reboot and keeps the current one as fallback. CPS reports when a
-reboot is needed and leaves the timing to you.
+Whenever a change touches the kernel, initramfs, bootloader, systemd, dynamic
+loaders, a tracked Git package, a package marked
+[`requires-reboot`](../maintainer/manifests.md#require-a-trial-boot), or a
+boot-path trigger, CPS leaves `/` untouched. Instead, it clones your running
+root into a fresh Btrfs snapshot, applies the update there, and selects that
+snapshot as a **trial** for the next reboot while keeping your current root as
+the fallback.
 
-The new environment shares the running system's `/var`. Staging leaves it
-untouched: the trial's own tmpfiles.d declarations take effect when it
-boots. The trial's logs, including those of a failed trial, stay in `/var`
-after a rollback.
-
-Pass `--stage` to `install`, `upgrade`, `remove`, or `autoremove` to use the trial boot workflow
-for an ordinary package change. The running root keeps its current
-packages until you reboot into the trial. Combine `--stage` with
-`--dry-run` to preview the changes and reboot requirement.
+You can also force staging on any ordinary `install`, `upgrade`, `remove`, or
+`autoremove` with `--stage`:
 
 ```sh
 sudo cps install --stage --yes apps/htop
 sudo cps upgrade --stage --dry-run
 ```
 
-Package authors can use the
-[`requires-reboot` manifest property](../maintainer/manifests.md#require-a-trial-boot)
-to stage changes involving a package.
+While a trial is waiting for reboot, package commands refuse to change `/` so
+pending changes never diverge across roots. Reboot cleanly to test and bless
+the trial, or cancel it with `sudo cps boot discard-trial`.
 
-While a trial is pending, system package commands refuse to change the
-running root, so the trial holds every package change. Boot into the
-trial, or cancel it with `sudo cps boot discard-trial`, which selects
-the known-good fallback again. Before staging, CPS checks that the Btrfs
-filesystem has room for the new payloads, and by default it prunes old
-boot environments under the `boot-btrfs` retention policy. See
-[Retention and pruning](../setups/btrfs.md#retention-and-pruning).
+<details markdown="1">
+<summary>Automatic staging paths, shared <code>/var</code>, and space checks</summary>
+
+- Boot-critical paths that always trigger staging: `boot`, `efi`, `etc/cps`,
+  `etc/crypttab`, `usr/lib/firmware`, `usr/lib/kernel`, `usr/lib/modules`,
+  `usr/lib/systemd/boot`, `usr/lib/systemd/systemd`, and dynamic loaders under
+  `usr/lib/ld-linux*` or `lib64/ld-linux*`.
+- Staging never touches `/var`; the trial's `tmpfiles.d` declarations run when
+  it boots, and its logs remain in `/var` even after a rollback.
+- Before staging, CPS checks Btrfs free space and prunes old environments under
+  your `boot-btrfs` [retention policy](../setups/btrfs.md#retention-and-pruning).
+
+</details>
+
+### Local changes before the reboot
+
+Because a staged trial is a snapshot taken at staging time, any edits you make
+in `/etc` afterward (like changing a password or adding a user) are not in the
+trial yet. When you shut down cleanly with `systemctl reboot`,
+`cps-finalize-trial.service` runs a three-way merge between your running
+`/etc`, the trial's `/etc`, and `/etc` as it looked at staging time.
+
+Edits made only on the running root carry straight over. Account files
+(`passwd`, `group`, `shadow`, `gshadow`, `subuid`, `subgid`) merge record by
+record, and preserved configs edited on both sides keep your local file while
+queuing a
+[pending configuration update](configuration.md#reviewing-configuration-updates).
+
+After booting into the trial, check whether anything was set aside as
+`saved local`:
+
+```sh
+sudo cps config list
+sudo cps config diff /etc/hostname
+```
+
+Copy anything you want to keep, then remove the saved copy. You can inspect the
+shutdown merge log with `journalctl -b -1 -u cps-finalize-trial`.
+
+<details markdown="1">
+<summary>Merge conflicts, local drift, and ungraceful reboots</summary>
+
+- Running-only edits carry over full metadata: contents, mode, owner, extended
+  attributes, symlink target, creation, or removal.
+- In account files, if both sides assigned the same UID or GID to a new
+  account, the file is treated as a conflict.
+- For any other path changed on both sides, CPS keeps the trial's version and
+  saves your running copy under
+  `usr/lib/sysimage/cps/config-updates/etc-merge/` in the trial (one directory
+  per merge). Local edits to non-preserved package files count as
+  [drift](images.md#repair-files-or-restore-vendor-defaults) and are saved the
+  same way, while a removed package file stays removed. `config diff` reads
+  both files inside the image and compares symlinks by target.
+- A crash, power cut, or `reboot --force` skips the shutdown merge. Staging
+  marks the trial as needing the merge, so its health check fails and the
+  machine falls back to your previous root with your `/etc` changes intact.
+- The merge swaps the new `/etc` in atomically. If merging fails, CPS leaves
+  the trial untouched and cancels it so the next boot starts your fallback
+  safely (see [Merging /etc at shutdown](../setups/btrfs.md#merging-etc-at-shutdown)).
+
+</details>
 
 ### Switch to a staged kernel with handover
 
-On an x86-64 server configured for Linux Kexec Handover (KHO) and the
-Live Update Orchestrator (LUO), use the ordinary staged upgrade, then
-request handover during the maintenance window.
+On an x86-64 server configured with Linux Kexec Handover (KHO) and the Live
+Update Orchestrator (LUO), you can kexec directly into a staged upgrade without
+going through firmware:
 
 ```sh
 sudo cps upgrade --stage --yes
 sudo cps boot handover
 ```
 
-Use the default system configuration at `/etc/cps/image.kdl`. The running
-and target kernel need compatible KHO and LUO support and the
-`kho=on liveupdate=on` boot options. Both roots need systemd 261 or newer
-and CPS with the staged handover support. The running systemd must finish
-shutdown itself. CPS rejects an active exitrd shutdown hook. The staged
-entry needs an initramfs. CPS can use a split entry or its single-profile
-UKI. For a UKI, any kernel signature enforced by `kexec_file_load` must
-cover the inner kernel as well. Keep enough KHO scratch memory to load the
-kernel and initramfs.
+Handover still restarts userspace, interrupting ordinary workloads and dropping
+open TCP connections (cooperating services can preserve supported state such as
+a `memfd` using systemd's `FileDescriptorStoreMax=` and
+`FileDescriptorStorePreserve=yes`). When a fix is available as a livepatch, use
+livepatching instead to keep workloads running in place.
 
-CPS tests that the kernel can load the registered artifacts, then selects
-the known-good fallback for the next firmware boot. systemd stops services
-normally. The shutdown finalizer merges `/etc` and loads only the checked
-staged kernel and initramfs. If the merge or the load fails, the fallback
-remains selected. After kexec, `cps-handover-bless.service` promotes the
-staged root only if the image and systemd boot-health checks pass. On
-failed health, a firmware reboot returns to the known-good fallback.
+<details markdown="1">
+<summary>Handover requirements and boot flow</summary>
 
-Userspace restarts. A cooperating service can save supported state such as
-a memfd to systemd's file descriptor store with `FileDescriptorStoreMax=`
-and `FileDescriptorStorePreserve=yes` and recover it on startup. This
-workflow interrupts ordinary workloads and drops established TCP
-connections. For a fix distributed as a livepatch, you can keep running
-workloads in place.
+- Uses `/etc/cps/image.kdl`. Both running and target kernels need compatible
+  KHO and LUO support, with `kho=on` and `liveupdate=on` each appearing once
+  before `--` in both `/proc/cmdline` and the staged entry's options
+  (`cps.handover=` is reserved for CPS).
+- Both roots need systemd 261 or newer and CPS with staged handover support.
+  Running systemd must finish shutdown itself: CPS rejects an active `exitrd`
+  hook or an already-loaded kexec image (`/sys/kernel/kexec_loaded` non-zero).
+- The staged entry must have an initramfs (split entry or single-profile UKI;
+  UKIs with `.ucode`, `.dtb`, or `.dtbauto` sections are rejected, and any
+  `kexec_file_load` signature must cover the inner kernel too). Reserve enough
+  KHO scratch memory to load both.
+- CPS checks that the kernel can load the staged artifacts, disarms the trial
+  for firmware boot (leaving the fallback selected, re-arming if starting
+  `kexec.target` fails), and locks out other CPS commands while
+  `/run/cps/staged-handover` exists. At shutdown, the finalizer merges `/etc`
+  and loads the checked artifacts. After kexec, `cps-handover-bless.service`
+  (enabled by default) runs `cps boot bless` to promote the root and run
+  retention pruning if health checks pass; otherwise a firmware reboot returns
+  to the fallback.
+
+</details>
 
 ### Apply a livepatch
 
-Get a livepatch package for the GNU build ID shown by `cps kernel
-livepatch status`. Install it from a trusted CPS publisher, then activate
-it on the running kernel.
+When a kernel fix ships as a livepatch package, you can patch the running
+kernel without rebooting or restarting services. Check your running kernel's
+GNU build ID, install the matching package, activate it, and verify:
 
 ```sh
 cps kernel livepatch status
@@ -319,129 +384,72 @@ sudo cps kernel livepatch apply-package livepatch/server-2026-01
 cps kernel livepatch status
 ```
 
-CPS reads the target build ID and module digest from the installed package
-manifest and checks the on-disk module. Linux must trust the publisher's
-module signing certificate and enforce signatures with
-`CONFIG_MODULE_SIG_FORCE=y` or `module.sig_enforce=1`. Install and
-activation are separate operations. After a reboot, apply the patch
-again if the running build still needs it. Use `sudo cps kernel livepatch
-disable MODULE` to reverse an active patch and wait for the transition
-before removing the module. If an operation times out, check status for
-an ongoing kernel transition before retrying.
+CPS checks the target build ID, module digest, and catalog admission before
+loading the module. Installing and activating are separate steps, so after a
+reboot you must activate the patch again if the running kernel still needs it.
+To undo an active patch, run `sudo cps kernel livepatch disable MODULE` and
+wait for the transition before removing the module.
 
-### Local changes before the reboot
+<details markdown="1">
+<summary>Livepatch requirements, timeouts, and standalone testing</summary>
 
-The trial starts as a snapshot of the running root, so it does not see
-changes to `/etc` made after staging, such as a new password or user.
-When the system shuts down cleanly, for example with `systemctl reboot`,
-`cps-finalize-trial.service` runs `cps boot finalize-trial`. It compares
-the running `/etc` and the trial's `/etc` with `/etc` as it was at staging,
-and carries each local change into the trial:
+- `apply-package` takes a bare package name (no `@VERSION` or `cps://`) and
+  requires a clean image with no pending transaction.
+- The running kernel must trust the publisher's module signing certificate and
+  enforce module signatures (`CONFIG_MODULE_SIG_FORCE=y` or
+  `module.sig_enforce=1`).
+- `apply-package` and `disable` accept `--timeout SECONDS` (default `30`), and
+  `status` accepts `--json`. If a command times out, check `status` for an
+  ongoing kernel transition before retrying.
+- For standalone testing outside a package, run
+  `cps kernel livepatch apply MODULE --sha256 DIGEST --kernel-build-id ID [--timeout SECONDS]`.
+  Publishers build livepatch packages with
+  [`cps kernel livepatch build`](../publisher/publishing.md#build-and-publish-a-kernel-livepatch).
 
-- A path that the trial left as it was takes the running version: contents,
-  mode, owner, extended attributes, symlink target, creation, or removal.
-- `passwd`, `group`, `shadow`, `gshadow`, `subuid`, and `subgid` merge record
-  by record when both sides changed different entries, so a user added
-  locally and a system user added by the upgrade both stay. If both sides
-  gave a new account the same UID or GID, the file is a conflict instead.
-- A preserved file that both sides changed keeps the local edit, and the
-  upgrade's version waits as a
-  [pending configuration update](configuration.md#reviewing-configuration-updates),
-  as if you had edited it before staging.
-- Otherwise a path that both sides changed keeps the trial's version, and the
-  running version is saved below `usr/lib/sysimage/cps/config-updates/etc-merge/`
-  in the trial, in one directory per merge, so a later merge into the same
-  trial keeps what an earlier one saved. A local change to a package file that is not preserved is
-  [drift](images.md#repair-files-or-restore-vendor-defaults), so it is saved
-  the same way, and a removed package file stays.
-
-After booting the trial, review what the merge kept aside:
-
-```sh
-sudo cps config list
-sudo cps config diff /etc/hostname
-```
-
-`config list` shows saved running versions as `saved local`, and
-`config diff` compares the current file with the newest saved one. Both are
-read inside the image, and a symbolic link is compared by its target rather
-than followed, so the diff never shows a file from outside the image. Copy what you
-need, then delete the saved copy. `journalctl -b -1 -u cps-finalize-trial`
-shows the merge report of the previous shutdown.
-
-A crash, power loss, or `reboot --force` skips the merge, and the trial boots
-with `/etc` as it was at staging. Staging records that the trial needs the
-merge, so its health check then fails: systemd-boot does not bless it,
-falls back to the previous environment once the trial's attempts are used,
-and that environment still has your changes. Stage the change again from
-there. The merge builds the new `/etc` beside the
-trial's and swaps them in one rename, so an interruption leaves the trial
-with either `/etc`. If the merge fails, CPS leaves the trial's `/etc` as it
-was and cancels the trial, so the next boot starts the fallback with all of
-your changes. Stage the change again once the cause is fixed. See
-[Merging /etc at shutdown](../setups/btrfs.md#merging-etc-at-shutdown).
+</details>
 
 ## Recover an interrupted change
 
-If a live change stops before it commits, because of a crash, a power loss,
-or a failed trigger or service job, `cps status` reports it:
+If a live update stops before committing — because of a power cut, crash, or a
+failing trigger or service — `cps status` tells you what is pending:
 
 ```text
 Transaction 2fbac149… is incomplete. Run cps resume, or cps abort to undo it.
 ```
 
-Other package commands refuse to run until you finish the transaction one
-way or the other. The [recovery table](images.md#choose-a-recovery-command)
-lists every case. In short:
+Other package commands pause until you finish or undo the pending transaction.
+Normally, fix whatever caused the failure (for example, a service configuration
+error) and finish the update with `sudo cps resume`. If `resume` reports that
+managed files on disk differ, pass `sudo cps resume --repair` to restore them
+from verified staged payloads while keeping your local edits to preserved
+configuration.
 
-```sh
-sudo cps resume
-sudo cps resume --repair
-sudo cps abort
-sudo cps abort --fetch
-```
+If you would rather undo the change and return to the committed revision, run
+`sudo cps abort` (add `--fetch` if CPS reports it needs to download original
+payloads from a mirror). Run it without `--root`, since CPS will not abort a
+live transaction as an offline image. Once an abort starts, the transaction can
+only move backward; if an abort itself is interrupted, simply run
+`sudo cps abort` again (`cps resume` also finishes an abort, without fetching).
+See the [recovery table](images.md#choose-a-recovery-command) and
+[Abort a transaction](images.md#abort-a-transaction) for every case.
 
-- `cps resume` completes the transaction using the files saved in its
-  journal. Correct the reported problem first, for example a service that
-  fails to start, and resume again if a systemd job still fails.
-- `cps resume --repair` also restores damaged paths in the pending package
-  state from verified staged or cached payloads, including during the
-  file-writing phase. Use it when resume reports that managed files differ.
-  It keeps local edits to preserved configuration.
-- `cps abort` undoes the change and keeps the committed package
-  revision. Use it when you cannot fix the cause or no longer want the
-  change. Run it without `--root`: CPS refuses to abort a live transaction
-  as an inactive image, and the reverse.
-- Add `--fetch` when abort lists payloads it cannot find. It downloads them
-  from each publisher's mirror.
+<details markdown="1">
+<summary>How a live abort restores services</summary>
 
-On the running system, abort writes every journaled path back, then
-restores services:
+After rolling back every journaled path on disk, `cps abort` stops active
+services whose units it is removing (before deleting their files), runs the
+triggers needed by the restored files so caches and initramfs match the
+committed packages, reloads systemd and restarts affected running services, and
+starts again any service that the interrupted transaction had stopped when
+removing its unit.
 
-- It stops active services whose units it removes, before it removes their
-  files.
-- It runs the triggers that the restored files need, so generated caches
-  and a generated initramfs match the committed packages.
-- It reloads systemd and restarts the affected services that were running,
-  including those that the triggers reload or restart.
-- It starts again each service that the transaction stopped because it
-  removed its unit. The transaction journals those services before it stops
-  them, so an abort after any interruption knows them.
-
-Once an abort starts, the transaction only goes back. `cps status` reports
-`Transaction … is being aborted. Run cps abort.` Run that
-command again to finish an interrupted or failed abort; `cps resume` also
-finishes it, without fetching. See
-[Abort a transaction](images.md#abort-a-transaction) for how abort restores
-files and what it cannot undo.
+</details>
 
 ## Follow a saved plan
 
-Pass `--save-plan PATH` to a system package command to record the exact plan
-it displays. This also works with `--dry-run`. The plan records how it runs:
-live on the running root, staged in a trial boot environment (with `--stage`,
-or when the change needs a reboot), or as a recovery root. Review it, then
-run it later the same way:
+If you want to review an exact upgrade ahead of time, download its files early,
+and apply it later during a maintenance window, save the plan with
+`--save-plan`:
 
 ```sh
 sudo cps upgrade --dry-run --save-plan upgrade.json
@@ -449,33 +457,33 @@ sudo cps fetch upgrade.json
 sudo cps apply upgrade.json
 ```
 
-`cps apply` without `--root` refuses a plan that is no longer current, such
-as one made before another change to the running system, and a live plan
-that now needs a reboot, for example after `stage-packages` changed. Plan the
-change again in either case. `cps apply --dry-run PLAN` checks the cached
-payloads without applying. A plan saved for an image that `--root` names runs
-only with `--root`, and a plan saved on the running system only without it.
+The plan records whether it runs live, as a staged trial, or as a recovery
+root, so `cps apply` carries out the exact transaction you reviewed. You can
+pre-check cached payloads with `cps apply --dry-run upgrade.json` and inspect a
+plan's state at any point with `cps status --plan upgrade.json`.
 
-Use
-`cps status --plan PATH` to follow it, and add `--json` for a report that
-scripts can read. The report includes the plan's SHA-256, its phase, the
-revision, and the boot environment when applicable. The JSON report spells
-phases in snake case, such as `prepared_for_boot`. Add `--validate` to check cached payloads for a plan that has
-not been applied yet. `payload_validated` describes the check made during
-that invocation. CPS rechecks the payloads at apply time.
+<details markdown="1">
+<summary>Saved-plan safety checks and status phases</summary>
 
-A live change reports the [transaction phases](images.md#recover-an-interrupted-transaction)
-and `applied` once committed. A staged change reports `prepared_for_boot`,
-`staged_for_boot`, `trial_boot`, or `booted_known_good`. A registered
-result outside the running and selected roots reports
-`inactive_boot_environment`. The boot phases refer to the plan that created
-that environment. A later live change reports its own transaction phase.
+- `cps apply` without `--root` refuses a stale plan (made before another change
+  to `/`) or a live plan that now requires a reboot (for instance after
+  `stage-packages` changed). Running-system plans only run without `--root`,
+  and `--root` plans only run with `--root`.
+- `cps status --plan PATH` prints the plan's SHA-256, phase, revision, and boot
+  environment when applicable. Pass `--json` for scripts (snake_case phases
+  like `prepared_for_boot`), and `--validate` to verify cached payloads before
+  apply (`payload_validated`).
+- Live plans report the
+  [transaction phases](images.md#recover-an-interrupted-transaction) and
+  `applied`. Staged plans report `prepared_for_boot`, `staged_for_boot`,
+  `trial_boot`, `booted_known_good`, or `inactive_boot_environment`.
 
-The same commands take `--root` to change an
-[inactive image](images.md), where `cps fetch --root` and `cps apply --root`
-complete a saved plan. `cps boot` manages boot environments.
+</details>
 
 ## Repair, restore defaults, and verify
+
+Check your system offline against its signed manifests, restore damaged package
+files, or reset an edited config file back to its packaged default:
 
 ```sh
 sudo cps verify --quick
@@ -484,21 +492,67 @@ sudo cps repair --dry-run
 sudo cps revert /etc/example.conf
 ```
 
-`cps verify --quick` checks the running system against its
-recorded file fingerprints, as the boot health unit does. Without `--quick`
-it hashes every managed file. See
-[Verify an image](images.md#verify-an-image-and-locate-its-state).
+`cps verify --quick` checks recorded file fingerprints and the shutdown `/etc`
+merge marker (just as the boot health unit does). Omit `--quick` to rehash
+every managed file on disk. Both forms accept `--json` and exit with status `3`
+when problems are found (see
+[Verify an image](images.md#verify-an-image-and-locate-its-state) and
+[exit statuses](../reference/exit-status.md)).
 
-Use `cps repair --dry-run` to preview restoration of damaged managed files.
-Pass package names to narrow the repair or use `--path /usr/bin/example`
-to select specific paths. `cps revert /etc/example.conf` restores the
-installed package's default configuration and clears the pending vendor
-proposal for that file. Both commands use the installed manifests and exact
-payload digests. Use `cps resume` if a live repair is interrupted.
+`cps repair` restores damaged managed files using the installed manifests and
+exact payload digests (narrow it with package names or `--path /usr/bin/example`,
+and use `sudo cps resume` if interrupted). `cps revert /etc/example.conf`
+restores that configuration file to the installed package's default and clears
+any pending vendor proposal for it.
 
-Use `cps repair --stage` to build and verify a recovery root from the
-running root. CPS also takes this route for a repair or revert that touches
-boot-sensitive files. The command prints the prepared root's path and leaves
-boot selection alone. During trial activation CPS verifies the staged
-root's recorded parent as the fallback. If the parent is damaged, the
-prepared root is available for offline recovery.
+<details markdown="1">
+<summary>Staged recovery repairs (<code>cps repair --stage</code>)</summary>
+
+`cps repair --stage` builds and verifies a separate recovery root from `/` and
+prints its path without changing boot selection. CPS takes this path
+automatically whenever a repair or revert touches boot-sensitive files. During
+trial activation, CPS verifies the staged root's parent as fallback; if the
+parent is damaged, the prepared root remains available for offline recovery.
+
+</details>
+
+## Install a package's build dependencies
+
+If you want to compile or hack on a published package locally, you can install
+the build dependencies from its recipe without installing the package itself or
+running its build script:
+
+```sh
+sudo cps install --build-deps apps/htop
+sudo cps install --build-deps --dry-run cps://canopa/apps/htop@1.0.0-0
+cps install --root build-image --build-deps --yes apps/htop apps/other
+```
+
+CPS finds the newest available version of each named package (or the exact
+version you specify), checks the publisher's
+[archived build inputs](../publisher/rebuilds.md#archive-build-inputs) and
+build attestation, and installs the union of the recipes' `toolchain` requests
+as explicit packages (with transitive dependencies marked automatic).
+
+<details markdown="1">
+<summary>Rules for <code>--build-deps</code> vs. reproducing a historical build</summary>
+
+- Publisher selection follows your publisher order and sticky publishers; any
+  output of a multi-package recipe resolves to the same recipe. Missing or
+  invalid build evidence stops the transaction, and configured builder trust
+  policies apply.
+- It leaves out each recipe's
+  [build environment](../maintainer/builds.md#the-build-environment), which
+  sets up the build sandbox rather than providing a tool.
+- Any [bootstrap request](../maintainer/builds.md#bootstrap-requests) not
+  offered by a configured catalog is skipped, matching the build itself.
+- Confirmation, `--no-recommends`, `--stage`, `--dry-run`, and `--save-plan`
+  all work normally. `--build-deps` cannot be combined with `--exact`,
+  `--profile`, `--lock`, or `--git`.
+- `--build-deps` installs against your system's current catalogs, release
+  profile, freezes, facets, and publisher policies — it does not recreate the
+  original historical build environment. For an exact reproduction, use
+  [`cps develop`](../maintainer/builds.md#debugging-a-recipe-in-its-build-environment)
+  with the archived recipe and a toolchain configuration.
+
+</details>

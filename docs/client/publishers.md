@@ -2,113 +2,63 @@
 
 [Documentation](../README.md) · [Clients](README.md)
 
-A publisher signs the catalog of packages that an image installs. The image
-trusts each publisher through a pinned [trust root](#pinned-trust-roots) and
-searches its publishers in a fixed order.
+Every package CPS installs comes from a **publisher** that signs its catalog.
+Your system already trusts its base distribution publisher; use this guide when
+you want to add a third-party HTTPS mirror, prefer a closer mirror, handle an
+outage policy, or configure multiple publishers on an image.
 
 ## On this page
 
-- [Publisher order](#publisher-order)
-- [Add, reorder, and remove publishers](#add-reorder-and-remove-publishers)
 - [Add a publisher from an HTTPS mirror](#add-a-publisher-from-an-https-mirror)
+  - [Unattended and pre-pinned provisioning](#unattended-and-pre-pinned-provisioning)
+- [Add, reorder, and remove publishers](#add-reorder-and-remove-publishers)
 - [Mirror lists](#mirror-lists)
   - [Rank mirrors](#rank-mirrors)
+- [Refresh policy for mirror publishers](#refresh-policy-for-mirror-publishers)
+- [Publisher order](#publisher-order)
 - [Move publisher repositories](#move-publisher-repositories)
 - [Pinned trust roots](#pinned-trust-roots)
-- [Refresh policy for mirror publishers](#refresh-policy-for-mirror-publishers)
+  - [Rotation and revocation](#rotation-and-revocation)
+  - [Recovery after a key compromise](#recovery-after-a-key-compromise)
+  - [Expiry](#expiry)
 - [Require build evidence](#require-build-evidence)
-
-## Publisher order
-
-An image configuration can declare multiple publisher blocks in search order.
-Give each publisher its own repository or synchronized cache and pinned trust
-root.
-
-```kdl
-schema-version 1 kind="image-config"
-publisher "canopa" {
-    repository "/var/lib/cps/canopa"
-    trust-root "/etc/cps/keys/canopa.trust.json"
-}
-publisher "extras" {
-    repository "/var/lib/cps/extras"
-    trust-root "/etc/cps/keys/extras.trust.json"
-}
-```
-
-By default, for a new package, the solver considers versions from the first
-publisher that offers the package name. An installed package stays with its original
-publisher. Each plan that resolves packages pins a signed catalog per publisher,
-and apply checks the same catalog set and stages the selected payloads before
-changing the image. [IPS publisher search order and stickiness](https://docs.oracle.com/cd/E53394_01/html/E54739/gijmo.html)
-
-`list --available` shows the newest version from the selected publisher for each
-name. Use `list --available --all-versions` to see every publisher's catalog
-entries, or a full package ID with `info --available` to inspect a particular one.
-
-`install` and `install --exact` accept the
-[package selectors](queries.md#package-selectors-and-versions): names,
-`NAME@VERSION`, `cps://PUBLISHER/NAME`, and full package IDs. A
-publisher-qualified request can select a lower-priority publisher for a new
-package. To change the publisher of an installed package, remove the package
-first. An exact version can select an older version from the package's own
-publisher when the resulting image satisfies all dependencies. A version on
-its own keeps normal publisher order.
-
-## Add, reorder, and remove publishers
-
-```sh
-cps publisher list --root image
-cps publisher add --root image --repo /var/lib/cps/extras --trust-root extras.trust.json extras
-cps publisher prefer --root image extras
-cps publisher remove --root image extras
-```
-
-`publisher add` verifies the signed catalog with the trust root before
-appending the publisher. `publisher prefer` moves it to the front of its
-group. `publisher remove` requires that no installed package comes from that
-publisher and at least one publisher remains. These changes invalidate
-outstanding plans for the image and preserve its boot environment identity.
-They are local to the named image root. Without `--root`, every `publisher`
-command acts on the running system at `/`.
-
-On an image that follows a signed release profile, the profile fixes its
-publishers and their order. Local publishers come after the signed ones, and
-`prefer` and `remove` act only within that group; see
-[profile images](profiles.md#add-local-publishers-to-a-profile-image).
 
 ## Add a publisher from an HTTPS mirror
 
-On a running system, add a publisher from its mirror URL. CPS verifies the
-mirror's TUF metadata with the preinstalled TUF root at
-`/etc/cps/tuf-root.json`, then fetches the publisher name and its newest
-trust root as authenticated targets.
+On a running system, register a new publisher straight from its mirror URL (the
+URL must serve `metadata/` and `targets/` beneath it):
 
 ```sh
 sudo cps publisher add https://packages.example.org/extras/
 sudo cps install cps://extras/apps/editor
 ```
 
-CPS displays the mirror, the TUF root's SHA-256, and the trust root's
-version, expiry, and the SHA-256 fingerprints of its root and catalog keys,
-and asks `Trust this publisher? [y/N]`. After confirmation, CPS checks the
-catalog signatures and pins that trust root for later refreshes. Provision
-the TUF root through a trusted channel, such as the signed installer. Use
-`--tuf-root PATH` to select another locally trusted root.
+CPS verifies the mirror's TUF metadata against `/etc/cps/tuf-root.json` (pass
+`--tuf-root PATH` to use another locally trusted root), fetches the publisher
+name and newest trust root, and prints the mirror URL, TUF root SHA-256, and
+trust root version, expiry, and key fingerprints before asking
+`Trust this publisher? [y/N]`. Once you confirm, CPS checks the catalog
+signatures, pins that trust root, and registers the mirror so `cps upgrade`
+keeps it fresh.
 
-To provision without trusting the first response, pass the root key
-fingerprints that the publisher announced through another channel. CPS then
-requires the fetched trust root to name exactly those root keys and does not
-ask. This also works without a terminal.
+By default, mirror caches live under `repositories/NAME` inside your configured
+Btrfs environments directory so they persist across boots. Pass `--cache PATH`
+to use another location (required when adding a mirror publisher to an offline
+image with `--root`), and `--build-trust POLICY` to
+[require build evidence](#require-build-evidence) from the start.
+
+### Unattended and pre-pinned provisioning
+
+In scripts or automated provisioning, skip the interactive prompt by passing
+the publisher's expected root key fingerprints (from an independent channel;
+repeat `--expect-root-key` for every root key so CPS requires an exact match):
 
 ```sh
 sudo cps publisher add https://packages.example.org/extras/ \
     --expect-root-key 3f2a…e91c
 ```
 
-Repeat `--expect-root-key` for each root key. For independently provisioned
-trust, supply the TUF root metadata and the publisher's trust root file
-explicitly.
+Or supply both trust files explicitly:
 
 ```sh
 sudo cps publisher add extras --url https://packages.example.org/extras/ \
@@ -116,29 +66,51 @@ sudo cps publisher add extras --url https://packages.example.org/extras/ \
     --trust-root /etc/cps/keys/extras.trust.json
 ```
 
-The URL must serve `metadata/` and `targets/` beneath it. CPS verifies
-and registers the mirror in one command, and `upgrade` refreshes it
-automatically under its [refresh policy](#refresh-policy-for-mirror-publishers).
-The default cache lives in `repositories/NAME` under the configured Btrfs
-environments directory, so it is available across boots. Use `--cache PATH`
-for a different location, which is required when adding to an offline image
-with `--root`. Add `--build-trust POLICY` to
-[require build evidence](#require-build-evidence) from the start.
+## Add, reorder, and remove publishers
+
+Inspect configured publishers, change their priority, or remove one you no
+longer use (add `--root DIR` for an inactive image instead of `/`):
+
+```sh
+cps publisher list
+sudo cps publisher prefer extras
+sudo cps publisher remove extras
+```
+
+To add a local repository directory instead of an HTTPS mirror, pass `--repo`
+and `--trust-root`:
+
+```sh
+cps publisher add --root image --repo /var/lib/cps/extras \
+    --trust-root extras.trust.json extras
+```
+
+`publisher list` prints publishers in search order (pass `--json` for scripts).
+`add` verifies the signed catalog against `--trust-root` before appending the
+publisher, `prefer` moves a publisher to the front of its group, and `remove`
+succeeds once no installed packages remain from that publisher (at least one
+publisher must remain). Changes stay local to that root, invalidate saved plans
+for it, and preserve its boot environment identity.
+
+On a machine following a signed release profile, the profile locks the signed
+publishers and their order; local publishers always sit after them, and
+`prefer` and `remove` only affect local publishers (see
+[Add local publishers to a profile image](profiles.md#add-local-publishers-to-a-profile-image)).
 
 ## Mirror lists
 
-A publisher can be fetched from several mirrors. Every mirror serves the
-same signed repository and CPS verifies everything it downloads, so a mirror
-is only a transport: the publisher's identity comes from its TUF root and
-trust root, never from a URL. CPS combines three sources, in this order:
+Because CPS verifies every downloaded file against the publisher's TUF root and
+trust root, mirrors are purely a transport — failing over from one mirror to
+another is always safe. CPS combines candidates from three places, in order:
 
-1. **Your local list**, `/etc/cps/mirrors/NAME.kdl`. Its mirrors are always
-   tried first, in file order. Use it for a LAN cache, or to exclude a
-   mirror or ignore the publisher's list.
-2. **The configured source**: the URL the publisher was added from, or the
-   `mirror` entry of the [image configuration](mirrors.md#synchronizing-a-signed-profile).
-3. **The publisher's signed list** of public mirrors, which CPS caches from
-   each verified sync. Mirrors cannot change it.
+1. Your local list at `/etc/cps/mirrors/NAME.kdl` (always tried first, in file
+   order).
+2. The configured source (the URL you added, or the `mirror` entry in
+   [image configuration](mirrors.md#synchronizing-a-signed-profile)).
+3. The publisher's signed mirror list, cached automatically on each sync.
+
+To prefer a LAN cache, exclude a slow host, or favor a geographic region, write
+`/etc/cps/mirrors/NAME.kdl` (named after the publisher):
 
 ```kdl
 schema-version 1 kind="mirror-list"
@@ -152,44 +124,34 @@ region "eu"
 signed-mirrors #true
 ```
 
-The file's name is the publisher's name. Each mirror is a base URL that
-holds `metadata/` and `targets/`. For an offline image the list lives at
-`IMAGE/etc/cps/mirrors/NAME.kdl`, wherever the image's configuration file
-is. Only `cps repo sync-profile` without `--image` reads `mirrors/NAME.kdl`
-beside the configuration file. Changes apply to the next operation. Nothing
-needs to be re-added.
+Changes take effect on the next operation with nothing to re-add. For an
+offline image, place the file at `IMAGE/etc/cps/mirrors/NAME.kdl` (only
+`cps repo sync-profile` without `--image` reads `mirrors/NAME.kdl` beside the
+config file).
 
-Each operation, such as a refresh, a sync, or a payload fetch, tries the
-mirrors in order until one completes, up to five mirrors, so only the first
-five candidates matter. Any failure caused
-by what a mirror served moves on to the next one: an outage, a timeout, a
-missing file, and also a signature, digest, expiry, or rollback failure. A
-current catalog signed under an expired trust root counts as an expiry: a
-replica that lags its origin can still serve it after the publisher signed a
-new trust root. Trying another mirror is always safe, because each one is verified the same
-way. A mirror that is behind the newest release CPS has seen fails as a
-rollback, so a stale mirror never takes a client back. Each mirror gets its
-own transfer deadline, so a stalled mirror leaves time for the next one.
-When every mirror fails, CPS reports the most serious failure. A
-verification failure is reported before an expiry, and an expiry before an
-outage. A mirror that is merely behind counts as an outage when another
-mirror failed for a different reason, since replicas lag their origin
-between syncs. When every mirror serves older metadata, that is a rollback. The
-reported failure also decides whether the
-[refresh policy](#refresh-policy-for-mirror-publishers) may defer.
+<details markdown="1">
+<summary>How mirror failover and failure classes work</summary>
+
+- Each refresh, sync, or payload fetch tries up to **five** candidate mirrors
+  in order, giving each its own transfer deadline so one stalled mirror never
+  blocks the next.
+- CPS moves to the next candidate on an outage, timeout, missing file, or a
+  signature, digest, expiry, or rollback failure. A current catalog signed
+  under an expired trust root counts as an expiry (a lagging replica can serve
+  one briefly after a rotation), and a mirror behind the newest release CPS
+  has seen fails as a rollback.
+- If **every** mirror fails, CPS reports the most serious class:
+  **verification failure** before **expiry**, and **expiry** before **outage**.
+  A lagging mirror counts as an outage when another mirror failed for another
+  reason, while every mirror serving older metadata reports a rollback. That
+  class determines whether a
+  [refresh policy](#refresh-policy-for-mirror-publishers) may defer.
+
+</details>
 
 ### Rank mirrors
 
-`cps publisher mirror rank` fetches each candidate's signed
-`metadata/timestamp.json` and verifies it against the publisher's trusted
-TUF root. Mirrors that serve the newest valid timestamp come first, fastest
-first. Mirrors that are behind, expired, unverifiable, or unreachable go
-last. Signatures make freshness impossible to fake, so no central status
-service is needed. Like a sync, ranking follows the root history each
-mirror publishes, so mirrors already signing with the publisher's rotated
-keys rank current. Your local list's mirrors stay first whatever their rank.
-A publisher that cannot be ranked, such as one never synced, keeps its
-previous order. The others are still ranked, and the command then fails.
+Test freshness and latency across all candidate mirrors for your publishers:
 
 ```sh
 sudo cps publisher mirror rank
@@ -204,157 +166,185 @@ Publisher canopa (ranked 0 hours ago)
   4. https://slow.example.org/canopa/ [configured] unreachable: …
 ```
 
-Ranking contacts every candidate, which tells each mirror that this host
-uses the publisher. It runs only when you ask, or weekly once you enable
-the timer:
+CPS fetches each mirror's signed `metadata/timestamp.json` and verifies it
+against the publisher's TUF root (following rotated root histories). Current
+mirrors rank first, fastest first; behind, expired, unverifiable, or
+unreachable mirrors go last, while your local list always stays at the top. If
+one publisher cannot be ranked (such as one never synced), it keeps its old
+order, the rest are still ranked, and the command exits with status `1`. Both
+commands accept `--json`.
+
+Because ranking contacts every candidate mirror, it runs only when you invoke
+it unless you opt in to the weekly timer:
 
 ```sh
 sudo systemctl enable --now cps-mirror-rank.timer
 ```
 
-Pass `--json` to either command for machine-readable output.
+## Refresh policy for mirror publishers
+
+By default, `cps upgrade` and `cps upgrade --check` fail if any mirror-URL
+publisher cannot be refreshed, so you never silently fall behind. If you add an
+optional third-party publisher and don't want a temporary outage on its mirror
+to block base system updates, add a `refresh-policy` line to
+`/etc/cps/image.kdl`:
+
+```kdl
+refresh-policy "extras" on-unavailable="defer" max-staleness-hours=72
+```
+
+Check each publisher's refresh age and policy with `cps status` or
+`cps upgrade --check`:
+
+```text
+Publisher extras: refreshed 5 hours ago, metadata expires 2026-11-11T00:00:00Z, trust root expires 2027-06-01T00:00:00Z, fail when unavailable
+```
+
+<details markdown="1">
+<summary>Refresh policy rules and <code>publisher_freshness</code> JSON fields</summary>
+
+- `on-unavailable="defer"` skips the publisher (keeping its installed packages
+  at their current versions) on unreachable/slow mirrors, expired metadata, or
+  an expired mirror trust root, as long as the last successful refresh is
+  within `max-staleness-hours` (`1` to `8784`). Beyond that age, or with no
+  prior refresh recorded, the upgrade fails. `on-unavailable="fail"` states
+  the strict default explicitly.
+- Tampering never defers: invalid signatures, rollbacks, digest or size
+  mismatches, and CPS catalog check failures always stop the update.
+- Policies apply only to optional URL-added publishers, never to core
+  publishers declared in `image.kdl` or a signed release profile.
+- A deferred publisher stays usable until the earlier of `max-staleness-hours`
+  after its last refresh and the expiry of its cached catalog's trust root;
+  beyond that limit, the status line ends with `(stale beyond policy)`.
+- In `upgrade --check --json`, each `publisher_freshness` entry includes
+  `last_refreshed` (Unix seconds), `age_seconds`, `metadata_expires`,
+  `trust_root_expires`, `defer_unavailable_hours`, and `beyond_policy`.
+
+</details>
+
+## Publisher order
+
+When provisioning an image with `image.kdl`, list `publisher` blocks in the
+search order you want CPS to follow:
+
+```kdl
+schema-version 1 kind="image-config"
+publisher "canopa" {
+    repository "/var/lib/cps/canopa"
+    trust-root "/etc/cps/keys/canopa.trust.json"
+}
+publisher "extras" {
+    repository "/var/lib/cps/extras"
+    trust-root "/etc/cps/keys/extras.trust.json"
+}
+```
+
+Following
+[IPS publisher search order and stickiness](https://docs.oracle.com/cd/E53394_01/html/E54739/gijmo.html),
+the solver selects the first publisher that offers a newly requested package,
+and once installed, that package sticks to its original publisher (remove it
+first to switch publishers). Use `cps list --available --all-versions` to see
+every publisher's offerings, or qualify a new install with
+`cps://extras/apps/editor` (see
+[package selectors](queries.md#package-selectors-and-versions)). Every plan
+pins one signed catalog per publisher and verifies the exact same set at apply
+time.
 
 ## Move publisher repositories
 
-Use `publisher set-repository` to move configured publishers to replacement
-local repositories or caches. Supply multiple `--repo` arguments to move
-the paths together in one transaction.
+If you relocate local repositories or mirror caches to new directories on disk,
+update them together in one atomic transaction (repeat `--repo` to move several
+at once):
 
 ```sh
 cps publisher set-repository --root image \
     --repo canopa=/srv/cps/canopa --repo extras=/srv/cps/extras
 ```
 
-CPS verifies the replacement catalogs with the pinned trust roots and
-checks them against the image's catalog checkpoints. Signed profiles validate
-their primary catalog and every pinned companion together. An index-only cache works once
-it contains the required signed catalogs. Package payloads are fetched during
-the next change that needs them. Relocation invalidates outstanding plans
-and preserves the installed packages, boot identity, and applied checkpoints.
-Use the new paths in the KDL configuration used for subsequent mirror syncs.
+CPS verifies the replacement catalogs against your pinned trust roots and
+catalog checkpoints (for signed profiles, validating the primary catalog and
+every pinned companion together). Index-only caches work as long as they hold
+the required catalogs; payloads download on demand. Relocation invalidates
+outstanding saved plans while preserving installed packages, boot identity, and
+checkpoints. Update the paths in your KDL config for future syncs as well.
 
 ## Pinned trust roots
 
-A publisher's [trust root](../publisher/publishing.md#publisher-trust-root)
-names its offline root keys and online catalog keys, each with a signature
-threshold, and an expiry. The publisher signs a new version of it for every
-key change. Each catalog carries the newest 16 versions of the publisher's
-trust root history, ending with the version it is signed under.
+Each publisher's [trust root](../publisher/publishing.md#publisher-trust-root)
+lists its offline root keys, online catalog keys, signature thresholds, and
+expiry date. Whenever keys change, the publisher signs a new version, and every
+catalog carries the newest **16** versions ending with the one that signed it.
 
-`trust-root` in the image configuration, or `--trust-root`, names a file
-holding one version. The image pins that version when you create the image
-or add the publisher. Any version works, so provision the newest one you
-have, and inspect it first:
+Inspect a trust root file before pinning it with `trust-root` or `--trust-root`:
 
 ```sh
 cps repo trust show extras.trust.json
 ```
 
-CPS accepts a catalog only if the versions it carries agree with the pinned
-ones and continue them without a gap, each later version is signed by the
-root keys of the previous version and of the new one, and exactly the
-catalog threshold of the newest version's catalog keys sign the catalog. A
-pin more than 16 versions behind the catalog cannot verify it; pin a newer
-version of the trust root.
+CPS pins that version when you create an image or add a publisher, and only
+accepts catalogs whose history continues from your pin without a gap, with each
+step signed by both old and new root keys and the catalog signed by the newest
+catalog threshold. If a pin falls more than 16 versions behind the catalog,
+provision a newer trust root version.
 
 ### Rotation and revocation
 
-Key rotation needs nothing from you. When the publisher rotates or revokes a
-key, the next catalog carries the new trust root version, and CPS verifies it
-from your pinned version. When the image applies that catalog, its pin
-advances to the new version in the same transaction, so every later current
-catalog must be signed under that version or a later one. CPS rejects as a
-rollback a catalog signed under an older version, such as one signed with a
-key that a later version revoked, even when it comes from a new cache or
-mirror. The
-[catalog checkpoints](mirrors.md#catalog-checkpoints-and-archived-signatures)
-also reject older catalog sequences.
+Routine key rotation requires no action on your part. The next catalog carries
+the new trust root version, CPS verifies the chain from your pin, and applying
+that catalog advances your pin automatically. Any catalog signed under an older
+version (including with a revoked key) is rejected as a rollback, alongside the
+image's [catalog checkpoints](mirrors.md#catalog-checkpoints-and-archived-signatures).
 
-Historical catalogs that a saved plan, lock, or signed profile pins exactly
-still verify against their own history, even if a key in it was later
-revoked: they were valid when signed, and they cannot replace a newer
-current catalog. A pinned version that is later than a catalog's history
-cannot verify that catalog, and CPS reports that the catalog is signed under
-an older trust root version than the pinned one. Pin the oldest version
-whose catalogs you still need, such as the catalog of an image lock.
+<details markdown="1">
+<summary>Historical catalogs in saved plans, locks, and profiles</summary>
+
+Historical catalogs pinned explicitly by a saved plan, image lock, or signed
+profile still verify against their own history even if a key was later revoked,
+since they were valid when signed and cannot replace a newer current catalog.
+Because a pin *newer* than a historical catalog cannot verify it, pin the
+oldest trust root version whose catalogs you still need when replaying an image
+lock.
+
+</details>
 
 ### Recovery after a key compromise
 
-When a catalog key is compromised, the publisher signs a trust root version
-without it and re-signs its current catalog with a new catalog key. Once
-your image applies that catalog, CPS rejects every catalog signed under the
-compromised version. Until it refreshes, an image can still accept a catalog
-that the attacker signed. Mirror freshness, which the attacker would also
-need to defeat, and the trust root expiry bound that window, so refresh
-promptly after the publisher announces a compromise. Provision new images
-with the newest trust root, or with `--expect-root-key` and its root key
-fingerprints, so they never trust the compromised version.
+If a publisher's **catalog key** is compromised, the publisher signs a new
+trust root version removing it and re-signs its current catalog. Refresh
+promptly once announced; after you apply the recovery catalog, CPS rejects
+anything signed under the compromised version. Provision new machines with the
+newest trust root (or `--expect-root-key`).
 
-If the publisher loses its root keys, or an attacker holds a threshold of
-them, the publisher starts a new trust root. Its catalogs do not contain the
-history that your image has verified, so CPS rejects them. An attacker's
-alternative history from an older version is rejected the same way. To
-follow the publisher's new trust root, provision images with it as you
-would for a new publisher.
+If a publisher's **root keys** are lost or threshold-compromised, the publisher
+starts a brand-new trust root. CPS rejects catalogs under it as an unrelated
+history, so reprovision images with the new trust root as you would for a new
+publisher.
 
 ### Expiry
 
-CPS rejects a new current catalog whose trust root version has expired.
-Pinned historical catalogs are not subject to expiry. The publisher renews
-the trust root by signing a new version before it expires. An expired trust
-root is a signed statement from the publisher, not a mirror outage, so it
-fails an update whatever the [refresh policy](#refresh-policy-for-mirror-publishers).
-
-## Refresh policy for mirror publishers
-
-`upgrade` and `upgrade --check` refresh publishers added with a mirror URL
-before planning. By default, any refresh failure stops the update, so an
-image never keeps using an outdated catalog without notice. To let updates
-continue through a mirror outage, declare a policy for that publisher in
-`/etc/cps/image.kdl`.
-
-```kdl
-refresh-policy "extras" on-unavailable="defer" max-staleness-hours=72
-```
-
-With `on-unavailable="defer"`, CPS defers updates from the publisher when
-the mirror is unreachable, too slow, or serves expired metadata or a catalog
-signed under an expired trust root, as long as
-the last successful refresh is no older than `max-staleness-hours` (1 to
-8784). Packages from that publisher stay at their installed versions.
-Beyond that age, or when CPS has no record of a refresh, the update fails.
-Failures that indicate tampering or a broken cache always fail: invalid
-signatures, rollback to older metadata, digest or size mismatches, and CPS
-catalog check failures. `on-unavailable="fail"` states the default
-explicitly. Policies do not apply to the publishers in the image
-configuration or the signed profile, which must always refresh.
-
-A mirror stays fresh between releases because its publisher re-signs the
-short-lived TUF timestamp, typically every day. A deferred publisher stays
-usable until the earlier of `max-staleness-hours` after its last successful
-refresh and the expiry of the trust root its current catalog is signed under.
-
-`cps status` and `cps upgrade --check` show each mirror publisher's last
-successful refresh, the expiry of its verified TUF timestamp, the expiry of
-the trust root its cached current catalog is signed under, and its policy,
-for example
-`Publisher extras: refreshed 5 hours ago, metadata expires 2026-11-11T00:00:00Z, trust root expires 2027-06-01T00:00:00Z, fail when unavailable`.
-The JSON report of `upgrade --check` lists them in `publisher_freshness` with
-`last_refreshed` as Unix seconds, `age_seconds`, `metadata_expires`,
-`trust_root_expires`, the policy's `defer_unavailable_hours`, and
-`beyond_policy`, which is true when the cache is too old to defer, its
-trust root has expired, or its age or trust root is unknown. For a publisher
-with a defer policy, the text report then ends with `(stale beyond policy)`.
+CPS rejects any new current catalog whose trust root has expired (pinned
+historical catalogs are exempt). If a lagging replica briefly serves a catalog
+signed under an expired trust root right after a rotation, mirror failover
+tries other mirrors, and an optional publisher with `on-unavailable="defer"`
+can defer while its **cached** catalog's trust root is still unexpired and
+within `max-staleness-hours`. Once the cached trust root expires, updates fail
+regardless of refresh policy.
 
 ## Require build evidence
 
-The trust root does not name builder keys. To require that installed
-packages carry signatures from build workers you choose, add `build-trust`
-to a publisher block, or replace it on an existing image:
+A trust root authenticates the publisher's catalog, not the build workers that
+compiled the packages. To require installed packages to carry signatures from
+specific build workers, configure `build-trust` in `image.kdl` or attach a
+policy to an existing image:
 
 ```sh
-cps publisher set-build-trust --root image --policy builders.kdl canopa
-cps publisher audit-builds --root image canopa
+sudo cps publisher set-build-trust --policy builders.kdl canopa
+sudo cps publisher set-build-trust --policy builders.kdl --future-only canopa
+cps publisher audit-builds canopa
 ```
 
-See [Verifying builds on images and workers](../publisher/rebuilds.md#verifying-builds-on-images-and-workers).
+Pass `--future-only` to enforce the policy only on future changes without
+blocking on already-installed packages. `audit-builds` checks installed
+packages against the policy and exits with status `3` if any fail (see
+[exit statuses](../reference/exit-status.md)). For policy syntax, see
+[Verifying builds on images and workers](../publisher/rebuilds.md#verifying-builds-on-images-and-workers).

@@ -3,13 +3,9 @@
 [Documentation](../README.md) · [Package maintainers](README.md) ·
 [systemd and kernel actions](systemd.md)
 
-Some files are built from what many packages install: GSettings schemas,
-icon and MIME caches, the hardware database, module dependency lists, or an
-initramfs. The package that ships the tool that builds such a file declares
-a **trigger**. CPS has no package scripts, so a trigger is the one way to
-rebuild derived files. CPS runs each trigger at most once per transaction,
-after the files are written, in a sandbox that can change only the paths the
-trigger declares.
+Many Linux subsystems compile one shared file from inputs dropped in by dozens of packages: GSettings schemas, icon and MIME caches, the udev hardware database, kernel module dependency lists, or an initramfs. Because CPS has no install scripts, a **trigger** is the single mechanism for rebuilding those derived files.
+
+The package that ships the cache-building tool declares the trigger. Packages that only drop in data files (like a `.desktop` file or a `.hwdb` fragment) need no trigger declaration at all. CPS runs each trigger at most once per transaction, after all files are written, inside a tight sandbox that can only touch the output paths the trigger declared.
 
 ## On this page
 
@@ -25,6 +21,8 @@ trigger declares.
 
 ## Declare a trigger
 
+Add a `trigger` block inside the `package` node of the package that ships the handler executable. Here is how GLib recompiles GSettings schemas whenever any package changes a schema file:
+
 ```kdl
 schema-version 1 kind="package-manifest"
 package "desktop/glib" publisher="canopa" version="2.86.0-0" {
@@ -39,140 +37,115 @@ package "desktop/glib" publisher="canopa" version="2.86.0-0" {
 }
 ```
 
+Each child node defines part of the trigger contract:
+
 | Node | Meaning |
 | --- | --- |
-| `trigger NAME` | A name unique within the package: lowercase ASCII letters, digits, `.`, `_`, and `-`, starting with a letter or digit. `timeout=SECONDS` replaces the 300-second limit, from 1 to 3600. |
-| `run HANDLER ARG...` | The handler, an executable `file` action of the same package that is not preserved configuration, and up to 64 fixed string arguments. Paths are image-relative, and the handler starts in `/`. |
-| `watch PATTERN` | Paths whose changes run the trigger. One or more. |
-| `output PATTERN` | Paths the handler generates. A matched directory includes its contents. |
+| `trigger NAME` | Unique trigger name within the package. Optional `timeout=SECONDS` overrides the 300-second default. |
+| `run HANDLER ARG...` | Executable shipped by the same package, plus fixed string arguments. Paths are image-relative and the handler starts in `/`. |
+| `watch PATTERN` | One or more path patterns whose changes fire the trigger. |
+| `output PATTERN` | Paths the handler generates. Matching a directory covers everything inside it. |
 | `reload UNIT`, `restart UNIT` | Services to reload or restart after a live run, if they are active. |
 
-Patterns use the [build pattern](builds.md#patterns) syntax: `*` and `?`
-match within one component, and `**` matches whole components. A pattern
-also covers everything below the path it matches.
+`watch` and `output` use the same [build pattern](builds.md#patterns) syntax: `*` and `?` match within a single path component, `**` matches whole components, and any matched path also covers everything beneath it.
 
-A trigger follows the facet and variant selection of its handler file:
-when the image deselects the handler, the trigger is gone too. Triggers
-cannot carry selectors themselves, and they never add dependencies. A
-trigger without `run` only [reloads or restarts services](#reload-services)
-and declares no outputs.
+A trigger inherits the facet and variant selection of its handler file, so if an image deselects the handler, the trigger disappears with it. Triggers cannot carry facet or variant selectors of their own and never add package dependencies. A trigger without `run` only [reloads or restarts services](#reload-services) and declares no outputs.
+
+<details markdown="1">
+<summary>Trigger syntax and validation limits</summary>
+
+- `trigger NAME`: unique within the package, up to 64 bytes, starting with a lowercase ASCII letter or digit and containing only lowercase ASCII letters, digits, `.`, `_`, and `-`.
+- `timeout`: accepts `1` to `3600` seconds (default `300`).
+- `run`: `HANDLER` must be an immutable, executable `file` action in the same package (not `preserve=#true` configuration). Accepts up to 64 fixed string arguments, each up to 4096 bytes.
+
+</details>
 
 ## When triggers run
 
-After a transaction writes every file, CPS runs each trigger once if:
+After writing all package files in a transaction, CPS runs a trigger once if any of these happened:
 
-- a package added, changed, or removed a watched path, including through a
-  facet or variant change,
-- the trigger's package was installed or upgraded, or
-- a trigger that runs generates a path this trigger watches.
+- A package added, changed, or removed a watched path (including through a facet or variant change).
+- The trigger's own package was installed or upgraded.
+- Another trigger running in the same transaction generated a path this trigger watches.
 
-The last rule also orders the runs. A trigger runs after every trigger whose
-outputs it watches, and the package and trigger names break ties. A plan
-fails if triggers watch each other's outputs in a cycle. The plan lists each
-run as `Run trigger PACKAGE:NAME`.
+Triggers only react to paths managed by CPS packages. Local administrator edits under `/etc` do not fire a trigger.
 
-Triggers run after sysusers, tmpfiles, and presets, so a handler can use the
-accounts that the transaction creates. They run before kernel-install, so a
-generated initramfs reaches the boot artifacts.
+### Execution order
 
-Triggers react only to paths that packages manage. A local administrator
-file under `/etc` does not run one.
+CPS schedules triggers at a fixed point in every transaction:
+
+1. Package files are written.
+2. `sysusers`, `tmpfiles`, and `preset` actions run so handlers can rely on newly created accounts.
+3. Triggers run. Any trigger that watches another trigger's outputs runs after it, with package and trigger names breaking ties. If triggers form a watch cycle, the plan fails.
+4. `kernel-install` runs so a trigger-generated initramfs is ready for boot preparation.
+
+The transaction plan lists each scheduled trigger as `Run trigger PACKAGE:NAME`.
 
 ## Generated paths
 
-The declaring package owns every path its outputs cover.
+Declaring an `output` gives the trigger's package exclusive ownership of every path matching that pattern. Because handlers cannot create directories outside their outputs, always ship the nearest parent directory in the trigger's package (for example, `dir "etc/udev"` for the hardware database).
 
-- Publication fails if an output covers a path that the package itself
-  ships. A plan fails if another package ships a path inside an output, or
-  if two triggers generate paths that can overlap. Ship such a file from the
-  trigger package or change the pattern.
-- An output names paths inside a directory other than the image root,
-  `usr`, `usr/lib`, or `usr/lib/sysimage`. It cannot reach the CPS state
-  under `usr/lib/sysimage/cps`, the `proc`, `sys`, `dev`, `run`, and `tmp`
-  trees that the sandbox replaces, or `var`, which is shared by every boot
-  environment and is not part of the image. Neither outputs nor watches can
-  name a path in `var`. Ship the nearest parent directory in the
-  trigger's package, as
-  `dir "etc/udev"` does for the hardware database. A handler cannot create
-  directories outside its outputs.
-- CPS never follows a symlink to an output. A plan fails if a directory
-  named literally in an output, such as `lib` in `lib/foo/cache`, is a
-  managed symlink, as after a merged `/usr` turns `lib` into a link to
-  `usr/lib`. Declare the output at the link's target instead. A handler
-  fails when an unmanaged symlink stands in for the directory that holds
-  its output, and removing generated paths skips anything beneath a link.
-- `cps verify` does not check generated contents, and `--quick` records no
-  fingerprints for them. `--pristine` accepts them as owned paths.
-- CPS removes the generated paths when the trigger goes away: its package
-  was removed, its handler was deselected, or an upgrade changed its
-  outputs.
+When the trigger goes away (because its package is removed, its handler is deselected, or an upgrade changes its outputs), CPS cleans up the generated paths automatically.
 
-An output that can cover a boot-sensitive path, such as `usr/lib/modules`,
-makes the trigger a boot trigger. A transaction that runs or removes a boot
-trigger, including the install that adds it, requires a staged boot
-environment, and live changes report that staging is required.
+> **Warning:** Neither `output` nor `watch` can name any path under `var`. `/var` is shared across boot environments and does not belong to any image. Put trigger-rebuilt caches under `/usr` or `/etc`, or rebuild `/var` caches at runtime with a systemd service or timer.
+
+> **Note:** An output covering a boot-sensitive path such as `usr/lib/modules` makes the trigger a **boot trigger**. Any transaction that runs or removes a boot trigger (including the install that introduces it) requires a staged boot environment; attempting it live tells you staging is required.
+
+<details markdown="1">
+<summary>Ownership, path restrictions, symlinks, and verification rules</summary>
+
+- No overlapping ownership: publication fails if a trigger's `output` covers a path shipped by the same package. A transaction plan fails if another package ships a path inside an `output`, or if two triggers declare overlapping outputs. Ship the file from the trigger's package or narrow the pattern.
+- Restricted locations: every `output` must live inside a directory other than the image root, `usr`, `usr/lib`, or `usr/lib/sysimage`. Outputs cannot reach `.cps`, CPS state under `usr/lib/sysimage/cps`, sandbox-replaced trees (`proc`, `sys`, `dev`, `run`, `tmp`), or `var`.
+- Symlink safety: CPS never follows a symlink to an output. A plan fails if a literal directory in an `output` (such as `lib` in `lib/foo/cache`) is a managed symlink (like `lib -> usr/lib` on a merged `/usr` system); declare the output at the symlink's target instead. A handler fails if an unmanaged symlink stands in for its output directory, and output cleanup skips anything beneath a symlink.
+- Verification: `cps verify` does not verify generated contents, `--quick` records no fingerprints for them, and `--pristine` accepts them as owned paths.
+
+</details>
 
 ## Write a handler
 
-A handler runs under [Bubblewrap](https://github.com/containers/bubblewrap)
-with the image as its root filesystem, so it runs the image's own programs.
-CPS runs Bubblewrap from `/usr/bin/bwrap` on the system that applies the
-transaction, so a package that ships CPS should depend on Bubblewrap.
+CPS runs every trigger handler inside [Bubblewrap](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap` on the host applying the transaction) with the target image mounted as `/`. That means the handler runs the image's own binaries, and any package shipping CPS itself should depend on Bubblewrap.
 
-- The image is read-only. `/proc`, `/dev`, and an empty `/tmp`, `/run`,
-  and `/var` are private to the handler, so a handler sees the same empty
-  `/var` on the running system and in an inactive image, and whatever it
-  writes there is discarded. `/sys`, `/home`, `/root`, `/boot`, `/efi`,
-  `/mnt`, `/media`, `/lost+found`, and the CPS state under
-  `/usr/lib/sysimage/cps` are hidden.
-- Each directory that holds an output is an overlay. After the handler
-  exits, CPS publishes only the changes to declared outputs. If the handler
-  wrote, removed, or changed anything else, the trigger fails and none of
-  its changes reach the image. A generated file may be at most 4 GiB. Write
-  each output in full: an overlay that records only a mode change or a
-  rename, as metadata-only copies and redirected directories do, fails the
-  trigger, because the contents stay outside the overlay.
-- The handler has no network, a private PID namespace, and a seccomp
-  filter. It cannot create sockets, so it cannot reach a service through a
-  UNIX socket in the image even when it runs as root. `socketpair` works for
-  stream and sequenced-packet sockets. Its environment holds only `PATH=/usr/sbin:/usr/bin`, `LC_ALL=C`,
-  `LANG=C`, `TZ=UTC`, `HOME=/tmp`, `TMPDIR=/tmp`, and
-  `CPS_TRIGGER=PACKAGE:NAME`. Its output goes to the standard error of CPS.
-- Offline and in staged boot environments, an unprivileged CPS runs the
-  handler as root in a user namespace, so generated files belong to the
-  user who runs CPS. On a live system, or when CPS runs as root, the handler
-  runs as root with only `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, and `CAP_FOWNER`.
+> **Tip:** Make handlers idempotent. Rebuild every declared output from the image's current files (the way standard cache tools already do), and remove outputs whose inputs are gone. CPS may run your handler on files it has already processed or after its previous outputs were cleared.
 
-Handlers must be idempotent. Rebuild every output from the image's current
-files, as cache tools do, and remove outputs that no longer have inputs. A
-handler can run on files that it already processed, or after its own
-outputs were removed.
+### Sandbox filesystem and overlay confinement
+
+Inside the sandbox, the entire target image is mounted read-only. Each directory holding a declared output is mounted as an overlay, and when the handler exits, CPS commits only changes that match the trigger's `output` patterns. If the handler writes, deletes, or modifies anything outside its declared outputs, the trigger fails and none of its changes reach the image.
+
+> **Warning:** Always write output files in full. An overlay entry that records only a metadata change (like `chmod`) or a rename (such as metadata-only copies or redirected directories) fails the trigger, because the underlying contents stay outside the overlay.
+
+<details markdown="1">
+<summary>Ephemeral and hidden paths inside the trigger sandbox</summary>
+
+- `/proc`, `/dev`, and empty `/tmp`, `/run`, and `/var` are private to the handler and discarded on exit. Your handler sees the same empty `/var` whether running live or against an inactive image.
+- `/sys`, `/home`, `/root`, `/boot`, `/efi`, `/mnt`, `/media`, `/lost+found`, and `/usr/lib/sysimage/cps` are hidden from the handler.
+
+</details>
+
+### Output file limits and sandbox restrictions
+
+Handlers run with no network, a private PID namespace, a minimal environment, and a seccomp filter that blocks creating sockets, so a handler cannot contact a running daemon over a UNIX socket even as root. Generated files are capped in size and stripped of special permission bits and file capabilities.
+
+<details markdown="1">
+<summary>Exact sandbox limits, environment variables, and privileges</summary>
+
+- Generated files can be at most 4 GiB. Outputs cannot be special files (FIFOs, sockets, or devices), and modes are masked to `0777` (no setuid, setgid, sticky bits, or file capabilities).
+- Hostname is `cps-trigger`, and seccomp blocks socket creation while still allowing `socketpair` for stream and sequenced-packet sockets.
+- Only `PATH=/usr/sbin:/usr/bin`, `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `HOME=/tmp`, `TMPDIR=/tmp`, and `CPS_TRIGGER=PACKAGE:NAME` are set. Standard output and error go to CPS's standard error.
+- In offline images and staged boot environments, an unprivileged CPS runs the handler as root inside a user namespace (so generated files belong to the calling user). On a live system, or when CPS runs as root, the handler runs as root with only `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, and `CAP_FOWNER`.
+
+</details>
 
 ## Reruns, resume, and abort
 
-A trigger that fails leaves the transaction pending. `cps resume`, with
-`--root` for an inactive image, runs the remaining triggers. CPS journals each
-finished trigger, and a trigger interrupted before CPS journaled its success
-runs again.
+Triggers are journaled so an interrupted or failing transaction can always recover cleanly.
 
-`cps abort` regenerates outputs too. After it restores the files,
-CPS plans the triggers of the change from the pending packages back to the
-committed ones and runs them with the same rules:
+If a trigger fails, the transaction stays pending. Fix the problem and run `cps resume` (adding `--root` for an inactive image) to run the remaining triggers. Because CPS records each completed trigger in the journal, finished ones are skipped while anything interrupted before its journaled success runs again.
 
-- a trigger whose watched paths the abort restores runs again over the
-  restored files,
-- the outputs of a trigger that the transaction added are removed, and
-- a trigger that the transaction removed runs again for its restored
-  package.
-
-The abort journals each finished trigger as well, so an abort that a
-failing or interrupted handler stops runs only the remaining triggers when
-`abort` or `resume` finishes it. If one of these
-triggers regenerates the initramfs of the committed kernel, the abort also
-prepares that kernel again. See
-[abort a transaction](../client/images.md#abort-a-transaction).
+If you run `cps abort` instead, CPS restores the previous files and runs whichever triggers are needed to get back to the committed package set: triggers whose watched files were restored run again, outputs of newly added triggers are deleted, and triggers that the aborted transaction had removed run again for their restored package. Abort triggers are journaled too, so an interrupted abort picks up where it left off on the next `abort` or `resume`. If an abort trigger regenerates the committed kernel's initramfs, CPS re-prepares that kernel automatically. See [abort a transaction](../client/images.md#abort-a-transaction).
 
 ## Common triggers
+
+Use this table as a reference when packaging standard desktop and system tools:
 
 | Cache | Handler and arguments | Watch | Output |
 | --- | --- | --- | --- |
@@ -189,20 +162,13 @@ prepares that kernel again. See
 | Library cache | `usr/bin/ldconfig` | `usr/lib/*.so.*` | `etc/ld.so.cache` |
 | Hardware database | `usr/bin/systemd-hwdb` `--strict` `update` | `usr/lib/udev/hwdb.d/*.hwdb` | `etc/udev/hwdb.bin` |
 
-Caches that tools keep in `/var` by default, such as the font and manual
-page caches, move below `/usr` as shown, because a trigger cannot write to
-the shared `/var`. A cache that stays in `/var` is rebuilt on the running
-system by a service or timer instead, as `man-db.timer` does for an index in
-`/var/cache/man`.
+> **Tip:** Relocate caches that upstream tools default to `/var` (like fontconfig and man-db) under `/usr` as shown above, because triggers cannot write to shared `/var`. If a cache genuinely belongs in `/var`, let a systemd service or timer rebuild it at runtime instead (the way `man-db.timer` handles `/var/cache/man`).
 
-Images that rely on the runtime linker's default directories need no
-library cache. Images that use `ld.so.conf` directories can declare the
-`ldconfig` trigger in the glibc package.
+Images that only use the runtime linker's default search directories do not need a library cache. If your image uses `ld.so.conf` directories, put the `ldconfig` trigger in the glibc package.
 
 ## Reload services
 
-A trigger without a handler reloads running services when watched files
-change:
+To reload or restart running services when watched config or rule files change without generating any files, omit `run` and `output`:
 
 ```kdl
 trigger "rules" {
@@ -211,18 +177,13 @@ trigger "rules" {
 }
 ```
 
-After a live transaction, CPS runs `systemctl try-reload-or-restart` for
-`reload` units and `systemctl try-restart` for `restart` units, after the
-systemd manager reload and service restarts that the file changes require.
-Only `.service` units are accepted. These jobs are part of the journaled
-live jobs, so `resume` repeats them. Offline and staged images have no
-running services, and the next boot uses the new files.
+On a live system, CPS runs `systemctl try-reload-or-restart` for `reload` units and `systemctl try-restart` for `restart` units after the systemd manager reload and any service restarts triggered by file changes. Only `.service` units are accepted, and if both `restart` and `reload` name the same service in one transaction, `restart` wins.
+
+These actions are journaled alongside other live jobs so `cps resume` finishes them if interrupted. Offline and staged images have no running services; the next boot picks up the updated files automatically.
 
 ## Regenerate the hardware database
 
-The systemd package ships `systemd-hwdb` and declares the trigger that
-compiles every package's hardware database fragments. Packages that ship
-files under `usr/lib/udev/hwdb.d` need no declaration of their own.
+The `system/systemd` package ships `systemd-hwdb` and declares the trigger that compiles every package's hardware database fragments. Packages that only drop files into `usr/lib/udev/hwdb.d` need no trigger of their own:
 
 ```kdl
 schema-version 1 kind="package-manifest"
@@ -237,15 +198,11 @@ package "system/systemd" publisher="canopa" version="262.1-1" {
 }
 ```
 
-The package ships `etc/udev` so that the handler's overlay has a directory
-to write into, and does not ship `etc/udev/hwdb.bin`, which the trigger owns.
+Notice two details: the package ships `dir "etc/udev"` so the handler's overlay has a parent directory to write into, and it does not ship `etc/udev/hwdb.bin` because the trigger owns that output path.
 
 ## Generate an initramfs
 
-A package that ships an initramfs generator, such as dracut, mkinitcpio, or
-a distribution's own tool, declares a trigger whose output is the
-per-kernel initramfs that [kernel-install](systemd.md#kernel-packages)
-consumes:
+A package shipping an initramfs generator (dracut, mkinitcpio, or a custom tool) declares a trigger that outputs the per-kernel initramfs consumed by [kernel-install](systemd.md#kernel-packages):
 
 ```kdl
 schema-version 1 kind="package-manifest"
@@ -262,16 +219,10 @@ package "system/mkinitrd" publisher="canopa" version="1.0.0-0" {
 }
 ```
 
-The handler writes `usr/lib/modules/RELEASE/initrd` for each installed
-kernel. Kernel packages then omit `initrd=#true` and do not ship the file.
-A kernel package that ships its own initrd conflicts with the generator, so
-an image uses one or the other. When the trigger runs, CPS prepares the
-selected kernel again with the new initramfs and records its digest with the
-prepared artifacts, and `boot activate` checks it like a packaged one.
-Because the output is under `usr/lib/modules`, changes that run this trigger
-are staged.
+The handler writes `usr/lib/modules/RELEASE/initrd` for every installed kernel. Kernel packages omit `initrd=#true` and do not ship an `initrd` file (shipping one would conflict with the generator, so an image uses one approach or the other).
 
-Run [`tests/triggers.sh`](../../tests/triggers.sh) after `cargo build` to
-exercise ordering, confinement, recovery, aborts, removal, and a generated
-initramfs. [`tests/hwdb-trigger.sh`](../../tests/hwdb-trigger.sh) runs the
-hardware database trigger with the host's `systemd-hwdb`.
+Whenever the trigger runs, CPS re-prepares the selected kernel with the newly generated initramfs and records its digest alongside the boot artifacts, which `boot activate` later verifies just like a packaged initramfs. Because `output` touches `usr/lib/modules`, any transaction that runs this trigger is staged in a new boot environment automatically.
+
+### Testing triggers
+
+Run `cargo build`, then run [`tests/triggers.sh`](../../tests/triggers.sh) to test trigger ordering, sandbox confinement, recovery, aborts, cleanup on removal, and initramfs generation. Run [`tests/hwdb-trigger.sh`](../../tests/hwdb-trigger.sh) to test the hardware database trigger against the host's `systemd-hwdb`.

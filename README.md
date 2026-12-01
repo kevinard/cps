@@ -11,7 +11,7 @@ environments, and builds packages reproducibly from pinned inputs.
   Signed TUF mirrors and index-only caches distribute the catalogs.
 - **Image composition.** Signed release profiles, image locks, and offline
   image bundles reproduce an exact composition. Facets select optional content
-  such as documentation or debug symbols, and variants such as `arch` select
+  such as documentation or debug symbols, and variants such as `architecture` select
   between alternatives.
 - **Recoverable transactions.** Plans are saved, fetched, and validated before
   apply. A journaled transaction can be resumed or aborted after an
@@ -34,7 +34,7 @@ environments, and builds packages reproducibly from pinned inputs.
 
 ## Documentation
 
-- [Quickstart](docs/quickstart.md) — publish and install a small package in a disposable image.
+- [Quickstart](docs/quickstart.md) — search, install, upgrade, and roll back on a CPS system (or try a disposable directory image).
 - [Concepts and vocabulary](docs/concepts.md) — packages, catalogs and trust roots, transactions, facets and variants, and boot environments.
 - [Full documentation](docs/README.md) — guides for clients, package maintainers, publishers, and developers.
 - [Setup guides](docs/setups/README.md) — local images, mirror-backed profiles, Btrfs systems, and offline disk images.

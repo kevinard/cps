@@ -2,12 +2,12 @@
 
 [Documentation](../README.md) · [Publishers](README.md)
 
-A mirror serves an exported publishing repository as
-[TUF](https://theupdateframework.github.io/specification/latest/) targets.
-The publisher's catalog keys have already signed the catalog. The mirror's
-TUF keys add transport authentication and freshness, so clients detect a
-frozen or replayed mirror. See [Keys and where they live](publishing.md#keys-and-where-they-live)
-for how the two layers fit together.
+A mirror serves your exported repository as
+[TUF](https://theupdateframework.github.io/specification/latest/) targets. Your
+publisher keys authenticate package content; the mirror's TUF keys add transport
+authentication and freshness so clients catch frozen or replayed mirrors. See
+[Keys and where they live](publishing.md#keys-and-where-they-live) for how the
+two layers fit together.
 
 ## On this page
 
@@ -20,32 +20,35 @@ for how the two layers fit together.
 - [Export a release](#export-a-release)
 - [Sign the export](#sign-the-export)
 - [Sharded targets and delta payloads](#sharded-targets-and-delta-payloads)
+  - [Sharded catalog and delegated TUF roles](#sharded-catalog-and-delegated-tuf-roles)
+  - [Delta payloads for smaller upgrades](#delta-payloads-for-smaller-upgrades)
 - [Serving a basic HTTPS mirror](#serving-a-basic-https-mirror)
   - [Provisioning the TUF root](#provisioning-the-tuf-root)
   - [Deploying and refreshing](#deploying-and-refreshing)
 - [Release keys and external signers](#release-keys-and-external-signers)
+  - [Key sources and key directory layout](#key-sources-and-key-directory-layout)
+  - [Signer descriptor format](#signer-descriptor-format)
   - [Refreshing metadata without the targets key](#refreshing-metadata-without-the-targets-key)
   - [External signer protocol](#external-signer-protocol)
 - [Rotating publisher keys on a mirror](#rotating-publisher-keys-on-a-mirror)
 - [Rotating a mirror's TUF root](#rotating-a-mirrors-tuf-root)
 - [Publishing and verifying signed mirror release notes](#publishing-and-verifying-signed-mirror-release-notes)
+  - [Configure and publish release notes](#configure-and-publish-release-notes)
+  - [Verify release notes independently](#verify-release-notes-independently)
 
 ## Quick setup
 
-A repository has three parts: a private **workspace** on the signing host,
-an **origin** web root that serves the signed tree, and optional **mirrors**.
-Mirrors are full replicas or LAN read-through caches. Every mirror serves the
-same signed TUF repository, so mirrors hold no keys, and clients verify
-everything they download.
+A mirror deployment has three parts: a private workspace on the signing host, an
+HTTPS origin serving the signed TUF tree, and any number of optional replicas or
+LAN caches.
+
+Mirrors hold **no private keys**. Every replica and cache serves the exact
+signed TUF tree from your origin, and clients verify every byte they download.
+Never generate separate keys for a mirror.
 
 ### Create the publisher
 
-`cps repo init` creates a private workspace. It generates separate Ed25519
-keys for the CPS publisher root and catalog, the TUF root, and the four
-online TUF roles (`targets`, `snapshot`, `timestamp`, and `objects-*`), each
-with a one-signature threshold. Both initial trust roots expire after one
-year. Renew or rotate before then. For threshold signers or keys held
-elsewhere, use the manual workflows below.
+Bootstrap a private workspace and publish your first package:
 
 ```sh
 workspace=/var/lib/cps-publish/canopa
@@ -54,6 +57,18 @@ cps publish manifests --repo "$workspace/repo" --key "$workspace/keys/catalog.de
     --proto proto package.kdl
 ```
 
+`cps repo init` creates separate 1-of-1 Ed25519 keys for the publisher root and
+catalog, the TUF root, and the four online TUF roles (`targets`, `snapshot`,
+`timestamp`, and `objects-*`). Both roots expire after one year. For threshold
+signers or keys on separate hosts, use the manual workflows later in this page.
+
+> **Warning:** Right after setup, move `offline/` off the signing host to
+> offline storage, and distribute the original `tuf-root.json` and
+> `repo/trust/1.json` to clients through a trusted channel.
+
+<details markdown="1">
+<summary>Workspace directory layout</summary>
+
 | Path in the workspace | Holds |
 | --- | --- |
 | `repo/` | The publishing repository and its trust roots, `repo/trust/N.json` |
@@ -61,18 +76,16 @@ cps publish manifests --repo "$workspace/repo" --key "$workspace/keys/catalog.de
 | `keys/tuf/` | The online TUF role keys, used by `repo deploy` and `repo refresh` |
 | `offline/` | The publisher root key and the TUF root key. Move them to offline storage after setup |
 | `tuf-root.json` | The original signed TUF root |
+| `publisher` | The publisher name |
 | `mirrors.kdl` | Optional: the [public mirror list](#publish-a-mirror-list) to sign for clients |
 
-Give clients the original `tuf-root.json` and `repo/trust/1.json` over a
-trusted channel. Mirrors use the origin's signing identity: never generate
-keys for a mirror.
+</details>
 
 ### Serve the origin
 
-Prepare DNS and a TLS certificate for the HTTPS host name. Create a
-dedicated web root outside the workspace, on the same filesystem as its
-parent directory, and readable by the web server. Then generate the web
-server configuration and deploy:
+Create a dedicated web root outside the workspace (on the same filesystem as its
+parent and readable by NGINX), generate the NGINX config, and deploy your first
+release:
 
 ```sh
 origin=/srv/cps/canopa
@@ -84,66 +97,46 @@ nginx -t && systemctl reload nginx
 cps repo deploy --workspace "$workspace" --output "$origin"
 ```
 
-Run `cps repo deploy` after each publication. It exports the current
-catalog, signs it with the TUF keys, verifies the result from the original
-root as a new client would, and adds the new files beside the served ones.
-It replaces `metadata/timestamp.json` last, so clients only ever see a
-complete release. The generated configuration serves versioned files as
-immutable and refuses every other path.
+Run `cps repo deploy` after every publication. It exports, signs, verifies the
+result from the original root like a fresh client, stages new files beside the
+served ones, and swaps `metadata/timestamp.json` last so clients never see a
+half-written release.
 
-`--web-root PREFIX=DIR` serves the web root under a path prefix, here
-`https://packages.example.org/canopa/`, the base URL clients use. Without a
-prefix it is served at the top of the host. One host can serve several
-publishers: generate one server for the host and repeat `--web-root` for
-each publisher, such as `--web-root /runtime=/srv/cps/runtime`. Two
-generated servers for the same host name would conflict in NGINX.
-
-Timestamps expire after 7 days by default. Re-sign them daily on the signing
-host. The template timer runs as root unless a drop-in sets `User=` to the
-signing account:
+Next, enable daily timestamp refreshes on the signing host (timestamps expire
+after 7 days by default):
 
 ```sh
 systemctl enable --now cps-repo-refresh@canopa.timer
 ```
 
-The timer runs `cps repo refresh --workspace /var/lib/cps-publish/canopa
---output /srv/cps/canopa`. Set `WORKSPACE` and `WEB_ROOT` in
-`/etc/cps/repositories/canopa.conf` to use other paths. A refresh needs only
-the timestamp key, and the snapshot key when the snapshot would expire
-first, so a refresh host can hold only those. A refresh re-signs the
-deployed catalog, even after a newer catalog was published but not yet
-deployed, so holding a publication back never lets the served metadata
-expire.
+> **Warning:** `cps repo deploy` tracks reserved and published TUF versions in
+> `repo/.tuf-publication.json`. Back it up with your repository.
 
-`cps repo deploy` records the versions it reserved and published in
-`repo/.tuf-publication.json`. Back it up with the repository. See
-[Deploying and refreshing](#deploying-and-refreshing) for every option.
+<details markdown="1">
+<summary>Hosting multiple publishers and customizing the refresh timer</summary>
+
+- `--web-root PREFIX=DIR` serves the repository under a URL prefix (here
+  `https://packages.example.org/canopa/`); omit the prefix to serve at the host
+  root. To serve multiple publishers on one hostname, pass repeated `--web-root`
+  flags in one `nginx-config` call so the generated server blocks do not
+  conflict. The generated config marks versioned files immutable and rejects
+  every other path.
+- The systemd template runs as root unless you add a drop-in with `User=` set
+  to your signing account. It runs
+  `cps repo refresh --workspace /var/lib/cps-publish/canopa --output /srv/cps/canopa`;
+  override `WORKSPACE` and `WEB_ROOT` in `/etc/cps/repositories/canopa.conf`.
+- A refresh needs only the `timestamp` key (plus `snapshot` when the snapshot
+  would expire first) and re-signs the currently **deployed** catalog even if a
+  newer catalog was published locally. See
+  [Deploying and refreshing](#deploying-and-refreshing) for all options.
+
+</details>
 
 ### Full replica
 
-A full replica serves every published file even when the origin is down.
-`cps repo replicate` reads the source like a client: it follows the signed
-timestamp to the snapshot and the targets roles, verifies that metadata from
-the TUF root, and only then copies the files the verified roles list,
-checking each file's signed length and digest. A release may have at most 32
-roles and 512 MiB of metadata, and remote transfers share the client
-[transfer deadline and throughput floor](../client/mirrors.md#transfer-limits), so a slow or
-hostile source cannot hold the replica for hours. It reuses served files by
-hard link once their digest matches, and fetches damaged ones again. It
-records the files it verified in `.NAME.replica-verified.json` beside the
-replica, so a run after a timestamp refresh does not hash the whole
-repository again; a file whose device, inode, size, or modification or
-change time differs is hashed. It keeps the previous release's files for
-clients that are mid-download. Files are world-readable whatever the umask,
-and the staged tree is flushed to disk before it replaces the served one.
-
-A run that finds the release it already serves still verifies the served
-tree from the TUF root, checks that it has not expired, and checks every
-file its release lists. When all of that holds, it changes nothing.
-Otherwise it warns and rebuilds the tree from the source, so a file lost to
-damage or an interrupted run is restored without a new release upstream.
-The replica keeps serving its last good release when the source is
-unreachable or serves expired, forged, or older metadata.
+A full replica serves every published file even if your origin goes down.
+Configure NGINX and run the initial sync (the source can be an `https://` base
+URL or an absolute local path):
 
 ```sh
 cps repo nginx-config --host packages-dr.example.org --tls-cert /etc/tls/dr.crt \
@@ -153,26 +146,44 @@ cps repo replicate --tuf-root /etc/cps/repositories/canopa.tuf-root.json \
     --output /srv/cps/canopa https://packages.example.org/canopa
 ```
 
-The source is an `https://` base URL, or an absolute path for a replica on
-the origin's host. To update the replica every 15 minutes, write
-`SOURCE=https://packages.example.org/canopa` to
-`/etc/cps/repositories/canopa.conf`, install the original TUF root at
-`/etc/cps/repositories/canopa.tuf-root.json`, and enable the timer:
+To sync every 15 minutes, copy the original TUF root to
+`/etc/cps/repositories/canopa.tuf-root.json`, write
+`SOURCE=https://packages.example.org/canopa` (plus optional `WEB_ROOT`, default
+`/srv/cps/%i`, and `TUF_ROOT`, default `/etc/cps/repositories/%i.tuf-root.json`)
+to `/etc/cps/repositories/canopa.conf`, and enable the timer:
 
 ```sh
 systemctl enable --now cps-repo-replicate@canopa.timer
 ```
 
-A failed run leaves the replica as it was and fails the service, so
-monitoring sees it. Each run prints the timestamp version it serves and when
-it expires. A replica serves its last release only while that release's
-signed metadata is valid. Keep it within the timestamp lifetime of the
-origin.
+Keep replicas syncing well within the origin's timestamp lifetime. Each run
+prints the served timestamp version and expiry.
+
+<details markdown="1">
+<summary>How replication verifies, caches, and self-heals</summary>
+
+- `cps repo replicate` verifies the signed `timestamp`, `snapshot`, and
+  `targets` chain from the TUF root before copying anything, checking every
+  file's signed length and digest. It enforces limits of at most 32 roles and
+  512 MiB of metadata, plus the client
+  [transfer deadline and throughput floor](../client/mirrors.md#transfer-limits).
+- Unchanged files are hard-linked from the previous release. Verified file state
+  is cached in `.NAME.replica-verified.json` beside the replica so timestamp
+  refreshes skip rehashing unchanged files (any change to device, inode, size,
+  mtime, or ctime triggers a rehash).
+- Replication keeps the previous release's files for mid-download clients,
+  writes world-readable files regardless of umask, flushes the staged tree
+  before swapping, and repairs missing or damaged served files even when
+  upstream has not changed.
+- If the origin is unreachable or serves expired, forged, or older metadata, the
+  replica keeps serving its last good release and exits non-zero for monitoring.
+
+</details>
 
 ### LAN read-through cache
 
-A cache saves upstream bandwidth without storing the whole repository. Its
-host needs only NGINX: no CPS, no keys.
+A LAN cache cuts upstream bandwidth without mirroring the whole repo. The cache
+host needs only NGINX (no CPS binary and no keys):
 
 ```sh
 cps repo nginx-config --host packages.lan.example.org --tls-cert /etc/tls/lan.crt \
@@ -180,24 +191,30 @@ cps repo nginx-config --host packages.lan.example.org --tls-cert /etc/tls/lan.cr
     --upstream /canopa=https://packages.example.org/canopa --max-size 20g
 ```
 
-Clients then use `https://packages.lan.example.org/canopa/`. Repeat
-`--upstream PREFIX=URL` to cache several publishers on one host; they share
-the cache directory and its size limit.
+Point LAN clients at `https://packages.lan.example.org/canopa/` by listing the
+cache first in each client's
+[local mirror list](../client/publishers.md#mirror-lists). Repeat
+`--upstream PREFIX=URL` (with no trailing slash on `URL`) to cache several
+publishers in the same cache directory and `--max-size` budget.
 
-The configuration caches versioned metadata and targets, which never change,
-merges concurrent misses, and ignores query strings. It forwards
-`metadata/timestamp.json` and `publisher.json` without caching them, so
-clients always see the origin's freshness. Restrict network access to the
-intended clients, make the fleet trust the LAN certificate, and give NGINX
-write access to the cache directory. Pass `--ca-bundle` when the system CA
-bundle should not verify the upstream. Clients list the cache first in their
-[local mirror list](../client/publishers.md#mirror-lists).
+<details markdown="1">
+<summary>LAN cache operational details</summary>
+
+- Versioned metadata and targets are cached with concurrent misses merged and
+  query strings ignored; `metadata/timestamp.json` and `publisher.json` are
+  always forwarded uncached so freshness checks stay live.
+- Restrict network access to intended LAN clients, make clients trust the LAN
+  TLS certificate, and give NGINX write access to the cache directory.
+- Pass `--ca-bundle` if NGINX should verify the upstream against a custom CA
+  bundle instead of the system store.
+
+</details>
 
 ### Publish a mirror list
 
-Clients can fetch from every public mirror without configuring them. Write
-the list to `mirrors.kdl` in the workspace, and the next `cps repo deploy`
-signs it as the `mirrors` TUF target:
+Put `mirrors.kdl` inside your workspace (or pass `--mirror-list FILE` to
+`cps repo deploy` or `cps repo export`) so clients discover public mirrors
+automatically:
 
 ```kdl
 schema-version 1 kind="mirror-list"
@@ -206,60 +223,57 @@ mirror "https://mirror.example.net/canopa/" region="us"
 mirror "https://packages-dr.example.org/canopa/"
 ```
 
-Each mirror is an `https://` base URL that holds `metadata/` and `targets/`.
-`region` is optional: up to 32 letters, digits, or hyphens that clients can
-prefer. A list holds at most 64 mirrors. Clients cache the list from each
-verified sync and use it with their own [mirror list](../client/publishers.md#mirror-lists).
-Because the targets role signs it, a mirror cannot add itself or remove
-others. Outside a workspace, pass `--mirror-list FILE` to `cps repo deploy`
-or `cps repo export`.
+The next deploy signs it as the `mirrors` TUF target. Because the `targets` role
+signs the list, a mirror cannot add itself or drop peers. Clients cache the list
+on each verified sync and merge it with their own
+[mirror list](../client/publishers.md#mirror-lists).
+
+<details markdown="1">
+<summary>Mirror list limits</summary>
+
+- Each entry must be an `https://` base URL hosting `metadata/` and `targets/`.
+- `region` is optional (up to 32 letters, digits, or hyphens) for client region
+  preference.
+- Lists hold at most 64 mirrors.
+
+</details>
 
 ## Export a release
 
-Export a snapshot of the publishing repository to a new directory.
+If you run TUF signing manually instead of using `cps repo deploy`, export a
+flat snapshot of your repository to a fresh directory:
 
 ```sh
 cps repo export --repo repo --trust-root repo/trust/1.json --output release-targets
 ```
 
-`--trust-root` is any version of the publisher's trust root that the
-current catalog's history contains. The export holds flat target files:
-
-- `current`, the catalog pointer.
-- The signed catalog root, its shards, and any per-shard file indexes.
-- The manifests and payloads of active packages, and their attestations and
-  archived build inputs.
-- `publisher`, the publisher name, and `trust-root.json`, the newest trust
-  root version that the current catalog carries. Clients that add the
-  publisher by URL pin this file.
-
-Export compresses each distinct payload with Zstandard when the result is
-smaller. The mirror carries either `blobs-SHA256.zst` or `blobs-SHA256`,
-where `SHA256` identifies the original file. Sync and on-demand fetch verify
-the TUF target, then check the original length and digest against the
-signed manifest before caching the file.
-
-When a signed release profile still references an older companion catalog,
-include that digest in the companion mirror's export with
-`--retain-catalog SHA256`. Repeat the option for up to 32 historical
-catalogs. CPS writes their digests to a `retained` target. Sync verifies the
-retained catalogs and their relation to the current catalog, then caches
-their objects without advancing the pointer or replay checkpoint to a
-historical digest. Index-only sync leaves their payloads for plan-specific
-fetch. Move primary profiles to an updated companion catalog when rolling
-out a fix. The old catalog remains selectable by profiles and saved plans
-that pin it while its objects are available.
-
-`--include-sources` and `--archive-catalog` export build sources and
-separate archive mirrors for rebuilders. See
+Pass any trust root version present in the current catalog's history to
+`--trust-root`. For `--include-sources` and `--archive-catalog`, see
 [Archive and verify build evidence](rebuilds.md).
+
+<details markdown="1">
+<summary>Export contents, Zstandard compression, and retained companion catalogs</summary>
+
+- The export contains `current`, the signed catalog root, its shards and file
+  indexes, manifests, payloads, attestations, archived build inputs of active
+  packages, `publisher`, and `trust-root.json` (the newest trust root version in
+  the catalog, pinned by URL-added clients).
+- Each payload is compressed with Zstandard whenever smaller, emitting
+  `blobs-SHA256.zst` or `blobs-SHA256` (named by uncompressed SHA-256). Sync and
+  fetch verify the TUF target first, then verify the uncompressed length and
+  digest against the signed manifest.
+- If a primary release profile still pins an older companion catalog, pass
+  `--retain-catalog SHA256` (up to 32 times) when exporting the companion
+  mirror. CPS records those digests in a `retained` target; mirror sync checks
+  them against the current catalog and caches their objects without rolling back
+  the live pointer or replay checkpoint (index-only sync leaves payloads for
+  plan-specific fetch). Move primary profiles forward when rolling out fixes.
+
+</details>
 
 ## Sign the export
 
-`cps repo sign-export` signs an export as a new TUF release. It needs the
-mirror's TUF root and the online role keys. CPS checks that each key
-belongs to its role and that the keys meet the root's thresholds before it
-signs.
+Sign an exported directory as a new TUF release with `cps repo sign-export`:
 
 ```sh
 cps repo sign-export --tuf-root root.json \
@@ -269,70 +283,99 @@ cps repo sign-export --tuf-root root.json \
     --timestamp-expires 2026-11-17T00:00:00Z --output signed release-targets
 ```
 
-The output directory holds `targets/`, with consistent-snapshot names, and
-`metadata/`, with the root, the versioned targets, `objects-*`, and
-snapshot roles, and `timestamp.json`. `--release-expires` sets the targets
-and snapshot expiry and `--timestamp-expires` the timestamp expiry. Use a
-version higher than every version published or reserved before. Publish the
-targets and versioned metadata before `timestamp.json`. `cps repo deploy` does all of this, keeps the version record, and verifies
-the result before publishing. See
-[Serving a basic HTTPS mirror](#serving-a-basic-https-mirror).
+Always pick a `--version` strictly higher than every previously published or
+reserved version, and upload `targets/` and versioned `metadata/` **before**
+replacing `timestamp.json`. For automated export, signing, version tracking,
+and atomic swaps, use `cps repo deploy` (covered below).
 
-Any TUF repository tool that writes consistent snapshots can also sign an
-export, for example
-[`tuftool`](https://github.com/awslabs/tough/tree/develop/tuftool) with the
-export directory as `--add-targets`. Large repositories need
-`sign-export`, which splits the content targets across delegated roles to
-stay within the metadata limits below.
+<details markdown="1">
+<summary>Sign-export layout, options, and alternative TUF tools</summary>
+
+- CPS verifies that every supplied key belongs to its role and meets the root's
+  thresholds before signing.
+- Output layout: `targets/` (with consistent-snapshot filenames) and `metadata/`
+  (root, versioned targets, `objects-*`, snapshot, and `timestamp.json`).
+- `--release-expires` sets the targets and snapshot expiry; `--timestamp-expires`
+  sets the timestamp expiry.
+- Any consistent-snapshot TUF tool (such as
+  [`tuftool`](https://github.com/awslabs/tough/tree/develop/tuftool) with
+  `--add-targets`) can sign small exports, but large repositories need
+  `cps repo sign-export` to shard targets across delegated roles within TUF
+  metadata size limits.
+
+</details>
 
 ## Sharded targets and delta payloads
 
-Catalog shards are content-addressed targets named `catalog-shards-SHA256`,
-so after a publication a cache downloads the new root and only the shards
-that changed. Sync downloads missing shards, manifests, attestations, and
-rebuild metadata in bounded parallel batches.
+### Sharded catalog and delegated TUF roles
 
-`sign-export` keeps `current`, `publisher`, `trust-root.json`, `mirrors`,
-and `retained` in the top-level targets role and places every content target
-in one of 16 delegated roles, `objects-0` to `objects-f`, by the first
-hexadecimal digit of the SHA-256 of its name. Each release signs all 16
-roles, including empty ones, because a TUF snapshot cannot drop a role
-that the previous snapshot listed. `sign-export` and clients share one set of metadata limits: 1 MiB
-for `root.json` and `timestamp.json`, and 16 MiB for the snapshot, the
-top-level targets, and each delegated role. `sign-export` refuses to produce
-metadata that clients would reject.
+Catalog shards are content-addressed targets (`catalog-shards-SHA256`), so
+caches download only the shards that changed. `sign-export` keeps `current`,
+`publisher`, `trust-root.json`, `mirrors`, and `retained` in the top-level
+`targets` role and splits all other targets across 16 delegated roles
+(`objects-0` through `objects-f`) by the first hex digit of the target name's
+SHA-256.
 
-For smaller upgrade downloads, include byte-level patches when exporting a
-mirror release. Pass `--delta-from` with a previously signed catalog digest
-that your users are likely to have installed. Repeat the option for other
-baselines.
+<details markdown="1">
+<summary>Delegated role behavior and metadata size limits</summary>
+
+- Sync fetches missing shards, manifests, attestations, and rebuild metadata in
+  bounded parallel batches.
+- Every release signs all 16 `objects-*` roles (including empty ones), because
+  TUF snapshots cannot drop a previously listed role.
+- `sign-export` refuses to emit metadata larger than clients allow:
+
+| Metadata file / role | Maximum size (`sign-export` and clients) |
+| --- | --- |
+| `root.json`, `timestamp.json` | 1 MiB |
+| `snapshot`, top-level `targets`, each `objects-*` delegated role | 16 MiB |
+
+</details>
+
+### Delta payloads for smaller upgrades
+
+Add byte-level patches against previously deployed catalogs by repeating
+`--delta-from` during export:
 
 ```sh
 cps repo export --repo repo --trust-root repo/trust/1.json \
     --delta-from "$previous_catalog" --output release-targets
 ```
 
-The export compares new versions against the newest earlier version of the
-same package and architecture in each supplied catalog. It includes patches
-that save space and keeps the full payloads. Sign the entire export. During
-`cps upgrade` or `cps fetch`, CPS can use the old installed or cached file
-as a base when the patch is smaller than the full mirror target. It checks
-the patch's TUF metadata and verifies the complete result against the
-signed package manifest. If the patch fails, CPS fetches the full target.
-CPS streams files when generating and applying patches. Version 1 patches
-use the `CPSP1` header and 64-bit offsets and lengths. The mirror target
-name is `payload-delta-v1-<base SHA-256>-<result SHA-256>`.
+Sign the whole export as usual. During `cps upgrade` or `cps fetch`, CPS applies
+the patch against an installed or cached base file whenever it is smaller than
+the full target, checks the reconstructed file against the signed manifest, and
+falls back to the full target automatically if patching fails.
+
+<details markdown="1">
+<summary>Delta generation rules and wire format</summary>
+
+- Export compares new package versions against the newest earlier version of the
+  same package and architecture in each baseline catalog.
+- For files of at least 4096 bytes, CPS emits a streaming version 1 patch
+  (`CPSP1` header, 64-bit offsets and lengths, target name
+  `payload-delta-v1-<base SHA-256>-<result SHA-256>`) whenever the patch is
+  smaller than 7/8 of the new file size, while keeping full payloads available.
+
+</details>
 
 ## Serving a basic HTTPS mirror
 
-`cps repo deploy` exports, signs, verifies, and publishes the current catalog
-to a directory served by a static HTTPS server. `cps repo refresh` keeps its
-timestamp fresh. Provision an existing, writable web root for each publisher.
-Both commands stage files in its parent directory, which must also be
-writable and on the same filesystem. Point the server at the web root.
+`cps repo deploy` exports, signs, verifies, and publishes your current catalog
+to a static HTTPS web root, and `cps repo refresh` keeps `timestamp.json` fresh.
+Both stage temporary files in the web root's parent directory, so the web root
+and its parent must be writable and on the same filesystem.
 
-With `--workspace DIR`, the paths default to a [`cps repo init`](#create-the-publisher)
-workspace. Each option overrides its default:
+> **Warning:** Keep your publisher keys and all TUF private keys outside the web
+> root. CPS refuses a `--key-dir` inside the web root and refuses a web root
+> inside the publishing repository.
+
+Pass `--workspace DIR` to inherit defaults from a
+[`cps repo init`](#create-the-publisher) workspace, or pass individual flags
+directly.
+
+<details markdown="1">
+<summary>All deploy/refresh options and CI environment variables</summary>
 
 | Option | Default in a workspace | Value |
 | --- | --- | --- |
@@ -352,27 +395,26 @@ workspace. Each option overrides its default:
 | `--objects-threshold` | 1 | Signatures required on each `objects-*` delegation |
 | `--initial-version` | none | Only for recovering a lost publication record, see below |
 
-Lifetimes are a number of days or hours, such as `90d` or `12h`. Keep the
-publisher's keys and all TUF private keys outside the web root. CPS refuses a
-key directory inside the web root and a web root inside the publishing
-repository.
+Lifetimes accept days or hours (such as `90d` or `12h`).
 
-The release pipeline in [`ci/release.sh`](release-process.md) calls the
-adapter [`ci/deploy-mirror.sh`](../../ci/deploy-mirror.sh), which runs the
-same commands. It takes the paths from `CPS_MIRROR_DIR`,
-`CPS_MIRROR_TUF_ROOT`, `CPS_MIRROR_TUF_ACTIVE_ROOT`, `CPS_MIRROR_TRUST_ROOT`,
-`CPS_MIRROR_TUF_KEYS`, and `CPS_MIRROR_LIST`, and the settings from
+The CI release pipeline in [`ci/release.sh`](release-process.md) wraps these
+commands through [`ci/deploy-mirror.sh`](../../ci/deploy-mirror.sh), reading
+`CPS_MIRROR_DIR`, `CPS_MIRROR_TUF_ROOT`, `CPS_MIRROR_TUF_ACTIVE_ROOT`,
+`CPS_MIRROR_TRUST_ROOT`, `CPS_MIRROR_TUF_KEYS`, `CPS_MIRROR_LIST`,
 `CPS_MIRROR_TARGETS_LIFETIME`, `CPS_MIRROR_SNAPSHOT_LIFETIME`,
 `CPS_MIRROR_TIMESTAMP_LIFETIME`, `CPS_MIRROR_OBJECTS_THRESHOLD`, and
 `CPS_MIRROR_INITIAL_VERSION`.
 
+</details>
+
 ### Provisioning the TUF root
 
-Use [`tuftool`](https://github.com/awslabs/tough/tree/develop/tuftool) on a
-trusted key provisioning machine to create the TUF root. Set `root_json`,
-`offline_root_key`, and `release_keys` to paths outside the web root: a new
-root JSON path, an unused private key path, and an existing private
-directory for the online role keys.
+For a manual or threshold TUF root, create it on an offline machine with
+[`tuftool`](https://github.com/awslabs/tough/tree/develop/tuftool). Set
+`root_json`, `offline_root_key`, and `release_keys` to paths outside the web
+root.
+
+For a 1-of-1 offline root:
 
 ```sh
 umask 077
@@ -388,9 +430,11 @@ done
 tuftool root sign "$root_json" --key "$offline_root_key"
 ```
 
-For a 2-of-3 offline root, set `root_key_a`, `root_key_b`, and `root_key_c`
-to three unused private key paths on the offline provisioning machine
-instead.
+<details markdown="1">
+<summary>2-of-3 offline TUF root with tuftool</summary>
+
+Set `root_key_a`, `root_key_b`, and `root_key_c` to three unused private key
+paths on the offline machine:
 
 ```sh
 umask 077
@@ -407,58 +451,65 @@ done
 tuftool root sign "$root_json" --key "$root_key_a" --key "$root_key_b"
 ```
 
-Copy the signed root and the release keys to the signing host, or move the
-release keys into tokens behind [external signers](#release-keys-and-external-signers).
-Keep the root signing keys offline. For 2-of-3, store the root keys
-separately so two remain available if one is lost.
+Store the three root keys separately so any two remain available if one is lost.
+
+</details>
+
+Copy the signed `root.json` and online release keys to the signing host (or put
+the online keys behind [external signers](#release-keys-and-external-signers)),
+and keep the root signing keys offline.
 
 ### Deploying and refreshing
+
+Deploy a release explicitly without a workspace:
 
 ```sh
 cps repo deploy --repo "$repo" --tuf-root root.json --trust-root repo/trust/1.json \
     --key-dir release-keys --output /srv/cps/canopa
 ```
 
-`--catalog SHA256` deploys only if that catalog is still current, which a
-release pipeline uses to deploy exactly what it approved. The command
-verifies the staged release from the original root as a new client would,
-publishes `publisher.json` with the original TUF root and the publisher
-trust root, and publishes the new timestamp last. Install the signed TUF
-root at `/etc/cps/tuf-root.json` on clients for URL-only registration. The
-generated NGINX configuration serves `metadata/timestamp.json` with
-revalidation so clients see the latest version promptly.
+In automated pipelines, pass `--catalog SHA256` so `deploy` or `refresh` runs
+only if that exact catalog is active. Install the signed TUF root at
+`/etc/cps/tuf-root.json` on clients for URL-only registration.
 
-Clients fail an update when they cannot refresh a URL-added publisher,
-unless their image allows a bounded deferral. See
-[Refresh policy for mirror publishers](../client/publishers.md#refresh-policy-for-mirror-publishers).
-Keep the timestamp fresh with `cps repo refresh` daily, for example with
-`cps-repo-refresh@NAME.timer`. Each run signs a new timestamp for the
-deployed catalog. It needs only the timestamp key, and the snapshot key when
-the snapshot is about to expire. See
-[Refreshing metadata without the targets key](#refreshing-metadata-without-the-targets-key).
-`bash ci/release.sh refresh-mirror` does the same for the release pipeline,
-and skips the refresh while the last signed timestamp has more than 48 hours
-left.
+Run `cps repo refresh` daily (for example via `cps-repo-refresh@NAME.timer`) so
+clients do not hit expired timestamps. In CI pipelines,
+`bash ci/release.sh refresh-mirror` does the same and skips signing while more
+than 48 hours remain on the current timestamp. See
+[Refresh policy for mirror publishers](../client/publishers.md#refresh-policy-for-mirror-publishers)
+for client behavior.
 
-Both commands reserve versions and record the published timestamp and
-snapshot fingerprints in `.tuf-publication.json` in the private publishing
-repository with `"format": 1`. Back up that file with the repository and
-keep it private to the signing account. The web root is never trusted for
-versions or fingerprints.
+> **Warning:** Both `deploy` and `refresh` reserve TUF versions and record
+> published timestamp and snapshot fingerprints in `.tuf-publication.json`
+> (`"format": 1`) inside your private publishing repository. Back it up with
+> the repository and keep it private to the signing account—CPS never trusts
+> the web root for versions or fingerprints.
 
-If the record is lost, restore a trusted backup, or pass `--initial-version`
-with the highest version previously published or reserved, from
-signing-host records. Deploy once with that setting to create the record. A
-new web root starts at version 1.
+If `.tuf-publication.json` is lost, restore a trusted backup or deploy once
+with `--initial-version` set to the highest version previously published or
+reserved (from signing-host logs). A brand-new web root starts at version `1`.
 
-Run `bash tests/deploy-mirror.sh` to exercise publishing and syncing a
-disposable mirror through the release adapter. It needs `tuftool`. Run
-`bash tests/repository-infrastructure.sh` to exercise the workspace,
-replicas, client failover, and mirror ranking.
+To exercise the full mirror stack locally, run `bash tests/deploy-mirror.sh`
+(requires `tuftool`) and `bash tests/repository-infrastructure.sh` (covers
+workspaces, replicas, client failover, and mirror ranking).
+
+<details markdown="1">
+<summary>What deploy writes and verifies</summary>
+
+- `deploy` verifies the staged release from the original TUF root just as a
+  fresh client would, writes `publisher.json` containing the original TUF root
+  and publisher trust root, and replaces `metadata/timestamp.json` last.
+- The generated NGINX config serves `metadata/timestamp.json` with revalidation
+  so clients pick up new releases promptly.
+- `refresh` re-signs only the timestamp (plus the snapshot when about to
+  expire). See [Refreshing metadata without the targets key](#refreshing-metadata-without-the-targets-key).
+
+</details>
 
 ## Release keys and external signers
 
-The root role stays offline. The online roles have different exposure:
+Keep the TUF `root` key strictly offline, and match each online key's storage to
+its blast radius:
 
 | Role | Needed for | Compromise allows |
 | --- | --- | --- |
@@ -466,40 +517,45 @@ The root role stays offline. The online roles have different exposure:
 | `snapshot` | Each release, and a refresh when the snapshot is about to expire | Mixing role versions, which clients' rollback checks limit |
 | `timestamp` | Each release and the routine refresh | Freezing clients on old metadata until the snapshot and targets expire |
 
-Keep the targets key off the host that runs the daily refresh, or in a
-hardware token, and supply it only when you deploy a new catalog. Give the
-targets and snapshot roles lifetimes that cover the longest expected gap
-between releases. Clients reject metadata once the targets role expires,
-whatever the timestamp says.
+> **Warning:** Keep the `targets` key off the daily refresh host (or inside a
+> hardware token attached only for deployments). Set `targets` and `snapshot`
+> lifetimes longer than your maximum gap between releases—clients reject
+> metadata once `targets` expires even if `timestamp` is fresh.
 
-`cps repo sign-export` and `cps repo refresh-metadata` accept each role key
-as one of these key sources:
+### Key sources and key directory layout
 
-- `PATH` or `file:PATH` names a private key file that CPS reads. Use PKCS#8
-  Ed25519 or ECDSA P-256 keys in DER or PEM form, or RSA keys in PEM form.
-- `command:DESCRIPTOR` names an external signer. CPS passes it the bytes to
-  sign and verifies the returned signature against the declared public key.
+`cps repo sign-export` and `cps repo refresh-metadata` accept either a key file
+(`PATH` or `file:PATH` for PKCS#8 Ed25519/ECDSA P-256 DER/PEM or RSA PEM) or an
+external signer (`command:DESCRIPTOR`) for `--targets-key`, `--snapshot-key`,
+and `--timestamp-key`. Repeat role flags to meet multi-signature thresholds.
 
-Repeat `--targets-key`, `--snapshot-key`, or `--timestamp-key` to supply
-several keys for a role. The TUF root sets which keys belong to each role
-and how many signatures it needs. Use `tuftool root set-threshold` and
-repeat `tuftool root gen-rsa-key` on the provisioning machine. CPS checks
-that every supplied key belongs to its role and that the keys meet the
-root's threshold before it signs, and rejects a key listed twice.
+`cps repo deploy` and `cps repo refresh` auto-discover keys inside `--key-dir`
+by filename for each role (`targets`, `snapshot`, `timestamp`, and optionally
+`objects`):
 
-The 16 `objects-*` delegations carry the content targets. By default they
-use the first targets key with a threshold of 1. Pass `--objects-key` one
-or more times with `--objects-threshold N` to delegate them to their own
-keys. The targets role records these keys, so changing them takes effect
-with the next release.
+- Key files: `ROLE.pem`, `ROLE.der`, `ROLE-NAME.pem`, `ROLE-NAME.der`
+- Signer descriptors: `ROLE.signer.kdl`, `ROLE-NAME.signer.kdl`
 
-`cps repo deploy` and `cps repo refresh` read key sources from the
-`--key-dir` directory. For each role (`targets`, `snapshot`, `timestamp`,
-and optionally `objects`), they use `ROLE.pem`, `ROLE.der`, and their
-`ROLE-NAME` forms as key files, and `ROLE.signer.kdl` and
-`ROLE-NAME.signer.kdl` as signer descriptors. List several files for a role
-to meet its threshold. Only the roles that the operation needs are read, so
-a refresh host can hold just the timestamp key.
+Only the roles needed by the current command are read, so a refresh host can
+hold only `timestamp`.
+
+<details markdown="1">
+<summary>Multi-signature thresholds and dedicated objects-* keys</summary>
+
+- Configure multi-signature thresholds in the TUF root using
+  `tuftool root set-threshold` and repeated `tuftool root gen-rsa-key`. CPS
+  verifies role membership and thresholds before signing and rejects duplicate
+  keys.
+- By default, the 16 `objects-*` delegations use the first `targets` key with a
+  threshold of `1`. Pass `--objects-key` (one or more times) and
+  `--objects-threshold N` to delegate them to dedicated keys; because `targets`
+  records those keys, changes take effect on the next release.
+
+</details>
+
+### Signer descriptor format
+
+Point a `command:` key source at a KDL descriptor:
 
 ```kdl
 schema-version 1 kind="signer"
@@ -508,21 +564,19 @@ public-key "timestamp.pub"
 timeout-seconds 30
 ```
 
-`command` gives an absolute program path and up to 64 fixed arguments. CPS
-runs it directly, without a shell, and adds no arguments. `public-key`
-names the declared public key, relative to the descriptor: a PEM
-SubjectPublicKeyInfo for RSA, ECDSA P-256, or Ed25519, an Ed25519 DER key,
-or the hexadecimal Ed25519 form used in TUF metadata. Convert an RSA private
-key's public half with `openssl pkey -in timestamp.pem -pubout -out timestamp.pub`.
-`timeout-seconds` is optional, from 1 to 600, and defaults to 30.
+`command` is an absolute executable path plus up to 64 fixed arguments, run
+directly without a shell (CPS appends no extra arguments). `public-key` resolves
+relative to the descriptor (PEM SubjectPublicKeyInfo for RSA/ECDSA P-256/Ed25519,
+Ed25519 DER, or TUF hex Ed25519; extract an RSA public key with
+`openssl pkey -in timestamp.pem -pubout -out timestamp.pub`). `timeout-seconds`
+is optional (`1` to `600`, default `30`).
 
 ### Refreshing metadata without the targets key
 
-`cps repo refresh-metadata` signs a new `timestamp.json` over the published
-snapshot. With `--snapshot-key` and `--snapshot-expires`, it also signs a
-new snapshot with the same role versions and digests. It reads only the
-root and the published versioned snapshot, so it needs neither the export
-nor the targets key.
+`cps repo refresh-metadata` signs a fresh `timestamp.json` over the already
+published versioned snapshot without needing the export directory or the
+`targets` key. Pass `--snapshot-key` and `--snapshot-expires` as well when the
+snapshot also needs re-signing:
 
 ```sh
 cps repo refresh-metadata --tuf-root root.json --snapshot mirror/metadata/7.snapshot.json \
@@ -530,119 +584,159 @@ cps repo refresh-metadata --tuf-root root.json --snapshot mirror/metadata/7.snap
     --version 8 --timestamp-expires 2026-11-17T00:00:00Z --output refreshed
 ```
 
-CPS verifies the snapshot's signatures against the root and requires the
-new version to be higher than the snapshot's. The output directory holds
-`timestamp.json` and, when re-signed, `VERSION.snapshot.json`. Publish the
-snapshot before the timestamp.
+The output directory contains `timestamp.json` and, if re-signed,
+`VERSION.snapshot.json` (always publish the snapshot before the timestamp).
 
-`cps repo refresh` uses this signing step for the catalog recorded as
-deployed. It locates the snapshot from its publication record and checks the
-published snapshot and roles against the recorded digests before signing. It re-signs the snapshot
-when it would expire within a day of the new timestamp, and fails if no
-snapshot key is present then. It warns when the targets role expires within
-14 days and fails once it has expired. A refresh requires the active root
-to be published already. Publish a new root with `cps repo deploy`.
+<details markdown="1">
+<summary>Refresh checks and what cps repo refresh automates</summary>
+
+- `refresh-metadata` verifies the snapshot's signatures against the root and
+  requires `--version` to be strictly higher than the snapshot's version.
+- `cps repo refresh` automates this for the deployed catalog: it finds the
+  snapshot from `.tuf-publication.json`, checks published snapshot and role
+  digests before signing, automatically re-signs the snapshot when it would
+  expire within 1 day of the new timestamp (failing if no snapshot key is
+  present), warns when `targets` expires within 14 days, and fails once
+  `targets` has expired.
+- `refresh` expects the active TUF root to be published already (introduce new
+  roots with `cps repo deploy`).
+
+</details>
 
 ### External signer protocol
 
-An external signer lets a small helper reach a PKCS#11 token, an HSM, or a
-cloud KMS without CPS linking those libraries. The same descriptors serve
-TUF role keys, publisher root and catalog keys, and builder keys. Protocol
-version 1 works as follows:
+External signers let a small helper script talk to a PKCS#11 token, HSM, or
+cloud KMS without linking those libraries into CPS. The same descriptor format
+works for TUF roles, publisher root and catalog keys, and builder keys.
 
-- CPS executes the program with the descriptor's arguments and its own
-  environment, plus `CPS_SIGNER_PROTOCOL=1`, `CPS_SIGNER_CONTEXT` (`tuf`,
-  `catalog`, `trust-root`, or `attestation`), `CPS_SIGNER_KEY_ID` (the TUF
-  key ID, or the SHA-256 of the Ed25519 public key otherwise), and
-  `CPS_SIGNER_ALGORITHM` (`ed25519`, `rsassa-pss-sha256`, or
-  `ecdsa-sha2-nistp256`).
-- Stdin carries the exact message bytes followed by end of file. For TUF
-  this is the canonical JSON of the role. For a catalog or trust root it is
-  the domain prefix, such as `cps signed catalog root v1` and a newline,
-  followed by the payload. The helper signs the message itself. For RSA, use
-  PSS with SHA-256 and a 32-byte salt. ECDSA signatures are DER.
-- The helper writes only the raw signature bytes to stdout, at most 2048
-  bytes, and exits with status 0. Stderr reaches the operator.
-- Any other exit status, a signal, an empty or oversized output, or a
-  signature that does not verify fails the operation. CPS writes nothing.
-- When the timeout expires, CPS kills the helper's process group and fails.
+Use [`tests/support/openssl-signer.sh`](../../tests/support/openssl-signer.sh)
+as a starter template, and see
+[Sign with several catalog keys or an external signer](publishing.md#sign-with-several-catalog-keys-or-an-external-signer).
 
-Publisher root, catalog, and builder keys are Ed25519. TUF role keys can
-also be RSA or ECDSA P-256.
-[`tests/support/openssl-signer.sh`](../../tests/support/openssl-signer.sh)
-is a minimal helper that signs with a local key file. Use it as a template.
-See also [Sign with several catalog keys or an external signer](publishing.md#sign-with-several-catalog-keys-or-an-external-signer).
+<details markdown="1">
+<summary>External signer protocol v1 specification</summary>
+
+1. **Invocation & environment:** CPS runs the descriptor's command and fixed
+   arguments with its own environment plus:
+   - `CPS_SIGNER_PROTOCOL=1`
+   - `CPS_SIGNER_CONTEXT`: `tuf`, `catalog`, `trust-root`, or `attestation`
+   - `CPS_SIGNER_KEY_ID`: the TUF key ID, or the SHA-256 of the Ed25519 public
+     key otherwise
+   - `CPS_SIGNER_ALGORITHM`: `ed25519`, `rsassa-pss-sha256`, or
+     `ecdsa-sha2-nistp256`
+2. **Input (`stdin`):** Exact message bytes followed by EOF. For TUF this is the
+   role's canonical JSON; for catalogs or trust roots it is the domain prefix
+   (such as `cps signed catalog root v1` + newline) followed by the payload.
+   Sign the message itself (RSA uses PSS with SHA-256 and a 32-byte salt; ECDSA
+   outputs DER).
+3. **Output (`stdout` / `stderr`):** Write only the raw signature bytes (at most
+   2048 bytes) to `stdout` and exit `0`. `stderr` is forwarded to the operator.
+4. **Failure & timeouts:** Any non-zero exit, signal, empty/oversized output,
+   or invalid signature aborts the operation without writing anything. If
+   `timeout-seconds` elapses, CPS kills the helper's process group and fails.
+
+Publisher root, catalog, and builder keys must be Ed25519; TUF role keys may be
+Ed25519, RSA, or ECDSA P-256.
+
+</details>
 
 ## Rotating publisher keys on a mirror
 
-Publisher key changes travel inside the catalog, so the mirror needs no
-change of its own. After a [trust root rotation](publishing.md#rotate-revoke-and-recover-keys)
-and a new or re-signed catalog, deploy that catalog as usual. The export's
-`trust-root.json` target then carries the newest version for clients that
-add the publisher by URL.
+Publisher key rotations ride inside signed catalogs, so the mirror needs no TUF
+root change:
 
-Pass the newest trust root version as `--trust-root` so that new clients
-bootstrap from it. `cps repo deploy` replaces the trust root in
-`publisher.json` only with a later version from the history of the catalog it
-deploys, and only after that catalog's timestamp is published. It refuses any
-other change to the bootstrap material, an older version than the one the
-mirror advertises, and an advertised version outside the catalog's history.
-A pin at any version the catalog carries, or at the version just before
-them, verifies the catalog, so clients that pinned an older version keep
-working after rotation.
+1. Complete the [trust root rotation](publishing.md#rotate-revoke-and-recover-keys)
+   and publish a new or re-signed catalog.
+2. Run `cps repo deploy` as usual, passing the newest trust root version as
+   `--trust-root` so new clients bootstrap from it.
+
+The export's `trust-root.json` target automatically carries the newest version
+for URL-added clients, and existing clients follow the rotation seamlessly.
+
+<details markdown="1">
+<summary>How deploy validates trust-root updates in publisher.json</summary>
+
+- `cps repo deploy` updates the trust root in `publisher.json` only to a newer
+  version present in the deployed catalog's history, and only after publishing
+  that catalog's timestamp.
+- It rejects older versions, versions outside the catalog's history, or any
+  other change to bootstrap material.
+- Existing clients pinned to any version in the catalog's history (or the
+  version right before it) keep verifying without interruption.
+
+</details>
 
 ## Rotating a mirror's TUF root
 
-Keep `--tuf-root` pointing to the original bootstrap root. On the
-offline signing machine, prepare a root one version higher than the current
-root. Sign it with enough keys to satisfy both the current and new root
-thresholds. With `tuftool`, first sign `next-root.json` with the new root
-keys. Then run `tuftool root sign next-root.json --cross-sign current-root.json`
-with the previous root keys. This appends the previous root signatures. For
-a 2-of-3 root, the two remaining keys can authorize a successor that
-revokes the third. A signature from a key authorized by both roots counts
-toward both thresholds.
+Keep `--tuf-root` pointing at your original bootstrap root throughout the
+lifetime of the mirror. To rotate the TUF root:
 
-Copy the signed successor to the signing host and pass its path as
-`--active-tuf-root`. If you also rotated the online roles, point
-`--key-dir` at the matching release keys. Run `cps repo deploy` for the
-deployed catalog. The active root must be
-the latest published root or its immediate successor.
+1. On your offline signing machine, create a successor root one version higher
+   than the current root and cross-sign it with enough keys to meet **both** the
+   current and new root thresholds. With `tuftool`, sign `next-root.json` with
+   the new root keys first, then run
+   `tuftool root sign next-root.json --cross-sign current-root.json`.
+2. Copy `next-root.json` to the signing host, pass it as `--active-tuf-root`
+   (updating `--key-dir` if you also rotated online role keys), and run
+   `cps repo deploy` for the deployed catalog.
 
-`cps repo deploy` verifies the chain from the bootstrap root before publishing,
-retains every versioned root file, and publishes the new root just before
-the new timestamp, because the new root may revoke the old timestamp key.
-Existing clients pick up the successor on sync. Later deployments and
-timestamp refreshes, including the refresh timer, sign with the newest root
-the web root publishes, so `--active-tuf-root` is needed only to introduce a
-new root. Replicas follow the rotation on their next run.
+Once published, later deploys and refreshes (including the refresh timer) pick
+up the newest published root automatically, so you only need `--active-tuf-root`
+when introducing a new root.
+
+<details markdown="1">
+<summary>Chain verification and threshold details</summary>
+
+- For a 2-of-3 root, the two remaining keys can authorize a successor that
+  revokes the third; a key authorized in both roots counts toward both
+  thresholds.
+- The active root must be either the latest published root or its immediate
+  successor.
+- `cps repo deploy` verifies the full chain from the bootstrap root, keeps every
+  versioned root file, and writes the new root right before the new timestamp
+  (since the new root may revoke the old timestamp key). Existing clients and
+  replicas follow the rotation automatically on their next sync.
+
+</details>
 
 ## Publishing and verifying signed mirror release notes
 
-To publish notes for the bundled mirror, install GitHub CLI and OpenSSH on
-the signing host. Configure `CPS_MIRROR_URL`, the mirror paths, and
-`CPS_RELEASE_NOTES_SIGNING_KEY` in its private configuration. Use an
-Ed25519 OpenSSH key kept outside the HTTPS directory with the trusted root
-and publisher trust root. Provide the signing host with GitHub credentials
-scoped to publishing releases, `GH_REPO` for the repository, and
-`GITHUB_SHA` for the reviewed release commit.
+### Configure and publish release notes
 
-After deployment, run
-`bash ci/publish-release-notes.sh PUBLISHER DEPLOYED_CATALOG_SHA256` on the
-signing host. The `publisher.json` descriptor declares `"schema_version": 1`
-and `"kind": "publisher-bootstrap"`. The script checks it against the
-trusted TUF root and publisher trust root and publishes an optional GitHub
-Release with `release-notes.md` and `release-notes.md.sig`. The signed notes
-identify the publisher, mirror URL, catalog digest, the SHA-256 fingerprints
-of the TUF root and trust root files, and the fingerprint of each root key,
-which clients can pass to `cps publisher add --expect-root-key`. The script
-needs `python3` to read the trust root. Rerun the command with the same
-catalog to retry.
+After deploying a mirror, you can publish a signed GitHub Release containing the
+mirror URL, catalog digest, and trust-anchor fingerprints:
 
-For independent verification of the release notes, obtain the notes
-signer's public key through a trusted channel. With that key in
-`cps-release-notes.pub`, download both GitHub release assets and verify
-them.
+```sh
+bash ci/publish-release-notes.sh PUBLISHER DEPLOYED_CATALOG_SHA256
+```
+
+Rerun with the same catalog digest to retry safely. Test the workflow locally
+with `bash tests/release-notes.sh` (uses a disposable key and local GitHub CLI
+fixture).
+
+<details markdown="1">
+<summary>Signing host prerequisites and release asset format</summary>
+
+- Install `gh`, `ssh-keygen`, `python3`, and `jq` on the signing host.
+- Configure `CPS_MIRROR_URL`, your mirror paths, `GH_REPO`, `GITHUB_SHA` (the
+  reviewed release commit), GitHub credentials scoped to publishing releases,
+  and `CPS_RELEASE_NOTES_SIGNING_KEY` (an Ed25519 OpenSSH private key kept
+  outside the HTTPS directory beside the TUF root and publisher trust root).
+- The script checks `publisher.json` (`"schema_version": 1`,
+  `"kind": "publisher-bootstrap"`) against your trusted TUF root and publisher
+  trust root, then publishes a GitHub Release tagged
+  `cps-mirror-<CATALOG_SHA256>` with `release-notes.md` and
+  `release-notes.md.sig`.
+- The signed notes list the publisher, mirror URL, catalog digest, SHA-256
+  fingerprints of the TUF root and trust root files, and every root key
+  fingerprint for `cps publisher add --expect-root-key`.
+
+</details>
+
+### Verify release notes independently
+
+Put the notes signer's public key in `cps-release-notes.pub` (obtained through a
+trusted channel), download both release assets, and verify with `ssh-keygen`:
 
 ```sh
 printf 'cps-release namespaces="cps-release-notes" %s\n' \
@@ -651,8 +745,5 @@ ssh-keygen -Y verify -f cps-release-allowed-signers -I cps-release \
     -n cps-release-notes -s release-notes.md.sig < release-notes.md
 ```
 
-Run `bash tests/release-notes.sh` to test signing and publication retries
-with a disposable signing key and a local GitHub CLI fixture.
-
-Clients can [configure and sync a mirror](../client/mirrors.md) after you
-provide the trust anchors.
+Once your trust anchors are distributed, clients can
+[configure and sync a mirror](../client/mirrors.md).

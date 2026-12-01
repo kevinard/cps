@@ -1,10 +1,16 @@
 # Format specifications
 
+[Documentation](../README.md) · [CLI reference](README.md)
+
 This page specifies the bytes of the formats whose exact spelling matters:
 documents that are signed or digested, and records CPS keeps across
-versions. Each specification has a golden fixture under
-[`tests/golden`](../../tests/golden), and a test checks that CPS writes the
-fixture byte for byte. A change to one of these fixtures is a format change.
+versions. Golden fixtures under [`tests/golden`](../../tests/golden) pin
+canonical package manifests (`package-manifest.kdl`) and Ed25519
+keys/signatures (`ed25519-*.der`, `ed25519-catalog-signature.hex`), and unit
+tests check that CPS writes them byte for byte. A change to one of these
+fixtures is a format change.
+
+## On this page
 
 - [Canonical manifest text](#canonical-manifest-text)
 - [Signed envelopes](#signed-envelopes)
@@ -31,8 +37,9 @@ level deeper, and a line at the node's own indentation holding `}` closes
 the block. A node without children has no block, not even an empty one.
 
 **Names.** A node name or property key is written bare when it is an ASCII
-letter followed by ASCII letters, digits, `-`, `_`, or `.`, and as a quoted
-string otherwise.
+letter followed by ASCII letters, digits, `-`, `_`, or `.` and is not a KDL 2.0
+reserved word (`true`, `false`, `null`, `inf`, `nan`), and as a quoted string
+otherwise.
 
 **Values.** Strings are always quoted, never bare or raw. Inside a string,
 `\` is written `\\` and `"` is written `\"`; line feed, carriage return,
@@ -65,7 +72,10 @@ these properties in this order, each only when set: `publisher`, `version`,
    `size`, and `capabilities`; for `dir`, `mode`; for `symlink` and
    `hardlink`, `target`. Then `owner` and `group`, each only when it names
    an account other than `root` and never on `hardlink`, then `facet`, then
-   `architecture` and the `variant.NAME` selectors in name order.
+   all variant selectors in alphabetical order of variant name (with
+   `architecture` written bare and every other variant written as
+   `variant.NAME`, so a variant sorting before `architecture` such as
+   `variant.abi` precedes `architecture`).
 6. `sysusers`, `tmpfiles`, and `preset` nodes in the order declared.
 7. `trigger` nodes in the order declared, with `timeout` when set and a block
    holding `run` with the handler and its arguments, then `watch`, `output`,
@@ -84,7 +94,7 @@ whatever the threshold.
 
 | Envelope | Signs | Specification |
 | --- | --- | --- |
-| CPS envelope, `{"signed":…,"signatures":[{"keyid":…,"sig":…}]}`, with hexadecimal signatures over a domain prefix and the payload | Catalog roots (`cps signed catalog root v1`) and publisher trust roots (`cps publisher trust root v1`) | [Signed catalog format](../publisher/publishing.md#signed-catalog-format) |
+| CPS envelope, `{"signed":…,"signatures":[{"keyid":…,"sig":…}]}`, with hexadecimal signatures over a domain prefix (followed by `\n`) and the payload | Catalog roots (`cps signed catalog root v1\n`) and publisher trust roots (`cps publisher trust root v1\n`) | [Signed catalog format](../publisher/publishing.md#signed-catalog-format) |
 | DSSE, `{"payloadType":…,"payload":…,"signatures":[{"keyid":…,"sig":…}]}`, with base64 signatures over the DSSE pre-authentication encoding | In-toto build statements | [Building and publishing with signed evidence](../maintainer/builds.md#building-and-publishing-with-signed-evidence) |
 
 Build statements keep DSSE so that in-toto tooling can read them. The
@@ -114,7 +124,7 @@ another ID.
 | `loader/loader.conf` | The systemd-boot configuration. CPS owns the `default ID.conf` line, which names a known-good entry once the first environment is registered, and a `preferred ID.conf` line while a trial is selected. Every other line belongs to the administrator. |
 | `loader/entries/ID.conf` | The Type #1 entry of a known-good environment. |
 | `loader/entries/ID+LEFT.conf`, `ID+LEFT-DONE.conf` | A trial with systemd-boot boot counting: `LEFT` attempts remain and `DONE` were used. `ID+0-DONE.conf` is an exhausted trial. systemd-bless-boot renames a blessed trial to `ID.conf`. |
-| `loader/entries/ID.cps-destroy` | The entry of an environment that `cps boot destroy` withdrew from systemd-boot before it removed the root and boot files. |
+| `loader/entries/ENTRY.cps-destroy`, `EFI/cps-uefi/ENTRY.cps-destroy` | The entry of an environment that `cps boot destroy` withdrew before removing the root and boot files, replacing `.conf` on the existing filename (preserving any boot-counting suffix, such as `ID+0-2.cps-destroy`). |
 | `EFI/cps/ID/vmlinuz.efi`, `EFI/cps/ID/initramfs.img` | The kernel and initramfs of a split entry. |
 | `EFI/cps/ID/uki.efi` | The signed unified kernel image of a UKI entry. |
 | `EFI/cps-uefi/ID.conf` | The record of a known-good environment that boots directly from the firmware, with the same body as a Type #1 entry. systemd-boot does not read this directory. |
@@ -145,7 +155,7 @@ that finishes it:
 | State | Finished by |
 | --- | --- |
 | `.cps-tmp-*` files | Any CPS operation that takes the ESP lock exclusively removes them first, since every writer holds that lock. |
-| An entry renamed to `ID.cps-destroy` | `cps boot destroy ID`. Every other operation refuses to reuse that ID. |
+| An entry renamed to `*.cps-destroy` | `cps boot destroy ID`. Every other operation refuses to reuse that ID. |
 | A direct UEFI record `ID+0-1.conf` | `cps boot bless`, which promotes the verified trial. |
 | A `preferred` line naming an exhausted trial | Nothing: systemd-boot ignores it and boots `default`. The next activation replaces it, and destroying the trial, as `cps boot discard-trial` and pruning do, removes it first. |
 | A capture, UKI, or kernel-install scratch directory | The next capture into the same directory, UKI build, or kernel preparation in the same image. Each scratch directory, named `.cps-capture-*`, `.cps-uki-*`, or `.kernel-install-*`, is locked with `flock` by the process using it, and only unlocked ones are removed. |
