@@ -229,6 +229,9 @@ pub(crate) struct Inspected {
     pub(crate) trusted: bool,
 }
 
+/// The staging entry that holds the object a write replaced or removed.
+pub(crate) const RETIRED: &str = "retired";
+
 /// What a concurrent writer to a path changes: which object it is, its
 /// type and permissions, its size, and its modification time. Renames and
 /// links change only the ctime, which this leaves out.
@@ -711,7 +714,7 @@ impl Root {
 
     /// Publish `node` at `path`, where CPS last saw `expected`: absent, or
     /// the object with that identity. The object that was actually at the
-    /// path moves to the staging entry `retired`, and if it is not the one
+    /// path moves to the staging entry [`RETIRED`], and if it is not the one
     /// CPS inspected, it goes back to the path and the write fails. Another
     /// writer's newer version therefore never disappears unnoticed.
     pub(crate) fn replace(
@@ -721,10 +724,10 @@ impl Root {
         payload: Option<ReplacementSource<'_>>,
         staging: &File,
         expected: Option<Identity>,
-        retired: &str,
         syncs: &mut DirSyncs,
     ) -> Result<()> {
         validate_path(path)?;
+        let retired = RETIRED;
         let (parent, leaf) = self.parent(path)?;
         // A crash can leave an incomplete temporary object. The destination
         // is either untouched or has the complete object after rename.
@@ -788,17 +791,17 @@ impl Root {
     }
 
     /// Remove the object at `path`, which CPS last saw with identity
-    /// `expected`, by moving it to the staging entry `retired`. A different
+    /// `expected`, by moving it to the staging entry [`RETIRED`]. A different
     /// object goes back to the path and the removal fails.
     pub(crate) fn remove_checked(
         &self,
         path: &str,
         staging: &File,
         expected: Identity,
-        retired: &str,
         syncs: &mut DirSyncs,
     ) -> Result<()> {
         validate_path(path)?;
+        let retired = RETIRED;
         let (parent, leaf) = self.parent(path)?;
         remove_entry(staging, retired)?;
         syncs.parent_of(path);
@@ -1473,15 +1476,7 @@ mod tests {
         };
         let mut syncs = DirSyncs::default();
         let replace = |expected, syncs: &mut DirSyncs| {
-            root.replace(
-                "file",
-                &node,
-                payload()?,
-                stage.as_file(),
-                expected,
-                "retired",
-                syncs,
-            )
+            root.replace("file", &node, payload()?, stage.as_file(), expected, syncs)
         };
 
         // A new path is never published over one that appeared meanwhile.
@@ -1517,12 +1512,12 @@ mod tests {
         fs::remove_file(temp.path().join("file"))?;
         fs::write(temp.path().join("file"), "again")?;
         let error = root
-            .remove_checked("file", stage.as_file(), inspected, "retired", &mut syncs)
+            .remove_checked("file", stage.as_file(), inspected, &mut syncs)
             .unwrap_err();
         assert!(error.is::<PathChanged>(), "{error:#}");
         assert_eq!(fs::read_to_string(temp.path().join("file"))?, "again");
         let inspected = root.identity("file")?.unwrap();
-        root.remove_checked("file", stage.as_file(), inspected, "retired", &mut syncs)?;
+        root.remove_checked("file", stage.as_file(), inspected, &mut syncs)?;
         assert!(!temp.path().join("file").exists());
         Ok(())
     }

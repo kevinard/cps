@@ -1641,9 +1641,6 @@ fn write_files(
     Ok(())
 }
 
-/// The staging entry that holds the object a write replaced or removed.
-const RETIRED: &str = "retired";
-
 /// Executes a transaction's writes against the image root.
 struct Writer<'a, F> {
     root: &'a Root,
@@ -1818,7 +1815,6 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                     payload,
                     self.stage.as_file(),
                     identity,
-                    RETIRED,
                     &mut self.syncs,
                 )?;
             }
@@ -1826,7 +1822,6 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                 &write.path,
                 self.stage.as_file(),
                 identity.with_context(|| format!("{} disappeared", write.path))?,
-                RETIRED,
                 &mut self.syncs,
             )?,
         }
@@ -1836,7 +1831,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             Some(Node::File { sha256, .. }) => Some(sha256.as_str()),
             _ => None,
         };
-        self.stage.keep_staged(RETIRED, keep)?;
+        self.stage.keep_staged(root::RETIRED, keep)?;
         (self.after_write)(write);
         Ok(())
     }

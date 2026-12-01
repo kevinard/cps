@@ -72,7 +72,7 @@ pub(crate) fn git_toolchain_template(template: &str, default: Option<&Path>) -> 
          default= toolchain",
     )?;
     let bytes = read_limited(
-        File::open(&default)
+        File::open(default)
             .with_context(|| format!("opening default Git toolchain {}", default.display()))?,
         RECIPE_LIMIT,
     )?;

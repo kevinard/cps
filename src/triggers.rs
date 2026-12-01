@@ -1469,7 +1469,7 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                     remove_tree(root, path, &mut syncs)?;
                 }
                 match root.inspect(path)? {
-                    None => root.replace(path, node, None, staging, None, "retired", &mut syncs)?,
+                    None => root.replace(path, node, None, staging, None, &mut syncs)?,
                     Some(current) if current == *node => {}
                     Some(_) => root.set_directory_metadata(&root.dir(path)?, node)?,
                 }

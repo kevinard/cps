@@ -1228,7 +1228,6 @@ pub(crate) fn build(
     Ok((plan, next, receipts))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// What an upgrade selects beyond its request, from the saved plan when one
 /// is being applied: tracked Git commits, deferred publishers, and the
 /// live-only filter.
@@ -1306,6 +1305,7 @@ fn check_committed(image: &Image, state: &State) -> Result<BTreeMap<String, Mana
     Ok(paths)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_update_diagnostics(
     image: &Image,
     mut state: State,
