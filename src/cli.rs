@@ -585,6 +585,9 @@ enum DebugCommand {
         /// New path for the restored object or archive (must not exist)
         #[arg(short, long)]
         output: PathBuf,
+        /// Refuse to write a restored file larger than this many bytes
+        #[arg(long, value_name = "BYTES", default_value_t = crate::debug::RESTORE_LIMIT)]
+        max_size: u64,
     },
 }
 
@@ -3944,8 +3947,9 @@ fn run(command: Command) -> Result<Exit> {
                 input,
                 symbols,
                 output,
+                max_size,
             } => {
-                crate::restore_debug(&input, &symbols, &output)?;
+                crate::restore_debug(&input, &symbols, &output, max_size)?;
                 println!("Restored {}", output.display());
             }
         },

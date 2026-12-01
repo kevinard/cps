@@ -20,7 +20,7 @@
 .SS "\&cps debug restore"
 \&Recreate an unstripped file from its stripped file and CPS debug delta
 .PP
-.B \&cps debug restore \-\-symbols <SYMBOLS> \-\-output <OUTPUT> <INPUT>
+.B \&cps debug restore [OPTIONS] \-\-symbols <SYMBOLS> \-\-output <OUTPUT> <INPUT>
 .PP
 .B Arguments
 .TP
@@ -34,6 +34,9 @@
 .TP
 .B \&\-o, \-\-output <OUTPUT>
 \&New path for the restored object or archive (must not exist)
+.TP
+.B \&\-\-max\-size <BYTES>
+\&Refuse to write a restored file larger than this many bytes [default: 8589934592]
 .TP
 .B \&\-h, \-\-help
 \&Print help

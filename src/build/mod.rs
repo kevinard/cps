@@ -64,6 +64,9 @@ pub(crate) enum BuildToolchain<'a> {
     Config(&'a Path),
 }
 
+/// The default largest file a build may write.
+pub(crate) const FILE_BYTES: u64 = 8 << 30;
+
 /// Host-side limits for each sandbox run and the collected package outputs.
 pub(crate) struct BuildWorker {
     pub(crate) timeout_secs: u64,
@@ -105,7 +108,7 @@ impl Default for BuildWorker {
         Self {
             timeout_secs: 3600,
             scratch_bytes: 8 << 30,
-            file_bytes: 8 << 30,
+            file_bytes: FILE_BYTES,
             output_bytes: 16 << 30,
             log_bytes: 16 << 20,
             jobs: None,
@@ -900,7 +903,7 @@ fn run(
                 status.success(),
                 "stripping ELF outputs failed with {status}"
             );
-            strip::finish(output.path(), &splits)?;
+            strip::finish(&root, &splits)?;
             for (manifest, actions) in manifests.iter_mut().zip(debug) {
                 manifest.action.extend(actions);
                 manifest
