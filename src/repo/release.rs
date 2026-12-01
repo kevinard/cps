@@ -703,14 +703,31 @@ fn last_refresh(directory: &Root) -> Option<u64> {
     std::str::from_utf8(&bytes).ok()?.trim_end().parse().ok()
 }
 
+/// Seconds since the refresh at `last`, or `None` when the clock reads
+/// earlier than that refresh. A clock moved backwards then makes the cache
+/// count as stale rather than fresh.
+fn refresh_age(now: u64, last: u64) -> Option<u64> {
+    now.checked_sub(last)
+}
+
+/// The latest time known to have passed: the clock, or a later recorded
+/// refresh. Expiry checks use it, so moving the clock back cannot make an
+/// expired trust root valid again.
+fn known_time(now: u64, last: Option<u64>) -> Result<jiff::Timestamp> {
+    let latest = last.map_or(now, |last| last.max(now));
+    Ok(jiff::Timestamp::from_second(i64::try_from(latest)?)?)
+}
+
 pub(crate) fn freshness(
     publisher: &Publisher,
     policy: RefreshPolicy,
 ) -> Result<PublisherFreshness> {
     // Reporting reads the cache without requiring the sync account.
     let directory = Root::open(&publisher.repo)?.subdir(".tuf")?;
+    let now = unix_now();
     let last_refreshed = last_refresh(&directory);
-    let age_seconds = last_refreshed.map(|time| unix_now().saturating_sub(time));
+    let age_seconds = last_refreshed.and_then(|time| refresh_age(now, time));
+    let known = known_time(now, last_refreshed)?;
     let metadata_expires = directory
         .file("trusted/timestamp.json")
         .ok()
@@ -720,7 +737,7 @@ pub(crate) fn freshness(
     let trust_root = current_trust_root(&publisher.repo, &publisher.name, &publisher.key).ok();
     let trust_unexpired = trust_root
         .as_ref()
-        .is_some_and(|root| root.check_unexpired().is_ok());
+        .is_some_and(|root| root.check_unexpired_at(known).is_ok());
     let beyond_policy = match (policy.defer_unavailable_hours, age_seconds) {
         (Some(hours), Some(age)) => age > hours.saturating_mul(3600) || !trust_unexpired,
         _ => true,
@@ -749,8 +766,15 @@ pub(crate) fn check_deferral(
         policy.defer_unavailable_hours.is_some(),
         "publisher {name} is {kind} and its refresh policy does not allow deferral"
     );
+    let known = known_time(
+        unix_now(),
+        Root::open(&publisher.repo)
+            .and_then(|repo| repo.subdir(".tuf"))
+            .ok()
+            .and_then(|directory| last_refresh(&directory)),
+    )?;
     current_trust_root(&publisher.repo, name, &publisher.key)
-        .and_then(|root| root.check_unexpired())
+        .and_then(|root| root.check_unexpired_at(known))
         .with_context(|| {
             format!("publisher {name} is {kind} and its cached catalog cannot be used past its trust root")
         })?;
@@ -1622,7 +1646,7 @@ async fn materialize(
         .transpose()?;
     if trusted.as_deref() != Some(&hash) {
         if let Some(previous) = trusted {
-            read_catalog(repo, &previous, publisher, key)?.check_successor(&catalog, &previous)?;
+            read_catalog(repo, &previous, publisher, key)?.check_successor(&catalog)?;
         }
         // Remember the signed catalog even when its payloads cannot be fetched.
         if !defer_checkpoint {
@@ -1651,7 +1675,7 @@ async fn materialize(
         for pin in retained {
             fetch_catalog(verified, repo, pin).await?;
             let previous = read_catalog(repo, pin, publisher, key)?;
-            previous.check_successor(&catalog, pin).with_context(|| {
+            previous.check_successor(&catalog).with_context(|| {
                 format!("checking retained catalog {pin} against current {hash}")
             })?;
             for required in required.iter().filter(|required| required.sha256 == pin) {
@@ -2142,7 +2166,7 @@ fn export_targets(
                 catalog
             } else {
                 let archived = read_catalog(repo, pin, publisher, key)?;
-                archived.check_successor(&catalog, pin).with_context(|| {
+                archived.check_successor(&catalog).with_context(|| {
                     format!("checking archive catalog {pin} against current {current}")
                 })?;
                 archived
@@ -2160,7 +2184,7 @@ fn export_targets(
     for pin in &retained {
         let previous = read_catalog(repo, pin, publisher, key)?;
         previous
-            .check_successor(&catalog, pin)
+            .check_successor(&catalog)
             .with_context(|| format!("checking retained catalog {pin} against current {hash}"))?;
         let release = catalog_snapshot(repo, previous, (*pin).to_owned())?;
         export_catalog(&root, stage.path(), &release, &mut blobs)?;
@@ -2179,7 +2203,7 @@ fn export_targets(
         for pin in pins {
             let previous = read_catalog(repo, pin, publisher, key)?;
             previous
-                .check_successor(&current, pin)
+                .check_successor(&current)
                 .with_context(|| format!("checking delta base catalog {pin}"))?;
             let previous = catalog_snapshot(repo, previous, pin.to_owned())?;
             delta::export(&root, stage.path(), &previous, &release, &mut seen)?;
@@ -2459,6 +2483,16 @@ mod tests {
             .block_on(async { transport.fetch(url).await?.into_vec().await })
             .unwrap_err();
         classify_refresh_failure(&anyhow::Error::new(error).context("refreshing publisher extras"))
+    }
+
+    #[test]
+    fn a_clock_moved_back_neither_freshens_a_cache_nor_revives_a_trust_root() -> Result<()> {
+        assert_eq!(refresh_age(1_000, 400), Some(600));
+        assert_eq!(refresh_age(400, 1_000), None);
+        assert_eq!(known_time(400, Some(1_000))?.as_second(), 1_000);
+        assert_eq!(known_time(1_000, Some(400))?.as_second(), 1_000);
+        assert_eq!(known_time(1_000, None)?.as_second(), 1_000);
+        Ok(())
     }
 
     #[test]

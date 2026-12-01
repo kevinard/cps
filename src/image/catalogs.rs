@@ -247,7 +247,7 @@ impl Image {
         if let Some(point) = settings.catalog_checkpoints.get(&publisher.name)
             && point.catalog != checkpoint.catalog
         {
-            read_checkpoint(&self.db, publisher, point)?.check_successor(next, &point.catalog)?;
+            read_checkpoint(&self.db, publisher, point)?.check_successor(next)?;
         }
         Ok(())
     }
@@ -284,7 +284,7 @@ impl Image {
         let previous = read_checkpoint(&self.db, publisher, point)?;
         let next = read_catalog(&publisher.repo, next, &publisher.name, &publisher.key)?;
         previous
-            .check_successor(&next, &point.catalog)
+            .check_successor(&next)
             .with_context(|| format!("checking catalog successor for {}", publisher.name))
     }
 }

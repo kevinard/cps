@@ -599,7 +599,7 @@ fn audit_archived<'a>(
                         if let Some((catalog, hash)) = &found
                             && hash != applied_hash
                         {
-                            applied.check_successor(catalog, applied_hash).context(
+                            applied.check_successor(catalog).context(
                                 "checking archived build admission against the applied catalog",
                             )?;
                         }

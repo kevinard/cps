@@ -7274,7 +7274,7 @@ fn withdrawal_pruning_keeps_pins_installed_packages_and_identities() -> Result<(
     assert!(format!("{error:#}").contains("was withdrawn and cannot be republished"));
     let previous = crate::repo::read_catalog(&f.repo, &installed, "canopa", &key)?;
     let next = crate::repo::read_catalog(&f.repo, &pruned, "canopa", &key)?;
-    previous.check_successor(&next, &installed)?;
+    previous.check_successor(&next)?;
     let refresh = plan(
         &f.root,
         Request::Install {

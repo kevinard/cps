@@ -182,7 +182,12 @@ impl TrustRoot {
 
     /// Reject a trust root that has expired.
     pub(crate) fn check_unexpired(&self) -> Result<()> {
-        if self.expires() <= Timestamp::now() {
+        self.check_unexpired_at(Timestamp::now())
+    }
+
+    /// Reject a trust root that had expired by `now`.
+    pub(crate) fn check_unexpired_at(&self, now: Timestamp) -> Result<()> {
+        if self.expires() <= now {
             return Err(TrustRootExpired {
                 version: self.version,
                 publisher: self.publisher.clone(),
