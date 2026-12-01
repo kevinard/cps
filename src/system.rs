@@ -29,7 +29,7 @@ use crate::{
     fetch_plan,
     git_install::{GitBuild, GitSource, GitStore},
     image::Image,
-    image::publishers::register_git_publisher,
+    image::publishers::{PublisherTarget, register_git_publisher},
     image::root::Root,
     kdl_format::{BtrfsConfig, ImageDefinition, read_image_definition},
     list_boot_environments,
@@ -63,6 +63,42 @@ pub(crate) struct System {
     plan_options: PlanOptions,
     base_only: bool,
     live_only: bool,
+}
+
+/// A Git commit built and ready to install.
+pub(crate) struct GitInstall {
+    /// The package ID of the build.
+    pub(crate) package: String,
+    /// The publisher this install registered. Remove it again if the install
+    /// does not go ahead.
+    pub(crate) added_publisher: Option<String>,
+}
+
+/// The running system as the target of a publisher edit. The environments
+/// lock keeps transactions and boot changes out while the edit runs.
+pub(crate) struct RunningImage<'a> {
+    system: &'a System,
+    _held: &'a EnvironmentsLock,
+}
+
+impl PublisherTarget for RunningImage<'_> {
+    fn root(&self) -> &Path {
+        Path::new(ROOT)
+    }
+
+    fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()> {
+        let boot = self.system.boot();
+        with_running_environment(
+            &boot.volume,
+            &boot.esp,
+            boot.activation.root_partuuid.as_deref(),
+            |root, id, revision| {
+                let mut image = Image::open_for_live_apply(root, id, revision)?;
+                image.require_clean()?;
+                edit(&mut image, true)
+            },
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -457,14 +493,23 @@ impl System {
         Ok(config)
     }
 
-    /// Prepare an explicitly selected Git commit and return its local package ID.
+    /// The running system as the target of a publisher edit.
+    pub(crate) fn running<'a>(&'a self, held: &'a EnvironmentsLock) -> RunningImage<'a> {
+        RunningImage {
+            system: self,
+            _held: held,
+        }
+    }
+
+    /// Build an explicitly selected Git commit and register its publisher.
+    /// Returns `None` when `approve` declines the build.
     pub(crate) fn prepare_git_install(
         &self,
         url: &str,
         reference: GitSnapshotRef<'_>,
         signatures: Option<GitSignatures>,
         approve: impl FnOnce(&GitChange) -> Result<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<GitInstall>> {
         self.check_running()?;
         let source = GitSource::new(url, reference, signatures)?;
         let build =
@@ -483,22 +528,29 @@ impl System {
         let toolchain = self.git_toolchain()?;
         let store = GitStore::open(self.publisher_cache(&source.publisher())?)?;
         let package = build.publish(&source, &store, toolchain)?;
+        let publisher = source.publisher();
         let boot = self.boot();
-        with_running_environment(
+        let added = with_running_environment(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
             |root, id, revision| {
+                let mut image = Image::open_for_live_apply(root, id, revision)?;
+                let added = image.publishers()?.get(&publisher).is_none();
                 register_git_publisher(
-                    &mut Image::open_for_live_apply(root, id, revision)?,
+                    &mut image,
                     source,
                     &store.repo(),
                     &store.trust_root(),
                     true,
-                )
+                )?;
+                Ok(added)
             },
         )?;
-        Ok(Some(package))
+        Ok(Some(GitInstall {
+            package,
+            added_publisher: added.then_some(publisher),
+        }))
     }
 
     /// Check opted-in Git sources and build the exact commits approved for this upgrade.

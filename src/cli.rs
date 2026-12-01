@@ -8,6 +8,7 @@ use std::{
     process::ExitCode,
 };
 
+use crate::image::publishers::PublisherTarget;
 use crate::query::{
     ManifestSource, PackageInfo, PackageRow, Scope, direct_dependencies, explain_package,
     list_facets, list_package_intent, list_packages, package_contents, package_info, path_owners,
@@ -33,7 +34,7 @@ use crate::{
     transaction_status, unmount_boot_environment, verify, verify_pristine, verify_rebuild,
     withdraw_package,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
@@ -1328,7 +1329,7 @@ enum PublisherCommand {
     /// Verify and append a publisher to the image's search order
     Add {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         /// Existing local repository
         #[arg(long, conflicts_with = "url", requires = "trust_root")]
         repo: Option<PathBuf>,
@@ -1358,7 +1359,7 @@ enum PublisherCommand {
     /// Replace one or more local repository paths as a single change
     SetRepository {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         #[arg(long, required = true, value_name = "PUBLISHER=PATH", value_parser = parse_repository)]
         repo: Vec<(String, PathBuf)>,
     },
@@ -1370,7 +1371,7 @@ enum PublisherCommand {
     /// Replace a publisher's locally configured builder keys and threshold
     SetBuildTrust {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         #[arg(long)]
         policy: PathBuf,
         /// Change admission policy without auditing existing packages
@@ -1387,13 +1388,13 @@ enum PublisherCommand {
     /// Search this publisher first when selecting new packages
     Prefer {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         name: String,
     },
     /// Remove a publisher that has no installed packages
     Remove {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         name: String,
     },
 }
@@ -2721,16 +2722,19 @@ fn change_system(
         }
         confirm(options.yes, "Build this Git commit?")
     };
+    let mut added_publisher = None;
     if let Some((url, reference, signatures)) = git {
-        let Some(package) =
+        let Some(install) =
             system.prepare_git_install(url, reference, signatures, &mut approve_git)?
         else {
             return Ok(());
         };
+        added_publisher = install.added_publisher;
         request = Request::Install {
-            packages: vec![package],
+            packages: vec![install.package],
         };
     }
+    let added_publisher = added_publisher.as_deref();
     let git_updates = if refresh
         && !flags.base_only
         && !flags.live_only
@@ -2751,6 +2755,7 @@ fn change_system(
     let mut change = match result {
         Ok(change) => change,
         Err(error) => {
+            forget_git_publisher(&system, &held, added_publisher);
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
                 return Ok(());
@@ -2827,6 +2832,9 @@ fn change_system(
     // the plan is still current once the lock is held again.
     drop(held);
     if !confirm(options.yes, "Proceed?")? {
+        if added_publisher.is_some() {
+            forget_git_publisher(&system, &system.lock()?, added_publisher);
+        }
         return Err(Canceled.into());
     }
     let held = system.lock()?;
@@ -4217,7 +4225,7 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             }
         }
         PublisherCommand::Add {
-            image,
+            target,
             repo,
             url,
             tuf_root,
@@ -4227,7 +4235,6 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             expect_root_key,
             name,
         } => {
-            let root = image.root;
             let credentials;
             let (name, url, tuf_root, trust_root) = if repo.is_none() && url.is_none() {
                 ensure!(
@@ -4274,39 +4281,52 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             };
             let trust_root = trust_root.context("missing trust root")?;
             if let Some(url) = url {
-                let (cache, _lock) = if let Some(cache) = cache {
-                    (cache, None)
-                } else {
-                    ensure!(
-                        fs::canonicalize(&root)? == Path::new("/"),
-                        "use --cache with an offline image"
-                    );
-                    let system = System::load(Path::new(system::CONFIG))?;
-                    let lock = system.lock()?;
-                    (system.publisher_cache(&name)?, Some(lock))
+                let tuf_root = tuf_root.context("missing trusted TUF root")?;
+                let cache = match (&target.root, cache) {
+                    (Some(root), Some(cache)) => add_publisher_from_url(
+                        root,
+                        &name,
+                        &url,
+                        &tuf_root,
+                        &trust_root,
+                        &cache,
+                        build_trust.as_deref(),
+                    )?,
+                    (Some(_), None) => bail!("use --cache with an offline image"),
+                    (None, cache) => {
+                        let system = System::load(&target.config)?;
+                        let held = system.lock()?;
+                        let cache = match cache {
+                            Some(cache) => cache,
+                            None => system.publisher_cache(&name)?,
+                        };
+                        add_publisher_from_url(
+                            &system.running(&held),
+                            &name,
+                            &url,
+                            &tuf_root,
+                            &trust_root,
+                            &cache,
+                            build_trust.as_deref(),
+                        )?
+                    }
                 };
-                let cache = add_publisher_from_url(
-                    &root,
-                    &name,
-                    &url,
-                    &tuf_root.context("missing trusted TUF root")?,
-                    &trust_root,
-                    &cache,
-                    build_trust.as_deref(),
-                )?;
                 println!("Added {name} from {url} (cache {})", cache.display());
             } else {
-                add_publisher_with_build_trust(
-                    &root,
-                    &name,
-                    &repo.context("missing local repository")?,
-                    &trust_root,
-                    build_trust.as_deref(),
-                )?;
+                let repo = repo.context("missing local repository")?;
+                edit_publishers(&target, |image| {
+                    add_publisher_with_build_trust(
+                        image,
+                        &name,
+                        &repo,
+                        &trust_root,
+                        build_trust.as_deref(),
+                    )
+                })?;
             }
         }
-        PublisherCommand::SetRepository { image, repo } => {
-            set_publisher_repositories(&image.root, &repo)?;
+        PublisherCommand::SetRepository { target, repo } => {
+            edit_publishers(&target, |image| set_publisher_repositories(image, &repo))?;
         }
         PublisherCommand::Mirror { command } => {
             let (report, json) = match command {
@@ -4341,12 +4361,14 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             );
         }
         PublisherCommand::SetBuildTrust {
-            image,
+            target,
             policy,
             future_only,
             name,
         } => {
-            set_publisher_build_trust(&image.root, &name, &policy, future_only)?;
+            edit_publishers(&target, |image| {
+                set_publisher_build_trust(image, &name, &policy, future_only)
+            })?;
             if future_only {
                 println!("Configured build trust for future packages from {name}");
             } else {
@@ -4370,10 +4392,40 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
                 return Ok(Exit::Found);
             }
         }
-        PublisherCommand::Prefer { image, name } => prefer_publisher(&image.root, &name)?,
-        PublisherCommand::Remove { image, name } => remove_publisher(&image.root, &name)?,
+        PublisherCommand::Prefer { target, name } => {
+            edit_publishers(&target, |image| prefer_publisher(image, &name))?;
+        }
+        PublisherCommand::Remove { target, name } => {
+            edit_publishers(&target, |image| remove_publisher(image, &name))?;
+        }
     }
     Ok(Exit::Ok)
+}
+
+/// Run a publisher edit on the offline image `--root` names, or on the
+/// running system with its environments lock held.
+fn edit_publishers(
+    target: &Target,
+    edit: impl FnOnce(&dyn PublisherTarget) -> Result<()>,
+) -> Result<()> {
+    match &target.root {
+        Some(root) => edit(root),
+        None => {
+            let system = System::load(&target.config)?;
+            let held = system.lock()?;
+            edit(&system.running(&held))
+        }
+    }
+}
+
+/// Remove the publisher a Git install registered when the install does not
+/// go ahead.
+fn forget_git_publisher(system: &System, held: &system::EnvironmentsLock, name: Option<&str>) {
+    if let Some(name) = name
+        && let Err(error) = remove_publisher(&system.running(held), name)
+    {
+        eprintln!("Warning: could not remove the Git publisher {name}: {error:#}");
+    }
 }
 
 fn run_image(command: ImageCommand) -> Result<Exit> {

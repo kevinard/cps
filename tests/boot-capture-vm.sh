@@ -508,9 +508,9 @@ cps image adopt --root /
 test "$($bb stat -c %u:%g /usr/lib/sysimage/cps /usr/bin/cps | $bb sort -u)" = 0:0
 cps verify --root /
 if [ -f /etc/cps-btrfs-trial-kernel ]; then
-    cps publisher set-repository --root / --repo test=/repository --repo canopa-kernel=/kernel-repository
+    cps publisher set-repository --repo test=/repository --repo canopa-kernel=/kernel-repository
 else
-    cps publisher set-repository --root / --repo test=/repository
+    cps publisher set-repository --repo test=/repository
 fi
 cps upgrade --root / -n --save-plan /captures/upgrade.json
 printf 'captured local state\n' > /etc/cps-capture-local
