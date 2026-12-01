@@ -220,7 +220,7 @@ fn records_from_another_version_are_reported_not_fatal() -> Result<()> {
 
     // A journal in another format names itself instead of failing to decode.
     db.execute(
-        "INSERT INTO pending VALUES (1, ?1)",
+        "INSERT INTO pending VALUES (1, ?1, '{}')",
         [r#"{"journaled":{"format":2,"id":"abc","plan":{"new":"layout"}}}"#],
     )?;
     let error = crate::transaction_status(&f.root).unwrap_err();

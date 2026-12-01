@@ -31,6 +31,8 @@ use crate::{
 
 const JOURNAL_FORMAT: u32 = 1;
 
+/// What a pending transaction does, written once when it starts. Its
+/// progress is kept apart, so that each step rewrites only a small record.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -42,6 +44,32 @@ struct Journal {
     next: Recorded<StateDelta>,
     /// The SHA-256 of the recorded `next` text.
     state_sha256: String,
+}
+
+impl Journal {
+    /// The plan, once the journal's format and digests check out.
+    fn recorded_plan(&self) -> Result<&Plan> {
+        ensure!(
+            self.format == JOURNAL_FORMAT,
+            "unsupported transaction journal format {}",
+            self.format
+        );
+        ensure!(
+            self.plan.sha256() == self.id,
+            "journaled plan digest mismatch"
+        );
+        ensure!(
+            self.next.sha256() == self.state_sha256,
+            "journaled image state digest mismatch"
+        );
+        Ok(&self.plan)
+    }
+}
+
+/// How far a pending transaction has come, rewritten after every step.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     files_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,11 +101,25 @@ struct AbortProgress {
     triggers_done: usize,
 }
 
+/// The journal under the mode its transaction runs in.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum PendingRecord {
+enum JournalRecord {
     Live(Box<Journal>),
     Journaled(Box<Journal>),
+}
+
+impl JournalRecord {
+    fn journal(&self) -> &Journal {
+        match self {
+            Self::Journaled(journal) | Self::Live(journal) => journal,
+        }
+    }
+}
+
+struct PendingRecord {
+    record: JournalRecord,
+    progress: Progress,
 }
 
 struct PendingWork<'a> {
@@ -94,23 +136,15 @@ struct PendingWork<'a> {
 
 impl PendingRecord {
     fn is_live(&self) -> bool {
-        matches!(self, Self::Live(_))
+        matches!(self.record, JournalRecord::Live(_))
     }
 
     fn journal(&self) -> &Journal {
-        match self {
-            Self::Journaled(journal) | Self::Live(journal) => journal,
-        }
-    }
-
-    fn journal_mut(&mut self) -> &mut Journal {
-        match self {
-            Self::Journaled(journal) | Self::Live(journal) => journal,
-        }
+        self.record.journal()
     }
 
     fn aborting(&self) -> bool {
-        self.journal().abort.is_some()
+        self.progress.abort.is_some()
     }
 
     fn work(&self) -> PendingWork<'_> {
@@ -122,40 +156,14 @@ impl PendingRecord {
             systemd: &journal.plan.systemd,
             triggers: &journal.plan.triggers,
             retired_triggers: &journal.plan.retired_triggers,
-            triggers_done: journal.triggers_done,
+            triggers_done: self.progress.triggers_done,
             kernel_install: journal.plan.kernel_install.as_ref(),
-            files_ready: journal.files_ready,
-        }
-    }
-
-    fn mark_files_ready(&mut self) {
-        match self {
-            Self::Journaled(journal) | Self::Live(journal) => journal.files_ready = true,
-        }
-    }
-
-    fn mark_triggers_done(&mut self, count: usize) {
-        match self {
-            Self::Journaled(journal) | Self::Live(journal) => journal.triggers_done = count,
+            files_ready: self.progress.files_ready,
         }
     }
 
     fn recorded_plan(&self) -> Result<&Plan> {
-        let journal = self.journal();
-        ensure!(
-            journal.format == JOURNAL_FORMAT,
-            "unsupported transaction journal format {}",
-            journal.format
-        );
-        ensure!(
-            journal.plan.sha256() == journal.id,
-            "journaled plan digest mismatch"
-        );
-        ensure!(
-            journal.next.sha256() == journal.state_sha256,
-            "journaled image state digest mismatch"
-        );
-        Ok(&journal.plan)
+        self.journal().recorded_plan()
     }
 }
 
@@ -175,6 +183,8 @@ pub(crate) fn sample_pending_record(
         state_sha256: next.sha256(),
         plan,
         next,
+    };
+    let progress = Progress {
         files_ready: true,
         live_jobs: None,
         triggers_done: 1,
@@ -184,9 +194,10 @@ pub(crate) fn sample_pending_record(
             triggers_done: 1,
         }),
     };
-    Ok(serde_json::to_value(PendingRecord::Journaled(Box::new(
-        journal,
-    )))?)
+    Ok(serde_json::json!({
+        "data": JournalRecord::Journaled(Box::new(journal)),
+        "progress": progress,
+    }))
 }
 
 /// The pending transaction of an image, if any.
@@ -195,7 +206,7 @@ pub(crate) fn sample_pending_record(
 /// that another CPS version wrote is reported as such, with its plan ID,
 /// rather than as a decoding error.
 fn pending_record(image: &Image) -> Result<Option<PendingRecord>> {
-    let Some(record) = image.pending::<serde_json::Value>()? else {
+    let Some((record, progress)) = image.pending::<serde_json::Value, serde_json::Value>()? else {
         return Ok(None);
     };
     let journal = record
@@ -216,7 +227,13 @@ fn pending_record(image: &Image) -> Result<Option<PendingRecord>> {
             format.map_or_else(|| "unknown".to_owned(), |format| format.to_string())
         );
     }
-    serde_json::from_value(record)
+    let decode = || -> Result<_> {
+        Ok(PendingRecord {
+            record: serde_json::from_value(record)?,
+            progress: serde_json::from_value(progress)?,
+        })
+    };
+    decode()
         .map(Some)
         .with_context(|| format!("reading pending transaction {id}"))
 }
@@ -621,18 +638,20 @@ pub(crate) fn apply_to_image(
         plan: plan_record,
         state_sha256: next_record.sha256(),
         next: next_record,
-        files_ready: false,
-        live_jobs: match &after {
-            AfterFiles::Live(jobs) => Some(jobs.clone()),
-            _ => None,
-        },
-        triggers_done: 0,
-        abort: None,
     });
-    let pending = if live.is_some() {
-        PendingRecord::Live(journal)
-    } else {
-        PendingRecord::Journaled(journal)
+    let pending = PendingRecord {
+        record: if live.is_some() {
+            JournalRecord::Live(journal)
+        } else {
+            JournalRecord::Journaled(journal)
+        },
+        progress: Progress {
+            live_jobs: match &after {
+                AfterFiles::Live(jobs) => Some(jobs.clone()),
+                _ => None,
+            },
+            ..Progress::default()
+        },
     };
     // Fingerprints and ELF metadata learned above join the pending record's
     // SQLite transaction rather than costing syncs of their own.
@@ -641,7 +660,14 @@ pub(crate) fn apply_to_image(
         stale: Some(&drift.stale),
         elf: learned,
     };
-    image.record_pending(&pending, &next, &receipts, repo_backed, &files)?;
+    image.record_pending(
+        &pending.record,
+        &pending.progress,
+        &next,
+        &receipts,
+        repo_backed,
+        &files,
+    )?;
     let transaction = Transaction {
         base: &base,
         next: &next,
@@ -791,10 +817,10 @@ fn resume_pending(
     image
         .verify_catalog_archives(&next)
         .context("verifying catalog archives for the pending transaction")?;
-    let after = if let PendingRecord::Live(journal) = &pending {
+    let after = if live {
         check_live_plan(plan, repair.unwrap_or(&BTreeSet::new()))?;
         let services = systemd::LiveServices::plan(plan, state, &next);
-        if let Some(jobs) = &journal.live_jobs {
+        if let Some(jobs) = &pending.progress.live_jobs {
             services.check_jobs(jobs)?;
             AfterFiles::Live(jobs.clone())
         } else {
@@ -807,11 +833,11 @@ fn resume_pending(
         !work.files_ready || !matches!(after, AfterFiles::None),
         "pending transaction has an invalid final phase"
     );
-    if let (AfterFiles::Live(jobs), PendingRecord::Live(journal)) = (&after, &mut pending)
-        && journal.live_jobs.is_none()
+    if let AfterFiles::Live(jobs) = &after
+        && pending.progress.live_jobs.is_none()
     {
-        journal.live_jobs = Some(jobs.clone());
-        image.update_pending(&pending)?;
+        pending.progress.live_jobs = Some(jobs.clone());
+        image.update_pending(&pending.progress)?;
     }
     let stage = image.stage()?;
     let transaction = Transaction {
@@ -886,7 +912,8 @@ fn abort_pending(
             "the pending transaction belongs to an inactive image; abort it with cps abort --root"
         }
     );
-    let plan = pending.recorded_plan()?.clone();
+    // The journal never changes, so the plan borrows it while progress advances.
+    let plan = pending.record.journal().recorded_plan()?;
     let work = pending.work();
     validate_digest(work.id)?;
     let next = work
@@ -902,7 +929,7 @@ fn abort_pending(
     }
     payloads.check()?;
     let services = live.then(|| systemd::LiveServices::plan(&inverse, &next, base));
-    match (&services, &pending.journal().abort) {
+    match (&services, &pending.progress.abort) {
         (_, None) => {
             // Services that the transaction stopped because it removed
             // their units start again once the abort restores those units.
@@ -911,18 +938,18 @@ fn abort_pending(
                 .as_ref()
                 .map(|services| -> Result<_> {
                     let mut jobs = services.active_jobs()?;
-                    if let Some(forward) = &pending.journal().live_jobs {
+                    if let Some(forward) = &pending.progress.live_jobs {
                         jobs.start_stopped_by(forward);
                     }
                     Ok(jobs)
                 })
                 .transpose()?;
-            pending.journal_mut().abort = Some(AbortProgress {
+            pending.progress.abort = Some(AbortProgress {
                 files_ready: false,
                 live_jobs,
                 triggers_done: 0,
             });
-            image.update_pending(&pending)?;
+            image.update_pending(&pending.progress)?;
         }
         (Some(services), Some(progress)) => services.check_jobs(
             progress
@@ -933,24 +960,16 @@ fn abort_pending(
         (None, Some(_)) => {}
     }
     payloads.stage(&image.root, &stage)?;
-    let progress = pending
-        .journal_mut()
-        .abort
-        .as_mut()
-        .expect("recorded abort");
+    let progress = pending.progress.abort.as_mut().expect("recorded abort");
     let mut jobs = progress.live_jobs.clone();
+    let files_ready = progress.files_ready;
     // ExecStop can need the very files that the abort will remove.
     if let Some(jobs) = &mut jobs
         && jobs.stop_removed_units()?
     {
         progress.live_jobs = Some(jobs.clone());
-        image.update_pending(&pending)?;
+        image.update_pending(&pending.progress)?;
     }
-    let files_ready = pending
-        .journal()
-        .abort
-        .as_ref()
-        .is_some_and(|abort| abort.files_ready);
     if !files_ready {
         let generated = triggers::outputs_of(&next, base);
         write_files(
@@ -974,12 +993,12 @@ fn abort_pending(
         || inverse.kernel_install.is_some();
     if actions && !files_ready {
         pending
-            .journal_mut()
+            .progress
             .abort
             .as_mut()
             .expect("recorded abort")
             .files_ready = true;
-        image.update_pending(&pending)?;
+        image.update_pending(&pending.progress)?;
     }
     let mut observed = BTreeMap::new();
     if actions {
@@ -999,7 +1018,7 @@ fn abort_pending(
             triggers::retire(&image.root, &inverse.retired_triggers, &next, base)?;
             root::test_point("abort-retired");
             let done = pending
-                .journal()
+                .progress
                 .abort
                 .as_ref()
                 .map_or(0, |abort| abort.triggers_done);
@@ -1007,12 +1026,12 @@ fn abort_pending(
                 root::test_point(&format!("abort-trigger-{index}"));
                 triggers::run(&image.root, &stage, &path, run, base)?;
                 pending
-                    .journal_mut()
+                    .progress
                     .abort
                     .as_mut()
                     .expect("recorded abort")
                     .triggers_done = index + 1;
-                image.update_pending(&pending)?;
+                image.update_pending(&pending.progress)?;
             }
             triggers::prune(&image.root, &inverse.writes, base)?;
             root::test_point("abort-pruned");
@@ -1284,11 +1303,11 @@ fn finish(
 ) -> Result<u64> {
     let Transaction { base, next, staged } = transaction;
     // ExecStop can need the very files that this transaction will remove.
-    if let (AfterFiles::Live(jobs), PendingRecord::Live(journal)) = (&mut after, &mut pending)
+    if let AfterFiles::Live(jobs) = &mut after
         && jobs.stop_removed_units()?
     {
-        journal.live_jobs = Some(jobs.clone());
-        image.update_pending(&pending)?;
+        pending.progress.live_jobs = Some(jobs.clone());
+        image.update_pending(&pending.progress)?;
     }
     let work = pending.work();
     let mut written: BTreeSet<String> =
@@ -1324,8 +1343,8 @@ fn finish(
     }
     systemd::clean_enablement(&image.root, work.writes, &next.paths)?;
     if !work.files_ready && !matches!(after, AfterFiles::None) {
-        pending.mark_files_ready();
-        image.update_pending(&pending)?;
+        pending.progress.files_ready = true;
+        image.update_pending(&pending.progress)?;
     }
     let work = pending.work();
     if let Some(stage_packages) = repair {
@@ -1351,11 +1370,11 @@ fn finish(
             // Retiring and pruning are idempotent. Each completed trigger is
             // journaled, so a resumed transaction runs only the rest.
             triggers::retire(&image.root, work.retired_triggers, base, next)?;
-            let runs = work.triggers.to_vec();
+            let runs = &pending.record.journal().plan.triggers;
             for (index, run) in runs.iter().enumerate().skip(work.triggers_done) {
                 triggers::run(&image.root, stage, path, run, next)?;
-                pending.mark_triggers_done(index + 1);
-                image.update_pending(&pending)?;
+                pending.progress.triggers_done = index + 1;
+                image.update_pending(&pending.progress)?;
             }
             triggers::prune(&image.root, pending.work().writes, next)?;
             root::test_point("triggers");
@@ -1365,13 +1384,12 @@ fn finish(
             kernel.prepare(image, path, &next.settings)?;
         }
         let phase = if pending.is_live() { "live" } else { "offline" };
-        let repaired = matches!(&pending, PendingRecord::Live(live) if live.plan.is_recovery())
-            .then(|| {
-                work.writes
-                    .iter()
-                    .map(|write| write.path.as_str())
-                    .collect::<BTreeSet<_>>()
-            });
+        let repaired = (pending.is_live() && pending.journal().plan.is_recovery()).then(|| {
+            work.writes
+                .iter()
+                .map(|write| write.path.as_str())
+                .collect::<BTreeSet<_>>()
+        });
         // Actions can touch any path, for example through tmpfiles rules,
         // and every change to a file sets a new ctime. Trusting matching
         // fingerprints still checks every managed path: directories, links,
