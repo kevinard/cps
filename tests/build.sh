@@ -22,7 +22,7 @@ openssl pkey -inform DER -in other.der -pubout -outform DER -out other-public.de
 cp repo/trust/1.json canopa.trust.json
 "$cps" repo trust init --repo tools-repo --publisher tools --key other.der >/dev/null
 cp tools-repo/trust/1.json tools.trust.json
-for shared in options-repo multi-output release witnessed profile-companion; do
+for shared in options-repo environment-repo multi-output release witnessed profile-companion; do
     mkdir -p "$shared/trust"
     cp canopa.trust.json "$shared/trust/1.json"
 done
@@ -200,6 +200,15 @@ ENVIRONMENT
     printf '}\n'
 } > probe.kdl
 "$cps" publish manifests --repo repo --proto proto --key signing.der probe.kdl
+# A build environment package, which only a worker's default adds.
+install -D -m644 /dev/null proto/etc/environment-marker
+cat > environment.kdl <<MANIFEST
+schema-version 1 kind="package-manifest"
+package "build/environment" publisher="canopa" architecture="$arch" version="1.0.0-0" {
+    file "etc/environment-marker" mode="0644"
+}
+MANIFEST
+"$cps" publish manifests --repo repo --proto proto --key signing.der environment.kdl
 catalog=$(cat repo/current)
 
 # The next version cannot run. The build must use the pinned catalog.
@@ -339,6 +348,36 @@ fi
 grep -F 'build recipe differs from the reviewed digest' options.log
 "$cps" publish bundle --repo options-repo --key signing.der --builder-key builder-public.der \
     --recipe-sha256 "$(sha custom-flags/build.kdl)" custom-flags
+
+# The worker's default environment joins the toolchain, and the bundle's
+# recipe names it, so the published recipe alone resolves the same toolchain.
+cat > environment-worker.kdl <<'WORKER'
+schema-version 1 kind="build-worker"
+worker {
+    environment "build/environment"
+}
+WORKER
+recipe '    test -e /etc/environment-marker
+    printf "environment\n" > "$DESTDIR/hello"' > environment.build.kdl
+if build_package --sources sources --output no-environment environment.build.kdl 2> no-environment.log; then
+    echo 'A build found the environment that no worker added' >&2
+    exit 1
+fi
+build_package --sources sources --worker-config environment-worker.kdl --check-reproducible \
+    --key builder.der --output environment environment.build.kdl
+grep -Fx '        environment "build/environment"' environment/build.kdl
+"$cps" publish bundle --repo environment-repo --key signing.der --builder-key builder-public.der \
+    --recipe-sha256 "$(sha environment/build.kdl)" environment
+"$cps" repo attestation --repo environment-repo --trust-root canopa.trust.json \
+    cps://canopa/demo/hello@1.0.0-0 > environment-evidence.json
+python3 - <<'PYTHON'
+import base64
+import json
+
+with open("environment-evidence.json") as f:
+    evidence = json.loads(base64.b64decode(json.load(f)["payload"]))
+assert "build/environment" in evidence["predicate"]["toolchain"]["package_manifests"]
+PYTHON
 
 # Resolve the probe from a separately signed publisher and its shell from the
 # primary catalog. Each repository retains a newer, unusable probe as well.

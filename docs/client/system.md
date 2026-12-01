@@ -82,7 +82,9 @@ version when specified, using the configured publisher order and installed
 packages' sticky publishers. It verifies the archived recipe, templates, and
 their binding to the admitted build attestation, including configured builder
 trust policies, then installs the union of the recipes' `toolchain` package
-requests and their dependencies. A [bootstrap request](../maintainer/builds.md#bootstrap-requests)
+requests and their dependencies. It leaves out each recipe's
+[build environment](../maintainer/builds.md#the-build-environment), which
+sets up the build sandbox rather than providing a tool. A [bootstrap request](../maintainer/builds.md#bootstrap-requests)
 that no configured catalog offers is left out, as the build leaves it out.
 Selecting any output of a multi-package build uses the same recipe. Missing
 or invalid build evidence stops the transaction.
