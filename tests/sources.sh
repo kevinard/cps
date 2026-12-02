@@ -26,13 +26,44 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 
 python3 - <<'PYTHON' > server.log 2>&1 &
 import http.server
 import ssl
+import threading
 from pathlib import Path
+
+counts = {}
+lock = threading.Lock()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def do_GET(self):
+        agent = self.headers.get('User-Agent', '')
+        if not agent.startswith('cps/'):
+            self.send_response(406)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        with lock:
+            counts[self.path] = counts.get(self.path, 0) + 1
+            hit = counts[self.path]
+            Path('counts').write_text('\n'.join(f'{k} {v}' for k, v in sorted(counts.items())) + '\n')
+        if self.path == '/flaky' and hit <= 2:
+            self.send_response(429 if hit == 1 else 503)
+            self.send_header('Retry-After', '0')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/long-wait':
+            self.send_response(429)
+            self.send_header('Retry-After', '3600')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/not-found':
+            self.send_response(404)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         redirects = {
             '/redirect': '/hop',
             '/hop': '/payload',
@@ -45,7 +76,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        body = {'/payload': b'abc', '/short': b'ab', '/long': b'abcd', '/bad': b'xyz'}[self.path]
+        body = {'/payload': b'abc', '/flaky': b'abc', '/short': b'ab', '/long': b'abcd', '/bad': b'xyz'}[self.path]
         self.send_response(200)
         chunked = self.path in ('/short', '/long')
         if chunked:
@@ -128,6 +159,21 @@ recipe "        url \"$base/bad\"
         url \"$base/redirect\"" > fallback.kdl
 fetch fallback-cache fallback.kdl
 cmp expected "fallback-cache/sha256/$digest"
+
+# Transient 429/503 responses with Retry-After are retried on the same URL.
+recipe "        url \"$base/flaky\"" > flaky.kdl
+fetch flaky-cache flaky.kdl
+cmp expected "flaky-cache/sha256/$digest"
+
+# Permanent 4xx and excessive Retry-After fall back without retrying.
+recipe "        url \"$base/not-found\"
+        url \"$base/long-wait\"
+        url \"$base/payload\"" > no-retry.kdl
+fetch no-retry-cache no-retry.kdl
+cmp expected "no-retry-cache/sha256/$digest"
+grep -Fx '/flaky 3' counts
+grep -Fx '/not-found 1' counts
+grep -Fx '/long-wait 1' counts
 
 mkdir -p mixed/nested
 printf patch > mixed/fix.patch

@@ -15,8 +15,12 @@ pub(crate) const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// The longest a single read may stall before the transfer fails.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Product token sent on every CPS HTTPS request.
+const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+
 pub(crate) fn https_client() -> ClientBuilder {
     Client::builder()
+        .user_agent(USER_AGENT)
         .https_only(true)
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))

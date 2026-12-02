@@ -4,12 +4,18 @@ use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
+    thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use futures_util::TryStreamExt;
-use reqwest::{Client, StatusCode, header::ACCEPT_ENCODING, redirect::Policy};
+use jiff::Timestamp;
+use reqwest::{
+    Client, StatusCode,
+    header::{ACCEPT_ENCODING, RETRY_AFTER},
+    redirect::Policy,
+};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -86,10 +92,7 @@ fn cache_sources(recipe: &Path, cache: &Path, local: Option<Root>, fetch: bool) 
             // only after a failure.
             let mut failures = Vec::new();
             for url in urls {
-                let file = temp.as_file_mut();
-                file.set_len(0)?;
-                file.rewind()?;
-                match runtime.block_on(download(client, url, file, pin)) {
+                match fetch_url(runtime, client, url, temp.as_file_mut(), pin) {
                     Ok(()) => {
                         failures.clear();
                         break;
@@ -164,6 +167,12 @@ pub(crate) fn publish_verified(cache: &Root, temp: NamedTempFile, pin: &FileDige
 
 /// The most redirects a source download follows.
 const MAX_REDIRECTS: usize = 10;
+/// The most times a single source URL is attempted before moving to the next.
+const MAX_ATTEMPTS: u32 = 4;
+/// Base delay before the first retry when the server does not send `Retry-After`.
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// The longest `Retry-After` delay accepted before giving up on a URL.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 fn http() -> Result<(Runtime, Client)> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -185,38 +194,189 @@ fn http() -> Result<(Runtime, Client)> {
     Ok((runtime, client))
 }
 
-async fn download(client: &Client, url: &Url, file: &mut File, pin: &FileDigest) -> Result<()> {
+enum DownloadError {
+    /// Permanent failure for this URL (4xx, bad digest, invalid redirect, I/O error).
+    Permanent(anyhow::Error),
+    /// Transient transport or server failure that may succeed on retry.
+    Transient {
+        error: anyhow::Error,
+        retry_after: Option<Duration>,
+    },
+}
+
+/// Download one URL into `file`, retrying bounded transient errors with backoff.
+fn fetch_url(
+    runtime: &Runtime,
+    client: &Client,
+    url: &Url,
+    file: &mut File,
+    pin: &FileDigest,
+) -> Result<()> {
+    for attempt in 1..=MAX_ATTEMPTS {
+        file.set_len(0)?;
+        file.rewind()?;
+        match runtime.block_on(download(client, url, file, pin)) {
+            Ok(()) => return Ok(()),
+            Err(DownloadError::Permanent(error)) => return Err(error),
+            Err(DownloadError::Transient { error, retry_after }) => {
+                let Some(delay) = retry_delay(attempt, retry_after) else {
+                    return Err(error);
+                };
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+            }
+        }
+    }
+    unreachable!("MAX_ATTEMPTS is non-zero")
+}
+
+fn is_transient_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn classify_reqwest(err: reqwest::Error) -> DownloadError {
+    let transient = !err.is_redirect() && !err.is_builder();
+    let error: anyhow::Error = err.without_url().into();
+    if transient {
+        DownloadError::Transient {
+            error,
+            retry_after: None,
+        }
+    } else {
+        DownloadError::Permanent(error)
+    }
+}
+
+/// Parse an RFC 9110 `Retry-After` header value (delay-seconds or HTTP-date).
+fn parse_retry_after(value: &str, now: Timestamp) -> Option<Duration> {
+    let trimmed = value.trim();
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let target = jiff::fmt::rfc2822::parse(trimmed).ok()?.timestamp();
+    let delta = target.duration_since(now);
+    if delta.is_negative() {
+        Some(Duration::ZERO)
+    } else {
+        Duration::try_from(delta).ok()
+    }
+}
+
+/// Return how long to wait after failed `attempt`, or `None` to stop retrying.
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
+    if attempt >= MAX_ATTEMPTS {
+        return None;
+    }
+    match retry_after {
+        Some(delay) if delay <= MAX_RETRY_AFTER => Some(delay),
+        Some(_) => None,
+        None => Some(INITIAL_BACKOFF.saturating_mul(1u32 << (attempt - 1))),
+    }
+}
+
+async fn download(
+    client: &Client,
+    url: &Url,
+    file: &mut File,
+    pin: &FileDigest,
+) -> std::result::Result<(), DownloadError> {
     let response = client
         .get(url.clone())
         .header(ACCEPT_ENCODING, "identity")
         .send()
         .await
-        .map_err(reqwest::Error::without_url)?;
+        .map_err(classify_reqwest)?;
     let status = response.status();
-    ensure!(
-        status == StatusCode::OK,
-        "expected HTTP 200, received {status}"
-    );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|length| length == pin.size),
-        "source Content-Length differs from its pin"
-    );
+    if status != StatusCode::OK {
+        let error = anyhow!("expected HTTP 200, received {status}");
+        if is_transient_status(status) {
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| parse_retry_after(value, Timestamp::now()));
+            return Err(DownloadError::Transient { error, retry_after });
+        }
+        return Err(DownloadError::Permanent(error));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length != pin.size)
+    {
+        return Err(DownloadError::Permanent(anyhow!(
+            "source Content-Length differs from its pin"
+        )));
+    }
     let mut body = response.bytes_stream();
     let mut hasher = Sha256::new();
     let mut remaining = pin.size;
-    while let Some(chunk) = body.try_next().await.map_err(reqwest::Error::without_url)? {
+    while let Some(chunk) = body.try_next().await.map_err(classify_reqwest)? {
         remaining = remaining
             .checked_sub(chunk.len() as u64)
-            .context("source exceeded its pinned size")?;
-        file.write_all(&chunk)?;
+            .ok_or_else(|| DownloadError::Permanent(anyhow!("source exceeded its pinned size")))?;
+        file.write_all(&chunk)
+            .map_err(|err| DownloadError::Permanent(err.into()))?;
         hasher.update(&chunk);
     }
-    ensure!(remaining == 0, "source is shorter than its pinned size");
-    ensure!(
-        hex::encode(hasher.finalize()) == pin.sha256,
-        "source digest differs from its pin"
-    );
+    if remaining != 0 {
+        return Err(DownloadError::Permanent(anyhow!(
+            "source is shorter than its pinned size"
+        )));
+    }
+    if hex::encode(hasher.finalize()) != pin.sha256 {
+        return Err(DownloadError::Permanent(anyhow!(
+            "source digest differs from its pin"
+        )));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates() {
+        let now: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(" 15 ", now),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            parse_retry_after("Thu, 01 Jan 2026 12:00:25 GMT", now),
+            Some(Duration::from_secs(25))
+        );
+        assert_eq!(
+            parse_retry_after("Thu, 01 Jan 2026 11:59:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        for invalid in ["", "-5", "soon"] {
+            assert_eq!(parse_retry_after(invalid, now), None, "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn retry_delay_backs_off_and_caps_retry_after() {
+        assert_eq!(retry_delay(1, None), Some(Duration::from_secs(1)));
+        assert_eq!(retry_delay(2, None), Some(Duration::from_secs(2)));
+        assert_eq!(retry_delay(3, None), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(4, None), None);
+        assert_eq!(retry_delay(1, Some(Duration::ZERO)), Some(Duration::ZERO));
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(60))),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(retry_delay(1, Some(Duration::from_secs(61))), None);
+        assert_eq!(retry_delay(4, Some(Duration::ZERO)), None);
+    }
 }
