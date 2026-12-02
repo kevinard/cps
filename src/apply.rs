@@ -17,7 +17,7 @@ use crate::{
         root::{self, DirSyncs, Fingerprint, ReplacementSource, Root},
     },
     model::{Node, Recorded, copy_payload, digest_reader, validate_digest},
-    plan::{Plan, Request, Write, build, config_update_prefix, hardlink_groups, pending_repairs},
+    plan::{Plan, Write, build, config_update_prefix, hardlink_groups, pending_repairs},
     repo::{
         BuildReceipt, Published,
         release::{ArchiveCache, DeltaBase, fetch_payloads},
@@ -691,7 +691,7 @@ fn check_drift(
     base: &State,
     records: &crate::image::FileRecords,
 ) -> Result<Checked> {
-    if !drift_checked(plan) {
+    if !plan.request.checks_drift() {
         return Ok(Checked {
             findings: Vec::new(),
             observed: BTreeMap::new(),
@@ -713,12 +713,6 @@ fn check_drift(
         );
     }
     Ok(checked)
-}
-
-/// Recovery plans repair drift, and resolving configuration only touches
-/// the selected path, so neither requires a drift-free image.
-fn drift_checked(plan: &Plan) -> bool {
-    !plan.is_recovery() && !matches!(plan.request, Request::ResolveConfig { .. })
 }
 
 fn changed_paths(plan: &Plan) -> BTreeSet<&str> {

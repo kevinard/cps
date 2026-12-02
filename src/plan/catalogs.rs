@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 
-use super::{Plan, Renames, Retention, resolve};
+use super::{Renames, Retention, resolve};
 use crate::{
     attestation::BuildTrust,
     image::{Image, Installed, Publisher, State, lock::ImageLock},
     model::{PackageSpec, Version},
     repo::{
         BuildEvidence, BuildReceipt, Candidate, CatalogCheckpoint, PackageInfo, Published,
-        ReleaseProfile, candidates,
+        ReleaseAdvisory, ReleaseProfile, candidates,
     },
 };
 
@@ -364,17 +364,20 @@ pub(super) fn build_dependencies(
     Ok(dependencies.into_iter().collect())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Load the catalogs a request selects from: as of the saved plan when one
+/// is being applied, else each publisher's newest verified catalog, and
+/// with the image lock's pins when provisioning from a lock. Release
+/// advisories that match go to `advisories`.
 pub(super) fn load(
-    image: &Image,
+    planner: &super::Planner<'_>,
     state: &State,
     requested: &BTreeMap<&str, PackageSpec<'_>>,
-    saved: Option<&Plan>,
     updating: bool,
-    deferred_publishers: &BTreeSet<String>,
-    rollout: super::update::Rollout<'_>,
     lock: Option<&ImageLock>,
+    advisories: Option<&mut Vec<ReleaseAdvisory>>,
 ) -> Result<Catalogs> {
+    let (image, saved) = (planner.image, planner.saved);
+    let deferred_publishers = planner.scope.deferred_publishers;
     let publishers = state.publishers.as_slice();
     let omit_catalog = |name: &str| deferred_publishers.contains(name);
     if let Some(saved) = saved {
@@ -427,10 +430,10 @@ pub(super) fn load(
         selected_pin(&publishers[0].name)?,
     )?;
     if updating && let Some(profile) = &profile {
-        if let Some(advisories) = rollout.advisories {
+        if let Some(advisories) = advisories {
             *advisories = super::update::matching_advisories(state, &profile.record)?;
         }
-        if !rollout.force {
+        if !planner.options.force_phased_update {
             let primary = profile
                 .pin(&publishers[0].name)
                 .context("missing primary profile pin")?;

@@ -21,11 +21,6 @@ pub(crate) struct PhasedUpdateDeferred {
     pub cohort: u8,
 }
 
-pub(super) struct Rollout<'a> {
-    pub force: bool,
-    pub advisories: Option<&'a mut Vec<ReleaseAdvisory>>,
-}
-
 pub(super) fn matching_advisories(
     state: &State,
     profile: &ReleaseProfile,
