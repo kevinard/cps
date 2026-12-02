@@ -2738,10 +2738,7 @@ fn change_system(
     flags: ChangeFlags,
     git: Option<GitSource<'_>>,
 ) -> Result<()> {
-    let recovery = matches!(
-        request,
-        Request::Repair { .. } | Request::RepairPaths { .. } | Request::Revert { .. }
-    );
+    let recovery = request.is_recovery();
     let system = System::load(&options.target.config)?
         .with_install_recommends(!options.no_recommends)
         .with_force_phased_update(flags.force_rollout)

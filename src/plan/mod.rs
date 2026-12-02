@@ -171,6 +171,33 @@ impl Request {
         }
     }
 
+    /// Whether applying the request requires an image without drift.
+    /// Recovery repairs drift, and resolving configuration touches only the
+    /// path it resolves.
+    pub(crate) fn checks_drift(&self) -> bool {
+        match self {
+            Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. } => false,
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::InstallProfile
+            | Self::InstallLock { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::ChangeFacet { .. }
+            | Self::ChangeVariant { .. }
+            | Self::SetMediator { .. }
+            | Self::Update
+            | Self::UpdateProfile => true,
+        }
+    }
+
     /// Whether the request selects packages anew, so recommendations apply.
     pub(crate) fn selects_packages(&self) -> bool {
         match self {
@@ -1053,17 +1080,7 @@ fn plan_with_state(
     diagnostics: Option<UpdateDiagnostics<'_>>,
     selection: UpdateSelection<'_>,
 ) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let install_recommends = options.install_recommends && request.selects_packages();
-    build_with_update_diagnostics(
-        image,
-        state,
-        request,
-        None,
-        install_recommends,
-        options.force_phased_update,
-        diagnostics,
-        selection,
-    )
+    Planner::new(image, &request, options, &selection).plan(state, request, diagnostics)
 }
 
 fn resolve_local<'a, P: PackageInfo + 'a>(
@@ -1213,16 +1230,16 @@ pub(crate) fn build(
     saved: Option<&Plan>,
     install_recommends: bool,
 ) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let (mut plan, next, receipts) = build_with_update_diagnostics(
+    let planner = Planner {
         image,
-        state,
-        request,
         saved,
-        install_recommends,
-        saved.is_some_and(|plan| plan.force_phased_update),
-        None,
-        UpdateSelection::default(),
-    )?;
+        options: PlanOptions {
+            install_recommends,
+            force_phased_update: saved.is_some_and(|plan| plan.force_phased_update),
+        },
+        scope: UpgradeScope::of(saved, &UpdateSelection::default()),
+    };
+    let (mut plan, next, receipts) = planner.plan(state, request, None)?;
     // How a saved plan runs on the system is part of the plan.
     plan.system = saved.and_then(|saved| saved.system);
     Ok((plan, next, receipts))
@@ -1290,45 +1307,14 @@ impl<'a> UpgradeScope<'a> {
         );
         Ok(())
     }
-}
 
-/// Check that the committed state is intact before a request reuses it:
-/// its path ownership index matches the installed manifests, and its
-/// archived catalogs verify. Returns the index.
-fn check_committed(image: &Image, state: &State) -> Result<BTreeMap<String, Managed>> {
-    let paths = crate::verify::manifest_paths(state)?;
-    ensure!(
-        paths == state.paths,
-        "path ownership index differs from installed manifests"
-    );
-    image.verify_catalog_archives(state)?;
-    Ok(paths)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_with_update_diagnostics(
-    image: &Image,
-    mut state: State,
-    request: Request,
-    saved: Option<&Plan>,
-    install_recommends: bool,
-    force_phased_update: bool,
-    mut diagnostics: Option<UpdateDiagnostics<'_>>,
-    selection: UpdateSelection<'_>,
-) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let updating = matches!(request, Request::Update | Request::UpdateProfile);
-    let scope = UpgradeScope::of(saved, &selection);
-    scope.check(&state, updating)?;
-    let UpgradeScope {
-        git_updates,
-        deferred_publishers,
-        live_only,
-        stage_packages,
-    } = scope;
-    let git_selected = if git_updates.is_empty() {
-        BTreeMap::new()
-    } else {
-        let selected = catalogs::requested(&state, git_updates)?;
+    /// The exact versions that tracked Git updates select, each from the
+    /// tracking branch of an installed package's publisher.
+    fn git_selected(&self, state: &State) -> Result<BTreeMap<&'a str, PackageSpec<'a>>> {
+        if self.git_updates.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let selected = catalogs::requested(state, self.git_updates)?;
         for (name, target) in &selected {
             let package = state
                 .installed
@@ -1347,838 +1333,1078 @@ fn build_with_update_diagnostics(
                 "Git update must select an exact version from the installed tracking branch"
             );
         }
-        selected
-    };
+        Ok(selected)
+    }
+}
+
+/// Check that the committed state is intact before a request reuses it:
+/// its path ownership index matches the installed manifests, and its
+/// archived catalogs verify. Returns the index.
+fn check_committed(image: &Image, state: &State) -> Result<BTreeMap<String, Managed>> {
+    let paths = crate::verify::manifest_paths(state)?;
     ensure!(
-        !force_phased_update || updating,
-        "--force-rollout requires an update request"
+        paths == state.paths,
+        "path ownership index differs from installed manifests"
     );
-    ensure!(
-        state.settings.bootstrap_catalog.is_none()
-            || matches!(
-                request,
-                Request::InstallProfile | Request::InstallLock { .. }
-            ),
-        "install the pinned bootstrap release with cps install --profile first, or provision it with cps install --lock"
-    );
-    if let Request::Mark { choice, packages } = &request {
-        let (installed, intent_changes) = intent::mark(image, &mut state, *choice, packages)?;
-        let mut plan =
-            Plan::with_selection(&state.settings, request, install_recommends, &installed);
+    image.verify_catalog_archives(state)?;
+    Ok(paths)
+}
+
+/// A plan, the state it leads to, and the build receipts its packages need.
+type Planned = (Plan, State, Vec<BuildReceipt>);
+
+/// What planning any request shares: the image, the planning options, the
+/// saved plan being applied, and what an upgrade selects beyond its request.
+///
+/// Planning runs in phases. [`Planner::plan`] checks the request, then
+/// selects the packages and paths it leads to: from the installed packages
+/// for requests that keep them, or from the publishers' catalogs in
+/// [`Planner::select_from_catalogs`]. [`Planner::finalize`] then plans the writes,
+/// configuration, triggers, and boot changes that reach that composition.
+struct Planner<'a> {
+    image: &'a Image,
+    saved: Option<&'a Plan>,
+    options: PlanOptions,
+    scope: UpgradeScope<'a>,
+}
+
+/// The packages and paths a request selects, with what the plan records
+/// about how they were chosen.
+#[derive(Default)]
+struct Composition<'c> {
+    installed: BTreeMap<String, Installed>,
+    paths: BTreeMap<String, Managed>,
+    receipts: Vec<BuildReceipt>,
+    /// The catalog each publisher's selection came from.
+    catalogs: BTreeMap<String, String>,
+    trust_updates: BTreeSet<String>,
+    profile: Option<&'c ReleaseProfile>,
+    /// The facet and variant policy a recomposition moves to.
+    next_policy: Option<crate::model::ImagePolicy>,
+    recomposed: BTreeSet<String>,
+}
+
+impl Composition<'_> {
+    fn of(installed: BTreeMap<String, Installed>, paths: BTreeMap<String, Managed>) -> Self {
+        Self {
+            installed,
+            paths,
+            ..Self::default()
+        }
+    }
+}
+
+impl<'a> Planner<'a> {
+    fn new(
+        image: &'a Image,
+        request: &Request,
+        options: PlanOptions,
+        selection: &UpdateSelection<'a>,
+    ) -> Self {
+        Self {
+            image,
+            saved: None,
+            options: PlanOptions {
+                install_recommends: options.install_recommends && request.selects_packages(),
+                ..options
+            },
+            scope: UpgradeScope::of(None, selection),
+        }
+    }
+
+    fn plan(
+        &self,
+        mut state: State,
+        request: Request,
+        diagnostics: Option<UpdateDiagnostics<'_>>,
+    ) -> Result<Planned> {
+        let updating = matches!(request, Request::Update | Request::UpdateProfile);
+        self.scope.check(&state, updating)?;
+        ensure!(
+            !self.options.force_phased_update || updating,
+            "--force-rollout requires an update request"
+        );
+        ensure!(
+            state.settings.bootstrap_catalog.is_none()
+                || matches!(
+                    request,
+                    Request::InstallProfile | Request::InstallLock { .. }
+                ),
+            "install the pinned bootstrap release with cps install --profile first, or provision it with cps install --lock"
+        );
+        let release_profile = state.publishers.release_profile().is_some();
+        let composition = match &request {
+            Request::Mark { .. } => return self.mark(state, request),
+            Request::Freeze { .. } | Request::Unfreeze { .. } => {
+                return self.freeze(state, request);
+            }
+            Request::ChangeFacet { facets, .. } => {
+                ensure!(!facets.is_empty(), "specify at least one facet change");
+                ensure!(
+                    !release_profile || facets.keys().all(|key| key.contains(':')),
+                    "the signed release profile fixes this image's image-wide facets; change PACKAGE:FACET rules instead"
+                );
+                self.recompose(&state, &request)?
+            }
+            Request::ChangeVariant { variants } => {
+                ensure!(!variants.is_empty(), "specify at least one variant change");
+                ensure!(
+                    !release_profile,
+                    "the signed release profile fixes this image's variants"
+                );
+                self.recompose(&state, &request)?
+            }
+            Request::SetMediator { group, provider } => {
+                validate_publisher(group).context("invalid mediator group")?;
+                check_committed(self.image, &state)?;
+                if let Some(provider) = provider {
+                    validate_name(provider)?;
+                    ensure!(
+                        mediator_offers(
+                            &resolve_facets(state.settings.selection(), &state.installed)?,
+                            &state.installed
+                        )
+                        .get(group.as_str())
+                        .is_some_and(|offers| offers.contains_key(provider.as_str())),
+                        "{provider} is not an installed provider for mediator {group}"
+                    );
+                }
+                state.settings.mediators = request.requested_selection(&state.settings)?.0;
+                let paths = effective_paths(&state.settings, &state.installed)?;
+                Composition::of(state.installed.clone(), paths)
+            }
+            Request::Repair { .. }
+            | Request::RepairPaths { .. }
+            | Request::Revert { .. }
+            | Request::ResolveConfig { .. } => {
+                let paths = check_committed(self.image, &state)?;
+                Composition::of(state.installed.clone(), paths)
+            }
+            Request::Remove { packages } => remove(&state, packages)?,
+            Request::Autoremove => self.autoremove(&state)?,
+            Request::Install { .. }
+            | Request::InstallBuildDeps { .. }
+            | Request::ExactInstall { .. }
+            | Request::InstallProfile
+            | Request::InstallLock { .. }
+            | Request::Update
+            | Request::UpdateProfile => {
+                return self.select_from_catalogs(state, request, diagnostics);
+            }
+        };
+        self.finalize(state, request, composition)
+    }
+
+    /// Change which installed packages count as explicitly requested. No
+    /// file changes.
+    fn mark(&self, mut state: State, request: Request) -> Result<Planned> {
+        let Request::Mark { choice, packages } = &request else {
+            unreachable!("only mark requests change intent");
+        };
+        let (installed, intent_changes) = intent::mark(self.image, &mut state, *choice, packages)?;
+        let mut plan = Plan::with_selection(
+            &state.settings,
+            request,
+            self.options.install_recommends,
+            &installed,
+        );
         plan.intent_changes = intent_changes;
         state.settings.revision = state.settings.next_revision()?;
-
         state.installed = installed;
-        return Ok((plan, state, Vec::new()));
+        Ok((plan, state, Vec::new()))
     }
-    if matches!(request, Request::Freeze { .. } | Request::Unfreeze { .. }) {
-        check_committed(image, &state)?;
+
+    /// Freeze or unfreeze installed packages. No file changes.
+    fn freeze(&self, mut state: State, request: Request) -> Result<Planned> {
+        check_committed(self.image, &state)?;
         let (freezes, changes) = freeze::changes(&state, &request)?;
         let mut plan = Plan::with_selection(
             &state.settings,
             request,
-            install_recommends,
+            self.options.install_recommends,
             &state.installed,
         );
         plan.freeze_changes = changes;
         state.settings.freezes = freezes;
         state.settings.revision = state.settings.next_revision()?;
-
-        return Ok((plan, state, Vec::new()));
+        Ok((plan, state, Vec::new()))
     }
-    let mut catalogs = catalogs::Catalogs::default();
-    let mut receipts = Vec::new();
-    let mut next_policy = None;
-    let mut recomposed = BTreeSet::new();
-    let mut update_profile = matches!(request, Request::UpdateProfile);
-    let mut trust_updates = BTreeSet::new();
-    let (installed, paths) = match &request {
-        Request::ChangeFacet { .. } | Request::ChangeVariant { .. } => {
-            let profile = state.publishers.release_profile().is_some();
-            match &request {
-                Request::ChangeFacet { facets, .. } => {
-                    ensure!(!facets.is_empty(), "specify at least one facet change");
-                    ensure!(
-                        !profile || facets.keys().all(|key| key.contains(':')),
-                        "the signed release profile fixes this image's image-wide facets; change PACKAGE:FACET rules instead"
-                    );
-                }
-                Request::ChangeVariant { variants } => {
-                    ensure!(!variants.is_empty(), "specify at least one variant change");
-                    ensure!(
-                        !profile,
-                        "the signed release profile fixes this image's variants"
-                    );
-                }
-                _ => unreachable!(),
-            }
-            let (_, policy) = request.requested_selection(&state.settings)?;
-            check_committed(image, &state)?;
-            let paths = select_paths(
-                policy.selection(&state.settings.arch),
-                &state.settings.mediators,
-                state.settings.ownership(),
-                &state.installed,
-            )?;
-            recomposed = recomposed_packages(
-                state.settings.selection(),
-                policy.selection(&state.settings.arch),
-                &state.installed,
-            )?;
-            next_policy = Some(policy);
-            (state.installed.clone(), paths)
-        }
-        Request::SetMediator { group, provider } => {
-            validate_publisher(group).context("invalid mediator group")?;
-            check_committed(image, &state)?;
-            if let Some(provider) = provider {
-                validate_name(provider)?;
-                ensure!(
-                    mediator_offers(
-                        &resolve_facets(state.settings.selection(), &state.installed)?,
-                        &state.installed
-                    )
-                    .get(group.as_str())
-                    .is_some_and(|offers| offers.contains_key(provider.as_str())),
-                    "{provider} is not an installed provider for mediator {group}"
-                );
-            }
-            state.settings.mediators = request.requested_selection(&state.settings)?.0;
-            (
-                state.installed.clone(),
-                effective_paths(&state.settings, &state.installed)?,
-            )
-        }
-        Request::Repair { .. }
-        | Request::RepairPaths { .. }
-        | Request::Revert { .. }
-        | Request::ResolveConfig { .. } => {
-            (state.installed.clone(), check_committed(image, &state)?)
-        }
-        Request::Remove { packages } => {
-            let names = requested_names(packages)?;
-            let mut installed = state.installed.clone();
-            for name in names {
-                ensure!(
-                    installed.remove(&name).is_some(),
-                    "package is not installed: {name}"
-                );
-            }
-            state.settings.check_profile_packages(&installed)?;
-            resolve::check(&installed).context("removal would break installed dependencies")?;
-            let paths = effective_paths(&state.settings, &installed)?;
-            (installed, paths)
-        }
-        Request::Autoremove => {
-            let requested = state
-                .installed
-                .iter()
-                .filter(|(_, package)| package.explicit)
-                .map(|(name, package)| {
-                    let manifest = &package.published.manifest;
-                    (
-                        name.as_str(),
-                        PackageSpec {
-                            publisher: Some(&manifest.publisher),
-                            name,
-                            version: Some(manifest.version.clone()),
-                        },
-                    )
-                })
-                .collect();
-            resolve_local(
-                &state,
-                Candidates {
-                    packages: std::iter::empty::<&Published>(),
-                    obsoletions: &BTreeMap::new(),
-                    freezes: &state.settings.freezes,
-                    profile_packages: &state.settings.profile_packages,
-                },
-                &requested,
-                false,
-                true,
-                install_recommends,
-            )?
-        }
-        _ => {
-            let lock = match &request {
-                Request::InstallLock { lock } => {
-                    lock.check_target(&state)?;
-                    Some(lock.as_ref())
-                }
-                _ => None,
-            };
-            let install_profile = matches!(request, Request::InstallProfile);
-            if install_profile {
-                ensure!(
-                    state.publishers.release_profile().is_some(),
-                    "install-profile requires a configured signed release profile"
-                );
-                ensure!(
-                    state.installed.is_empty(),
-                    "install-profile requires an image with no installed packages"
-                );
-            }
-            let requested = match &request {
-                Request::Install { packages }
-                | Request::InstallBuildDeps { packages }
-                | Request::ExactInstall { packages } => catalogs::requested(&state, packages)?,
-                Request::InstallLock { lock } => lock.selectors(),
-                _ => BTreeMap::new(),
-            };
-            let mut build_dependencies = Vec::new();
-            let build_catalogs = if matches!(request, Request::InstallBuildDeps { .. }) {
-                let selected = catalogs::load(
-                    image,
-                    &state,
-                    &requested,
-                    saved,
-                    false,
-                    deferred_publishers,
-                    update::Rollout {
-                        force: false,
-                        advisories: None,
+
+    /// Keep the installed packages under a new facet or variant policy.
+    fn recompose(&self, state: &State, request: &Request) -> Result<Composition<'static>> {
+        let (_, policy) = request.requested_selection(&state.settings)?;
+        check_committed(self.image, state)?;
+        let paths = select_paths(
+            policy.selection(&state.settings.arch),
+            &state.settings.mediators,
+            state.settings.ownership(),
+            &state.installed,
+        )?;
+        let recomposed = recomposed_packages(
+            state.settings.selection(),
+            policy.selection(&state.settings.arch),
+            &state.installed,
+        )?;
+        Ok(Composition {
+            next_policy: Some(policy),
+            recomposed,
+            ..Composition::of(state.installed.clone(), paths)
+        })
+    }
+
+    /// Keep what the explicitly installed packages still need.
+    fn autoremove(&self, state: &State) -> Result<Composition<'static>> {
+        let requested = state
+            .installed
+            .iter()
+            .filter(|(_, package)| package.explicit)
+            .map(|(name, package)| {
+                let manifest = &package.published.manifest;
+                (
+                    name.as_str(),
+                    PackageSpec {
+                        publisher: Some(&manifest.publisher),
+                        name,
+                        version: Some(manifest.version.clone()),
                     },
-                    None,
-                )?;
-                build_dependencies = catalogs::build_dependencies(&state, &selected, &requested)?;
-                Some(selected)
-            } else {
-                None
-            };
-            let requested = if build_catalogs.is_some() {
-                catalogs::requested(&state, &build_dependencies)?
-            } else {
-                requested
-            };
-            catalogs = catalogs::load(
-                image,
-                &state,
-                &requested,
-                saved,
-                updating,
-                deferred_publishers,
-                update::Rollout {
-                    force: force_phased_update,
-                    advisories: diagnostics
-                        .as_mut()
-                        .and_then(|report| report.advisories.as_deref_mut()),
-                },
-                lock,
-            )?;
-            if let Some(selected) = build_catalogs {
-                ensure!(
-                    selected.pins == catalogs.pins,
-                    "publisher catalogs changed while resolving build dependencies; retry the install"
-                );
+                )
+            })
+            .collect();
+        let (installed, paths) = resolve_local(
+            state,
+            Candidates {
+                packages: std::iter::empty::<&Published>(),
+                obsoletions: &BTreeMap::new(),
+                freezes: &state.settings.freezes,
+                profile_packages: &state.settings.profile_packages,
+            },
+            &requested,
+            false,
+            true,
+            self.options.install_recommends,
+        )?;
+        Ok(Composition::of(installed, paths))
+    }
+
+    /// Plan a request that selects packages from the publishers' catalogs:
+    /// installs, provisioning a new image from a profile or lock, and
+    /// upgrades. Loads the catalogs, resolves the composition, records the
+    /// selection in the planned state, and finalizes the plan.
+    fn select_from_catalogs(
+        &self,
+        mut state: State,
+        request: Request,
+        mut diagnostics: Option<UpdateDiagnostics<'_>>,
+    ) -> Result<Planned> {
+        let updating = matches!(request, Request::Update | Request::UpdateProfile);
+        let git_selected = self.scope.git_selected(&state)?;
+        let lock = match &request {
+            Request::InstallLock { lock } => {
+                lock.check_target(&state)?;
+                Some(lock.as_ref())
             }
-            // A shared Git catalog can contain approved builds from other boot roots.
-            // Only a transaction that selected an exact version can advance this root.
-            catalogs.candidates.packages.retain(|package| {
-                let manifest = &package.manifest;
-                if state
-                    .publishers
-                    .get(&manifest.publisher)
-                    .is_none_or(|publisher| publisher.git.is_none())
-                {
-                    return true;
-                }
-                state
-                    .installed
-                    .get(&manifest.name)
-                    .is_some_and(|installed| installed.published.sha256 == package.sha256)
-                    || requested
-                        .get(manifest.name.as_str())
-                        .into_iter()
-                        .chain(git_selected.get(manifest.name.as_str()))
-                        .any(|target| {
-                            target.publisher == Some(manifest.publisher.as_str())
-                                && target.version.as_ref() == Some(&manifest.version)
-                        })
-            });
-            update_profile |= matches!(request, Request::Update)
-                && !state.installed.is_empty()
-                && catalogs.profile.as_ref().is_some();
-            if let Some(diagnostics) = &mut diagnostics {
-                // Keep the known candidates available even if resolution fails.
-                *diagnostics.held_back = update::candidates(&state, &catalogs, update_profile);
-            }
-            if live_only {
-                return plan_live_only_update(
-                    image,
-                    state,
-                    request,
-                    &catalogs,
-                    update_profile,
-                    install_recommends,
-                    force_phased_update,
-                    deferred_publishers,
-                    stage_packages,
-                    diagnostics,
-                );
-            }
-            let track_profile_intent = install_profile
-                || update_profile
-                || (!requested.is_empty() && !state.settings.profile_packages.is_empty());
-            if track_profile_intent && state.settings.profile_intent.is_none() {
-                state.settings.profile_intent = Some(Image::profile_intent(&state));
-            }
-            catalogs.renames.check_freezes(&state.settings.freezes)?;
-            catalogs.renames.check_profile(
-                |name| state.settings.profile_packages.contains_key(name),
-                catalogs.profile.as_ref().filter(|_| update_profile),
-            )?;
-            let mut successors = catalogs.renames.requirements();
-            successors.extend(
-                git_selected
-                    .iter()
-                    .map(|(&name, target)| (name, target.clone())),
+            _ => None,
+        };
+        let install_profile = matches!(request, Request::InstallProfile);
+        if install_profile {
+            ensure!(
+                state.publishers.release_profile().is_some(),
+                "install-profile requires a configured signed release profile"
             );
-            let retained = state
-                .settings
-                .profile_intent
-                .as_ref()
-                .filter(|_| track_profile_intent)
-                .map(|intent| {
-                    let mut retained = intent.local.clone();
-                    retained.extend(
-                        state
-                            .installed
-                            .iter()
-                            .filter(|(_, package)| {
-                                deferred_publishers.contains(&package.published.manifest.publisher)
-                            })
-                            .map(|(name, _)| name.clone()),
-                    );
-                    retained
-                });
-            let select = |state: &State, requirements: &BTreeMap<&str, PackageSpec<'_>>| {
-                if update_profile {
-                    let profile = catalogs
-                        .profile
-                        .as_ref()
-                        .context("missing signed release profile")?;
-                    catalogs.candidates.update_profile(
-                        &state.installed,
-                        profile,
-                        &state.settings.freezes,
-                        retained.as_ref(),
-                        requirements,
-                        install_recommends,
-                        |installed| composition_paths(&state.settings, installed),
-                    )
-                } else {
-                    resolve_local(
-                        state,
-                        Candidates {
-                            packages: &catalogs.candidates.packages,
-                            obsoletions: &catalogs.candidates.obsoletions,
-                            freezes: &state.settings.freezes,
-                            profile_packages: &state.settings.profile_packages,
-                        },
-                        requirements,
-                        matches!(request, Request::Update),
-                        matches!(request, Request::ExactInstall { .. }),
-                        install_recommends,
-                    )
-                }
-            };
-            let (mut installed, paths) = if let Some(lock) = lock {
-                let mut installed = lock.replay(&catalogs.candidates.packages)?;
-                state.settings.mediators.clone_from(&lock.mediators);
-                if let Some(profile) = &catalogs.profile {
-                    state
-                        .settings
-                        .profile_packages
-                        .clone_from(&profile.composition);
-                    state.settings.check_profile_packages(&installed)?;
-                    let roots: BTreeSet<_> = profile.roots.keys().cloned().collect();
-                    for name in &roots {
-                        installed
-                            .get_mut(name)
-                            .context("locked image omits a signed profile root")?
-                            .explicit = true;
-                    }
-                    state.settings.profile_intent = Some(ProfileIntent {
-                        roots,
-                        local: lock.local_roots.clone(),
-                    });
-                }
-                resolve::check(&installed).context("checking dependencies of the locked image")?;
-                freeze::check(&state.settings.freezes, &installed)?;
-                let paths = composition_paths(&state.settings, &installed)?;
-                (installed, paths)
-            } else if install_profile {
-                let profile = catalogs
+            ensure!(
+                state.installed.is_empty(),
+                "install-profile requires an image with no installed packages"
+            );
+        }
+
+        // Build dependencies come from the recipes of the requested
+        // packages, read from the same catalogs the install then uses.
+        let build_dependencies;
+        let (requested, build_pins) = match &request {
+            Request::InstallBuildDeps { packages } => {
+                let wanted = catalogs::requested(&state, packages)?;
+                let selected = catalogs::load(self, &state, &wanted, false, None, None)?;
+                build_dependencies = catalogs::build_dependencies(&state, &selected, &wanted)?;
+                (
+                    catalogs::requested(&state, &build_dependencies)?,
+                    Some(selected.pins),
+                )
+            }
+            Request::Install { packages } | Request::ExactInstall { packages } => {
+                (catalogs::requested(&state, packages)?, None)
+            }
+            Request::InstallLock { lock } => (lock.selectors(), None),
+            _ => (BTreeMap::new(), None),
+        };
+        let mut catalogs = catalogs::load(
+            self,
+            &state,
+            &requested,
+            updating,
+            lock,
+            diagnostics
+                .as_mut()
+                .and_then(|report| report.advisories.as_deref_mut()),
+        )?;
+        if let Some(pins) = build_pins {
+            ensure!(
+                pins == catalogs.pins,
+                "publisher catalogs changed while resolving build dependencies; retry the install"
+            );
+        }
+        retain_selected_git_builds(&state, &mut catalogs, &requested, &git_selected);
+
+        let update_profile = matches!(request, Request::UpdateProfile)
+            || matches!(request, Request::Update)
+                && !state.installed.is_empty()
+                && catalogs.profile.is_some();
+        if let Some(diagnostics) = &mut diagnostics {
+            // Keep the known candidates available even if resolution fails.
+            *diagnostics.held_back = update::candidates(&state, &catalogs, update_profile);
+        }
+        if self.scope.live_only {
+            return self.plan_live_only(state, &catalogs, update_profile, diagnostics);
+        }
+
+        let track_profile_intent = install_profile
+            || update_profile
+            || (!requested.is_empty() && !state.settings.profile_packages.is_empty());
+        if track_profile_intent && state.settings.profile_intent.is_none() {
+            state.settings.profile_intent = Some(Image::profile_intent(&state));
+        }
+        let applied_profile = if install_profile || update_profile {
+            Some(
+                catalogs
                     .profile
                     .as_ref()
-                    .context("missing signed release profile")?;
-                let installed = catalogs.candidates.replay(profile)?;
-                freeze::check(&state.settings.freezes, &installed)?;
-                let paths = effective_paths(&state.settings, &installed)?;
-                (installed, paths)
+                    .context("missing signed release profile")?,
+            )
+        } else {
+            None
+        };
+        catalogs.renames.check_freezes(&state.settings.freezes)?;
+        catalogs.renames.check_profile(
+            |name| state.settings.profile_packages.contains_key(name),
+            applied_profile.filter(|_| update_profile),
+        )?;
+        let mut successors = catalogs.renames.requirements();
+        successors.extend(
+            git_selected
+                .iter()
+                .map(|(&name, target)| (name, target.clone())),
+        );
+        let selector = Selector {
+            candidates: &catalogs.candidates,
+            profile: applied_profile.filter(|_| update_profile),
+            retained: if track_profile_intent {
+                retained_roots(&state, self.scope.deferred_publishers)
             } else {
-                select(&state, if updating { &successors } else { &requested })?
-            };
-            if let Some(diagnostics) = diagnostics
-                && let Some(name) = diagnostics.explain
-                && !state.settings.freezes.contains_key(name)
-                && let Some(candidate) = diagnostics
-                    .held_back
-                    .iter_mut()
-                    .find(|update| update.name == name)
-                && installed.get(name).is_some_and(|package| {
-                    package.published.manifest.version.semantic() < candidate.available.semantic()
-                })
-            {
-                let mut forced = successors.clone();
-                forced.insert(
-                    name,
-                    PackageSpec {
-                        publisher: Some(&candidate.publisher),
-                        name,
-                        version: Some(candidate.available.clone()),
-                    },
-                );
-                candidate.reason = match select(&state, &forced).and_then(|(installed, _)| {
-                    catalogs.verify_builds(image, &state, &installed)
-                }) {
-                    Ok(_) => "The newer version fits when explicitly required; the automatic upgrade selected another combination".into(),
-                    Err(error) => format!("{error:#}"),
-                };
-            }
-            for name in git_selected.keys() {
-                if let Some(package) = installed.get_mut(*name) {
-                    package.explicit = state.installed[*name].explicit;
-                }
-            }
-            if let Some(intent) = &mut state.settings.profile_intent {
-                catalogs.renames.transfer_local(&mut intent.local);
-            } else if !update_profile {
-                catalogs
-                    .renames
-                    .transfer_explicit(&state.installed, &mut installed);
-            }
-            receipts = catalogs.verify_builds(image, &state, &installed)?;
-            if install_profile || update_profile {
-                let profile = catalogs.profile.as_ref().expect("applied profile");
-                state
-                    .settings
-                    .profile_packages
-                    .clone_from(&profile.composition);
-                if let Some(intent) = &mut state.settings.profile_intent {
-                    intent.roots = profile.roots.keys().cloned().collect();
-                }
-                state.settings.check_profile_packages(&installed)?;
-            }
-            if lock.is_none()
-                && let Some(intent) = &mut state.settings.profile_intent
-            {
-                if matches!(request, Request::ExactInstall { .. }) {
-                    intent.local.clear();
-                }
-                intent
-                    .local
-                    .extend(requested.keys().map(|name| (*name).to_owned()));
-            }
-            let previous = state.publishers.clone();
-            state.settings.catalog_checkpoints = std::mem::take(&mut catalogs.checkpoints);
-            state
-                .publishers
-                .advance_pins(&state.settings.catalog_checkpoints)?;
-            trust_updates = trust_updates_between(&previous, &state);
+                None
+            },
+            update: matches!(request, Request::Update),
+            exact: matches!(request, Request::ExactInstall { .. }),
+            install_recommends: self.options.install_recommends,
+        };
+        let (mut installed, paths) = if let Some(lock) = lock {
+            replay_lock(&mut state, &catalogs, lock)?
+        } else if let Some(profile) = applied_profile.filter(|_| install_profile) {
+            let installed = catalogs.candidates.replay(profile)?;
+            freeze::check(&state.settings.freezes, &installed)?;
+            let paths = effective_paths(&state.settings, &installed)?;
             (installed, paths)
+        } else {
+            selector.select(&state, if updating { &successors } else { &requested })?
+        };
+        if let Some(diagnostics) = &mut diagnostics {
+            selector.explain(
+                self.image,
+                &catalogs,
+                &state,
+                &successors,
+                diagnostics,
+                &installed,
+            );
         }
-    };
-    finalize_plan(
-        image,
-        state,
-        PlanAssembly {
-            request: if update_profile {
+        for name in git_selected.keys() {
+            if let Some(package) = installed.get_mut(*name) {
+                package.explicit = state.installed[*name].explicit;
+            }
+        }
+        let (receipts, trust_updates) = self.adopt(
+            &mut state,
+            &catalogs,
+            &catalogs.renames,
+            applied_profile,
+            &mut installed,
+        )?;
+        if lock.is_none()
+            && let Some(intent) = &mut state.settings.profile_intent
+        {
+            if matches!(request, Request::ExactInstall { .. }) {
+                intent.local.clear();
+            }
+            intent
+                .local
+                .extend(requested.keys().map(|name| (*name).to_owned()));
+        }
+        self.finalize(
+            state,
+            if update_profile {
                 Request::UpdateProfile
             } else {
                 request
             },
-            install_recommends,
-            force_phased_update,
-            git_updates: git_updates.to_vec(),
-            deferred_publishers: deferred_publishers.clone(),
-            live_only: false,
-            live_only_stage_packages: BTreeSet::new(),
-            trust_updates,
-            catalogs: catalogs.pins,
-            profile: catalogs.profile.as_ref(),
-            next_policy,
-            recomposed,
-            installed,
+            Composition {
+                receipts,
+                catalogs: catalogs.pins.clone(),
+                trust_updates,
+                profile: catalogs.profile.as_ref(),
+                ..Composition::of(installed, paths)
+            },
+        )
+    }
+
+    /// Record a selection from `catalogs` in the planned state: renamed
+    /// packages keep their intent, an applied signed profile becomes the
+    /// image's protected composition, and the publishers' pins advance.
+    /// Returns the build receipts the selection needs and the publishers
+    /// whose trust root changes.
+    fn adopt(
+        &self,
+        state: &mut State,
+        catalogs: &catalogs::Catalogs,
+        renames: &Renames,
+        profile: Option<&ReleaseProfile>,
+        installed: &mut BTreeMap<String, Installed>,
+    ) -> Result<(Vec<BuildReceipt>, BTreeSet<String>)> {
+        if let Some(intent) = &mut state.settings.profile_intent {
+            renames.transfer_local(&mut intent.local);
+        } else if profile.is_none() {
+            renames.transfer_explicit(&state.installed, installed);
+        }
+        let receipts = catalogs.verify_builds(self.image, state, installed)?;
+        if let Some(profile) = profile {
+            state
+                .settings
+                .profile_packages
+                .clone_from(&profile.composition);
+            if let Some(intent) = &mut state.settings.profile_intent {
+                intent.roots = profile.roots.keys().cloned().collect();
+            }
+            state.settings.check_profile_packages(installed)?;
+        }
+        let previous = state.publishers.clone();
+        state
+            .settings
+            .catalog_checkpoints
+            .clone_from(&catalogs.checkpoints);
+        state
+            .publishers
+            .advance_pins(&state.settings.catalog_checkpoints)?;
+        Ok((receipts, trust_updates_between(&previous, state)))
+    }
+}
+
+/// Remove the named packages, keeping every other installed package.
+fn remove(state: &State, packages: &[String]) -> Result<Composition<'static>> {
+    let mut installed = state.installed.clone();
+    for name in requested_names(packages)? {
+        ensure!(
+            installed.remove(&name).is_some(),
+            "package is not installed: {name}"
+        );
+    }
+    state.settings.check_profile_packages(&installed)?;
+    resolve::check(&installed).context("removal would break installed dependencies")?;
+    let paths = effective_paths(&state.settings, &installed)?;
+    Ok(Composition::of(installed, paths))
+}
+
+/// Install exactly the packages of an image lock, with its mediators and,
+/// when the lock carries one, its signed profile's protections.
+fn replay_lock(
+    state: &mut State,
+    catalogs: &catalogs::Catalogs,
+    lock: &ImageLock,
+) -> Result<(BTreeMap<String, Installed>, BTreeMap<String, Managed>)> {
+    let mut installed = lock.replay(&catalogs.candidates.packages)?;
+    state.settings.mediators.clone_from(&lock.mediators);
+    if let Some(profile) = &catalogs.profile {
+        state
+            .settings
+            .profile_packages
+            .clone_from(&profile.composition);
+        state.settings.check_profile_packages(&installed)?;
+        let roots: BTreeSet<_> = profile.roots.keys().cloned().collect();
+        for name in &roots {
+            installed
+                .get_mut(name)
+                .context("locked image omits a signed profile root")?
+                .explicit = true;
+        }
+        state.settings.profile_intent = Some(ProfileIntent {
+            roots,
+            local: lock.local_roots.clone(),
+        });
+    }
+    resolve::check(&installed).context("checking dependencies of the locked image")?;
+    freeze::check(&state.settings.freezes, &installed)?;
+    let paths = composition_paths(&state.settings, &installed)?;
+    Ok((installed, paths))
+}
+
+/// Drop Git builds that this transaction did not select. A shared Git
+/// catalog can contain approved builds from other boot roots; only a
+/// transaction that selected an exact version can advance this root.
+fn retain_selected_git_builds(
+    state: &State,
+    catalogs: &mut catalogs::Catalogs,
+    requested: &BTreeMap<&str, PackageSpec<'_>>,
+    git_selected: &BTreeMap<&str, PackageSpec<'_>>,
+) {
+    catalogs.candidates.packages.retain(|package| {
+        let manifest = &package.manifest;
+        if state
+            .publishers
+            .get(&manifest.publisher)
+            .is_none_or(|publisher| publisher.git.is_none())
+        {
+            return true;
+        }
+        state
+            .installed
+            .get(&manifest.name)
+            .is_some_and(|installed| installed.published.sha256 == package.sha256)
+            || requested
+                .get(manifest.name.as_str())
+                .into_iter()
+                .chain(git_selected.get(manifest.name.as_str()))
+                .any(|target| {
+                    target.publisher == Some(manifest.publisher.as_str())
+                        && target.version.as_ref() == Some(&manifest.version)
+                })
+    });
+}
+
+/// The local roots that a signed profile update keeps: the packages the
+/// image requested itself and those from deferred publishers.
+fn retained_roots(
+    state: &State,
+    deferred_publishers: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let intent = state.settings.profile_intent.as_ref()?;
+    let mut retained = intent.local.clone();
+    retained.extend(
+        state
+            .installed
+            .iter()
+            .filter(|(_, package)| {
+                deferred_publishers.contains(&package.published.manifest.publisher)
+            })
+            .map(|(name, _)| name.clone()),
+    );
+    Some(retained)
+}
+
+/// Selects packages from catalog candidates as an install or upgrade does:
+/// by the signed profile it moves to, or by resolving the requirements.
+struct Selector<'c, P> {
+    candidates: &'c catalogs::CandidateSet<P>,
+    /// The signed release profile an upgrade moves to.
+    profile: Option<&'c ReleaseProfile>,
+    /// The local roots a profile update keeps, when the image tracks them.
+    retained: Option<BTreeSet<String>>,
+    update: bool,
+    exact: bool,
+    install_recommends: bool,
+}
+
+impl<P: PackageInfo> Selector<'_, P> {
+    fn select(
+        &self,
+        state: &State,
+        requirements: &BTreeMap<&str, PackageSpec<'_>>,
+    ) -> Result<(BTreeMap<String, Installed>, BTreeMap<String, Managed>)> {
+        match self.profile {
+            Some(profile) => self.candidates.update_profile(
+                &state.installed,
+                profile,
+                &state.settings.freezes,
+                self.retained.as_ref(),
+                requirements,
+                self.install_recommends,
+                |installed| composition_paths(&state.settings, installed),
+            ),
+            None => resolve_local(
+                state,
+                Candidates {
+                    packages: &self.candidates.packages,
+                    obsoletions: &self.candidates.obsoletions,
+                    freezes: &state.settings.freezes,
+                    profile_packages: &state.settings.profile_packages,
+                },
+                requirements,
+                self.update,
+                self.exact,
+                self.install_recommends,
+            ),
+        }
+    }
+
+    /// Explain why the package that `--explain` names stays behind: select
+    /// again with its newest version required, and report what fails.
+    fn explain(
+        &self,
+        image: &Image,
+        catalogs: &catalogs::Catalogs,
+        state: &State,
+        requirements: &BTreeMap<&str, PackageSpec<'_>>,
+        diagnostics: &mut UpdateDiagnostics<'_>,
+        selected: &BTreeMap<String, Installed>,
+    ) {
+        let Some(name) = diagnostics.explain else {
+            return;
+        };
+        let Some(candidate) = diagnostics
+            .held_back
+            .iter_mut()
+            .find(|update| update.name == name)
+        else {
+            return;
+        };
+        if state.settings.freezes.contains_key(name)
+            || candidate.live_only
+            || selected.get(name).is_none_or(|package| {
+                package.published.manifest.version.semantic() >= candidate.available.semantic()
+            })
+        {
+            return;
+        }
+        let mut forced = requirements.clone();
+        forced.insert(
+            name,
+            PackageSpec {
+                publisher: Some(&candidate.publisher),
+                name,
+                version: Some(candidate.available.clone()),
+            },
+        );
+        candidate.reason = match self
+            .select(state, &forced)
+            .and_then(|(installed, _)| catalogs.verify_builds(image, state, &installed))
+        {
+            Ok(_) => "The newer version fits when explicitly required; the automatic upgrade selected another combination".into(),
+            Err(error) => format!("{error:#}"),
+        };
+    }
+}
+
+impl Planner<'_> {
+    /// Plan the writes, configuration, triggers, and boot changes that move
+    /// the committed state to `composition`, and the state they lead to.
+    fn finalize(
+        &self,
+        mut state: State,
+        request: Request,
+        composition: Composition<'_>,
+    ) -> Result<Planned> {
+        let root = &self.image.root;
+        let Composition {
+            mut installed,
             paths,
             receipts,
-        },
-    )
-}
-
-struct PlanAssembly<'a> {
-    request: Request,
-    install_recommends: bool,
-    force_phased_update: bool,
-    git_updates: Vec<String>,
-    deferred_publishers: BTreeSet<String>,
-    live_only: bool,
-    live_only_stage_packages: BTreeSet<String>,
-    trust_updates: BTreeSet<String>,
-    catalogs: BTreeMap<String, String>,
-    profile: Option<&'a ReleaseProfile>,
-    next_policy: Option<crate::model::ImagePolicy>,
-    recomposed: BTreeSet<String>,
-    installed: BTreeMap<String, Installed>,
-    paths: BTreeMap<String, Managed>,
-    receipts: Vec<BuildReceipt>,
-}
-
-fn finalize_plan(
-    image: &Image,
-    mut state: State,
-    assembly: PlanAssembly<'_>,
-) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let root = &image.root;
-    let PlanAssembly {
-        request,
-        install_recommends,
-        force_phased_update,
-        git_updates,
-        deferred_publishers,
-        live_only,
-        live_only_stage_packages,
-        trust_updates,
-        catalogs,
-        profile,
-        next_policy,
-        recomposed,
-        mut installed,
-        paths,
-        receipts,
-    } = assembly;
-    if let Some(intent) = &mut state.settings.profile_intent {
-        intent.local.retain(|name| installed.contains_key(name));
-        for (name, package) in &mut installed {
-            package.explicit = intent.roots.contains(name) || intent.local.contains(name);
+            catalogs,
+            trust_updates,
+            profile,
+            next_policy,
+            recomposed,
+        } = composition;
+        if let Some(intent) = &mut state.settings.profile_intent {
+            intent.local.retain(|name| installed.contains_key(name));
+            for (name, package) in &mut installed {
+                package.explicit = intent.roots.contains(name) || intent.local.contains(name);
+            }
         }
-    }
-    freeze::check(&state.settings.freezes, &installed)?;
-    state.settings.check_state_paths(&paths)?;
-    // Resolving a vendor proposal changes local configuration, so a staged
-    // boot environment can still be activated at its original revision.
-    let revision = if matches!(request, Request::ResolveConfig { .. }) {
-        state.settings.revision
-    } else {
-        state.settings.next_revision()?
-    };
-    let kernel_install = kernel::transition(
-        kernel::selected(&state.installed, &state.paths)?,
-        kernel::selected(&installed, &paths)?,
-    )?;
-    let mut plan = Plan {
-        force_phased_update,
-        git_updates,
-        deferred_publishers,
-        live_only,
-        live_only_stage_packages,
-        trust_updates,
-        catalogs,
-        systemd: systemd::plan_actions(&state, &installed, &paths),
-        kernel_install,
-        ..Plan::with_selection(&state.settings, request, install_recommends, &installed)
-    };
-    for name in state
-        .installed
-        .keys()
-        .chain(installed.keys())
-        .collect::<BTreeSet<_>>()
-    {
-        let previous = state.installed.get(name).map(|old| &old.published.manifest);
-        let selected = installed.get(name).map(|new| &new.published.manifest);
-        let from = previous.map(|manifest| manifest.version.to_string());
-        let to = selected.map(|manifest| manifest.version.to_string());
-        if from != to {
-            let publisher = if state.publishers.as_slice().len() > 1 {
-                selected
-                    .or(previous)
-                    .map(|manifest| manifest.publisher.clone())
-            } else {
-                None
-            };
-            plan.package_changes.push(PackageChange {
-                name: name.clone(),
-                publisher,
-                from,
-                to,
-                requires_reboot: previous
-                    .into_iter()
-                    .chain(selected)
-                    .any(|manifest| manifest.requires_reboot),
-            });
-        }
-    }
-
-    triggers::check_conflicts(&installed, &paths)?;
-    let mut writes = match &plan.request {
-        Request::Repair { packages } => {
-            repair::writes(root, &state, packages, &[], &mut plan.preserved)?
-        }
-        Request::RepairPaths { paths } => {
-            ensure!(!paths.is_empty(), "path repair requires at least one path");
-            repair::writes(root, &state, &[], paths, &mut plan.preserved)?
-        }
-        Request::Revert { paths: requested } => {
-            ensure!(!requested.is_empty(), "revert requires at least one path");
-            let selected = crate::verify::selected_paths(&state, &[], requested)?;
-            let selected = selected
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>();
-            repair::revert(root, &mut state.settings, &paths, &selected)?
-        }
-        Request::ResolveConfig { path, take } => {
-            let (revision, write) =
-                config::resolve(root, &mut state.settings, &paths, path, *take)?;
-            plan.config_update_revision = Some(revision);
-            BTreeMap::from([(path.clone(), write)])
-        }
-        _ => BTreeMap::new(),
-    };
-    let moves = config::moves(&state, &installed, &paths)?;
-    for (to, from) in &moves {
-        config::plan_move(
-            root,
-            &mut state.settings,
-            revision,
-            (from, &state.paths[from].node),
-            (to, &paths[to]),
-            &mut writes,
+        freeze::check(&state.settings.freezes, &installed)?;
+        state.settings.check_state_paths(&paths)?;
+        // Resolving a vendor proposal changes local configuration, so a staged
+        // boot environment can still be activated at its original revision.
+        let revision = if matches!(request, Request::ResolveConfig { .. }) {
+            state.settings.revision
+        } else {
+            state.settings.next_revision()?
+        };
+        let kernel_install = kernel::transition(
+            kernel::selected(&state.installed, &state.paths)?,
+            kernel::selected(&installed, &paths)?,
         )?;
-    }
-    let reclaimed =
-        config::reclaim_disabled(root, &mut state, revision, &installed, &paths, &mut writes)?;
-    plan.preserved.extend(reclaimed.keys().cloned());
-    let retired: BTreeSet<_> = moves
-        .iter()
-        .chain(&reclaimed)
-        .filter(|(to, from)| to != from)
-        .map(|(_, from)| from.as_str())
-        .collect();
-    // Directories that this transaction replaces with a file or symlink.
-    // Paths sort after their ancestors, so each is known before its contents.
-    let mut replaced_directories = BTreeSet::new();
-    for path in state
-        .paths
-        .keys()
-        .chain(paths.keys())
-        .collect::<BTreeSet<_>>()
-    {
-        if moves.contains_key(path)
-            || reclaimed.contains_key(path)
-            || retired.contains(path.as_str())
+        let mut plan = Plan {
+            force_phased_update: self.options.force_phased_update,
+            git_updates: self.scope.git_updates.to_vec(),
+            deferred_publishers: self.scope.deferred_publishers.clone(),
+            live_only: self.scope.live_only,
+            live_only_stage_packages: self.scope.stage_packages.clone(),
+            trust_updates,
+            catalogs,
+            systemd: systemd::plan_actions(&state, &installed, &paths),
+            kernel_install,
+            ..Plan::with_selection(
+                &state.settings,
+                request,
+                self.options.install_recommends,
+                &installed,
+            )
+        };
+        plan.package_changes = package_changes(&state, &installed);
+
+        triggers::check_conflicts(&installed, &paths)?;
+        let mut writes = recovery_writes(root, &mut state, &paths, &mut plan)?;
+        let moves = config::moves(&state, &installed, &paths)?;
+        for (to, from) in &moves {
+            config::plan_move(
+                root,
+                &mut state.settings,
+                revision,
+                (from, &state.paths[from].node),
+                (to, &paths[to]),
+                &mut writes,
+            )?;
+        }
+        let reclaimed =
+            config::reclaim_disabled(root, &mut state, revision, &installed, &paths, &mut writes)?;
+        plan.preserved.extend(reclaimed.keys().cloned());
+        let retired: BTreeSet<_> = moves
+            .iter()
+            .chain(&reclaimed)
+            .filter(|(to, from)| to != from)
+            .map(|(_, from)| from.as_str())
+            .collect();
+        // Directories that this transaction replaces with a file or symlink.
+        // Paths sort after their ancestors, so each is known before its contents.
+        let mut replaced_directories = BTreeSet::new();
+        for path in state
+            .paths
+            .keys()
+            .chain(paths.keys())
+            .collect::<BTreeSet<_>>()
         {
-            continue;
-        }
-        let before = state.paths.get(path);
-        let after = paths.get(path);
-        if before == after {
-            continue;
-        }
-        let mut retired_update = None;
-        if !after.is_some_and(|target| target.preserve)
-            || before.map(|old| &old.node) != after.map(|new| &new.node)
-        {
-            retired_update = state.settings.config_updates.remove(path);
-        }
-        let observed = root.inspect(path)?;
-        let mut local_config = false;
-        let replaced = within(path, &replaced_directories);
-        let destination = match after {
-            Some(target) if target.node.is_dir() => match &observed {
-                None => Some(target.node.clone()),
-                Some(existing)
-                    if !existing.is_dir() && before.is_some_and(|old| !old.node.is_dir()) =>
+            if moves.contains_key(path)
+                || reclaimed.contains_key(path)
+                || retired.contains(path.as_str())
+            {
+                continue;
+            }
+            let before = state.paths.get(path);
+            let after = paths.get(path);
+            if before == after {
+                continue;
+            }
+            let mut retired_update = None;
+            if !after.is_some_and(|target| target.preserve)
+                || before.map(|old| &old.node) != after.map(|new| &new.node)
+            {
+                retired_update = state.settings.config_updates.remove(path);
+            }
+            let observed = root.inspect(path)?;
+            let mut local_config = false;
+            let replaced = within(path, &replaced_directories);
+            let destination = match after {
+                Some(target) if target.node.is_dir() => match &observed {
+                    None => Some(target.node.clone()),
+                    Some(existing)
+                        if !existing.is_dir() && before.is_some_and(|old| !old.node.is_dir()) =>
+                    {
+                        // A managed file or symlink becomes a directory. The new
+                        // tree is assembled in staging and swapped into place.
+                        ensure!(
+                            !matches!(existing, Node::Special),
+                            "path type conflict at {path}"
+                        );
+                        if let Some(old) = before
+                            && old.preserve
+                            && observed.as_ref() != Some(&old.node)
+                        {
+                            anyhow::bail!(
+                                "replacing {path} with a directory would discard local config; \
+                             move it aside or restore the vendor configuration with revert, then plan again"
+                            );
+                        }
+                        Some(target.node.clone())
+                    }
+                    Some(existing) => {
+                        if !target.implicit
+                            && before.is_some_and(|old| !old.implicit && existing == &old.node)
+                        {
+                            // Update an explicitly owned directory only while its
+                            // metadata still matches the installed declaration.
+                            root.dir(path)?;
+                            Some(target.node.clone())
+                        } else {
+                            check_directory(path, existing, target)?;
+                            observed.clone()
+                        }
+                    }
+                },
+                Some(target)
+                    if matches!(observed, Some(Node::Dir { .. }))
+                        && before.is_some_and(|old| old.node.is_dir()) =>
                 {
-                    // A managed file or symlink becomes a directory. The new
-                    // tree is assembled in staging and swapped into place.
+                    // A managed directory becomes a file or symlink. Its contents
+                    // must all leave in this transaction; see check_replaced_directory.
+                    replaced_directories.insert(path.as_str());
+                    Some(target.node.clone())
+                }
+                Some(target) => {
                     ensure!(
-                        !matches!(existing, Node::Special),
+                        !matches!(observed, Some(Node::Dir { .. } | Node::Special)),
+                        "path type conflict at {path}"
+                    );
+                    ensure!(
+                        before.is_some() || observed.is_none(),
+                        "unmanaged path already exists at {path}"
+                    );
+                    if let Some(old) = before
+                        && old.preserve
+                        && observed.as_ref() != Some(&old.node)
+                    {
+                        ensure!(
+                            observed.as_ref().and_then(Node::capabilities).is_none(),
+                            "unexpected file capabilities on preserved config {path}"
+                        );
+                        ensure!(
+                            matches!(observed, None | Some(Node::File { .. })),
+                            "config type changed at {path}"
+                        );
+                        ensure!(
+                            target.preserve,
+                            "replacement would discard local config {path}"
+                        );
+                        plan.preserved.push(path.clone());
+                        if target.node != old.node {
+                            stage_config(
+                                root,
+                                &mut state.settings,
+                                revision,
+                                path,
+                                &target.node,
+                                &mut writes,
+                            )?;
+                        }
+                        if config::file_metadata(&old.node) != config::file_metadata(&target.node)
+                            && let Some(after) = observed
+                                .as_ref()
+                                .and_then(|local| config::with_vendor_metadata(local, &target.node))
+                        {
+                            local_config = true;
+                            Some(after)
+                        } else {
+                            observed.clone()
+                        }
+                    } else {
+                        Some(target.node.clone())
+                    }
+                }
+                None if before.is_some_and(|old| old.node.is_dir()) => {
+                    if replaced
+                        || state.settings.created_directories.contains(path)
+                            && observed.as_ref() == before.map(|old| &old.node)
+                    {
+                        None
+                    } else {
+                        observed.clone()
+                    }
+                }
+                None => {
+                    ensure!(
+                        !matches!(observed, Some(Node::Dir { .. } | Node::Special)),
                         "path type conflict at {path}"
                     );
                     if let Some(old) = before
                         && old.preserve
                         && observed.as_ref() != Some(&old.node)
                     {
-                        anyhow::bail!(
-                            "replacing {path} with a directory would discard local config; \
-                             move it aside or restore the vendor configuration with revert, then plan again"
+                        ensure!(
+                            observed.as_ref().and_then(Node::capabilities).is_none(),
+                            "unexpected file capabilities on preserved config {path}"
                         );
-                    }
-                    Some(target.node.clone())
-                }
-                Some(existing) => {
-                    if !target.implicit
-                        && before.is_some_and(|old| !old.implicit && existing == &old.node)
-                    {
-                        // Update an explicitly owned directory only while its
-                        // metadata still matches the installed declaration.
-                        root.dir(path)?;
-                        Some(target.node.clone())
-                    } else {
-                        check_directory(path, existing, target)?;
+                        plan.preserved.push(path.clone());
+                        if next_policy.is_some() || observed.is_some() {
+                            config::remember_unowned(
+                                &state.installed,
+                                &mut state.settings,
+                                path,
+                                old,
+                                observed.clone(),
+                                retired_update,
+                                next_policy.is_none(),
+                            )?;
+                        }
                         observed.clone()
+                    } else {
+                        None
                     }
                 }
-            },
-            Some(target)
-                if matches!(observed, Some(Node::Dir { .. }))
-                    && before.is_some_and(|old| old.node.is_dir()) =>
+            };
+            if let (Some(old), Some(new)) = (before, after)
+                && !old.owners.is_empty()
+                && !new.owners.is_empty()
+                && old.owners != new.owners
             {
-                // A managed directory becomes a file or symlink. Its contents
-                // must all leave in this transaction; see check_replaced_directory.
-                replaced_directories.insert(path.as_str());
-                Some(target.node.clone())
+                plan.transfers.push(Transfer {
+                    path: path.clone(),
+                    from: old.owners.clone(),
+                    to: new.owners.clone(),
+                });
             }
-            Some(target) => {
-                ensure!(
-                    !matches!(observed, Some(Node::Dir { .. } | Node::Special)),
-                    "path type conflict at {path}"
-                );
-                ensure!(
-                    before.is_some() || observed.is_none(),
-                    "unmanaged path already exists at {path}"
-                );
-                if let Some(old) = before
-                    && old.preserve
-                    && observed.as_ref() != Some(&old.node)
-                {
-                    ensure!(
-                        observed.as_ref().and_then(Node::capabilities).is_none(),
-                        "unexpected file capabilities on preserved config {path}"
-                    );
-                    ensure!(
-                        matches!(observed, None | Some(Node::File { .. })),
-                        "config type changed at {path}"
-                    );
-                    ensure!(
-                        target.preserve,
-                        "replacement would discard local config {path}"
-                    );
-                    plan.preserved.push(path.clone());
-                    if target.node != old.node {
-                        stage_config(
-                            root,
-                            &mut state.settings,
-                            revision,
-                            path,
-                            &target.node,
-                            &mut writes,
-                        )?;
-                    }
-                    if config::file_metadata(&old.node) != config::file_metadata(&target.node)
-                        && let Some(after) = observed
-                            .as_ref()
-                            .and_then(|local| config::with_vendor_metadata(local, &target.node))
-                    {
-                        local_config = true;
-                        Some(after)
-                    } else {
-                        observed.clone()
-                    }
-                } else {
-                    Some(target.node.clone())
-                }
-            }
-            None if before.is_some_and(|old| old.node.is_dir()) => {
-                if replaced
-                    || state.settings.created_directories.contains(path)
-                        && observed.as_ref() == before.map(|old| &old.node)
-                {
-                    None
-                } else {
-                    observed.clone()
-                }
-            }
-            None => {
-                ensure!(
-                    !matches!(observed, Some(Node::Dir { .. } | Node::Special)),
-                    "path type conflict at {path}"
-                );
-                if let Some(old) = before
-                    && old.preserve
-                    && observed.as_ref() != Some(&old.node)
-                {
-                    ensure!(
-                        observed.as_ref().and_then(Node::capabilities).is_none(),
-                        "unexpected file capabilities on preserved config {path}"
-                    );
-                    plan.preserved.push(path.clone());
-                    if next_policy.is_some() || observed.is_some() {
-                        config::remember_unowned(
-                            &state.installed,
-                            &mut state.settings,
-                            path,
-                            old,
-                            observed.clone(),
-                            retired_update,
-                            next_policy.is_none(),
-                        )?;
-                    }
-                    observed.clone()
-                } else {
-                    None
-                }
-            }
-        };
-        if let (Some(old), Some(new)) = (before, after)
-            && !old.owners.is_empty()
-            && !new.owners.is_empty()
-            && old.owners != new.owners
-        {
-            plan.transfers.push(Transfer {
-                path: path.clone(),
-                from: old.owners.clone(),
-                to: new.owners.clone(),
-            });
+            let detach = before.is_some_and(|old| matches!(old.node, Node::Hardlink { .. }))
+                && matches!(destination, Some(Node::File { .. }))
+                && observed == destination;
+            writes.insert(
+                path.clone(),
+                Write {
+                    path: path.clone(),
+                    before: observed,
+                    after: destination,
+                    detach,
+                    local_config,
+                    config_move: None,
+                },
+            );
         }
-        let detach = before.is_some_and(|old| matches!(old.node, Node::Hardlink { .. }))
-            && matches!(destination, Some(Node::File { .. }))
-            && observed == destination;
-        writes.insert(
-            path.clone(),
-            Write {
-                path: path.clone(),
-                before: observed,
-                after: destination,
-                detach,
-                local_config,
-                config_move: None,
-            },
+        let generated = triggers::active_outputs(&state.installed, &state.paths);
+        for directory in &replaced_directories {
+            check_replaced_directory(root, directory, &state, &writes, &generated)?;
+        }
+        let order = WriteOrder::new(
+            (&state.installed, &state.paths),
+            (&installed, &paths),
+            &retired,
         );
+        plan.writes = ordered_writes(root, &paths, writes, &order)?;
+        plan_triggers(&mut plan, &state, &installed, &paths)?;
+        state.settings.revision = revision;
+        state.settings.bootstrap_catalog = None;
+        if let Some(policy) = next_policy {
+            state.settings.set_policy(policy);
+        }
+        plan.recomposed = recomposed;
+        check_profile_facets(self.image, &state, profile, &installed)?;
+        config::retain_disabled(&mut state.settings, &installed, &paths);
+
+        record_created_directories(&mut state.settings, &plan.writes, &paths);
+        state.installed = installed;
+        state.paths = paths;
+        Ok((plan, state, receipts))
     }
-    let generated = triggers::active_outputs(&state.installed, &state.paths);
-    for directory in &replaced_directories {
-        check_replaced_directory(root, directory, &state, &writes, &generated)?;
+}
+
+/// The package versions a plan changes, for its summary.
+fn package_changes(before: &State, installed: &BTreeMap<String, Installed>) -> Vec<PackageChange> {
+    let mut changes = Vec::new();
+    for name in before
+        .installed
+        .keys()
+        .chain(installed.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let previous = before
+            .installed
+            .get(name)
+            .map(|old| &old.published.manifest);
+        let selected = installed.get(name).map(|new| &new.published.manifest);
+        let from = previous.map(|manifest| manifest.version.to_string());
+        let to = selected.map(|manifest| manifest.version.to_string());
+        if from == to {
+            continue;
+        }
+        let publisher = if before.publishers.as_slice().len() > 1 {
+            selected
+                .or(previous)
+                .map(|manifest| manifest.publisher.clone())
+        } else {
+            None
+        };
+        changes.push(PackageChange {
+            name: name.clone(),
+            publisher,
+            from,
+            to,
+            requires_reboot: previous
+                .into_iter()
+                .chain(selected)
+                .any(|manifest| manifest.requires_reboot),
+        });
     }
-    let order = WriteOrder::new(
-        (&state.installed, &state.paths),
-        (&installed, &paths),
-        &retired,
-    );
-    plan.writes = ordered_writes(root, &paths, writes, &order)?;
+    changes
+}
+
+/// The writes a recovery request makes beyond moving to its composition:
+/// restored package files, reverted configuration, or a resolved vendor
+/// proposal.
+fn recovery_writes(
+    root: &Root,
+    state: &mut State,
+    paths: &BTreeMap<String, Managed>,
+    plan: &mut Plan,
+) -> Result<BTreeMap<String, Write>> {
+    Ok(match &plan.request {
+        Request::Repair { packages } => {
+            repair::writes(root, state, packages, &[], &mut plan.preserved)?
+        }
+        Request::RepairPaths { paths } => {
+            ensure!(!paths.is_empty(), "path repair requires at least one path");
+            repair::writes(root, state, &[], paths, &mut plan.preserved)?
+        }
+        Request::Revert { paths: requested } => {
+            ensure!(!requested.is_empty(), "revert requires at least one path");
+            let selected = crate::verify::selected_paths(state, &[], requested)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            repair::revert(root, &mut state.settings, paths, &selected)?
+        }
+        Request::ResolveConfig { path, take } => {
+            let (revision, write) = config::resolve(root, &mut state.settings, paths, path, *take)?;
+            plan.config_update_revision = Some(revision);
+            BTreeMap::from([(path.clone(), write)])
+        }
+        Request::Install { .. }
+        | Request::InstallBuildDeps { .. }
+        | Request::ExactInstall { .. }
+        | Request::InstallProfile
+        | Request::InstallLock { .. }
+        | Request::Mark { .. }
+        | Request::Freeze { .. }
+        | Request::Unfreeze { .. }
+        | Request::Remove { .. }
+        | Request::Autoremove
+        | Request::ChangeFacet { .. }
+        | Request::ChangeVariant { .. }
+        | Request::SetMediator { .. }
+        | Request::Update
+        | Request::UpdateProfile => BTreeMap::new(),
+    })
+}
+
+/// Plan the triggers that the writes set off, an initrd they regenerate,
+/// and the payload bytes the writes fetch.
+fn plan_triggers(
+    plan: &mut Plan,
+    before: &State,
+    installed: &BTreeMap<String, Installed>,
+    paths: &BTreeMap<String, Managed>,
+) -> Result<()> {
     let planned = triggers::plan(
-        &state.installed,
-        &state.paths,
-        &installed,
-        &paths,
+        &before.installed,
+        &before.paths,
+        installed,
+        paths,
         &plan.writes,
     )?;
     plan.triggers = planned.run;
     plan.retired_triggers = planned.retire;
     if plan.kernel_install.is_none() {
-        plan.kernel_install = regenerated_initrd(&plan.triggers, &installed, &paths)?;
+        plan.kernel_install = regenerated_initrd(&plan.triggers, installed, paths)?;
     }
     plan.payload_bytes = payloads(&plan.writes)
         .values()
@@ -2190,21 +2416,22 @@ fn finalize_plan(
                 .checked_add(*size)
                 .context("payload byte count overflow")
         })?;
-    state.settings.revision = revision;
-    state.settings.bootstrap_catalog = None;
-    if let Some(policy) = next_policy {
-        state.settings.set_policy(policy);
-    }
-    plan.recomposed = recomposed;
-    check_profile_facets(image, &state, profile, &installed)?;
-    config::retain_disabled(&mut state.settings, &installed, &paths);
+    Ok(())
+}
 
-    state
-        .settings
+/// Track the directories CPS created, so it removes them only while they
+/// are still its own: keep those still managed as directories, and add
+/// those the writes create.
+fn record_created_directories(
+    settings: &mut Settings,
+    writes: &[Write],
+    paths: &BTreeMap<String, Managed>,
+) {
+    settings
         .created_directories
         .retain(|path| paths.get(path).is_some_and(|managed| managed.node.is_dir()));
-    state.settings.created_directories.extend(
-        plan.writes
+    settings.created_directories.extend(
+        writes
             .iter()
             .filter(|write| {
                 write.before.as_ref().is_none_or(|node| !node.is_dir())
@@ -2213,9 +2440,6 @@ fn finalize_plan(
             })
             .map(|write| write.path.clone()),
     );
-    state.installed = installed;
-    state.paths = paths;
-    Ok((plan, state, receipts))
 }
 
 #[derive(Default)]
@@ -2239,372 +2463,285 @@ struct BootCulprit {
     reason: String,
 }
 
-/// Plan an upgrade that holds back every change triggering `Plan::boot_reason`
-/// (and any package depending on those held-back versions), so the resulting
-/// transaction can always apply live to `/`.
-#[allow(clippy::too_many_arguments)]
-fn plan_live_only_update(
-    image: &Image,
-    state: State,
-    request: Request,
-    catalogs: &catalogs::Catalogs,
-    initial_update_profile: bool,
-    install_recommends: bool,
-    force_phased_update: bool,
-    deferred_publishers: &BTreeSet<String>,
-    stage_packages: &BTreeSet<String>,
-    mut diagnostics: Option<UpdateDiagnostics<'_>>,
-) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let mut filter = LiveFilter {
-        allow_profile_update: initial_update_profile,
-        ..LiveFilter::default()
-    };
-    let mut unconstrained_versions: Option<BTreeMap<String, crate::model::Version>> = None;
+impl Planner<'_> {
+    /// Plan an upgrade that holds back every change triggering
+    /// `Plan::boot_reason` (and any package depending on those held-back
+    /// versions), so the resulting transaction can always apply live to `/`.
+    fn plan_live_only(
+        &self,
+        state: State,
+        catalogs: &catalogs::Catalogs,
+        initial_update_profile: bool,
+        mut diagnostics: Option<UpdateDiagnostics<'_>>,
+    ) -> Result<Planned> {
+        let stage_packages = self.scope.stage_packages;
+        let mut filter = LiveFilter {
+            allow_profile_update: initial_update_profile,
+            ..LiveFilter::default()
+        };
+        let mut unconstrained_versions: Option<BTreeMap<String, crate::model::Version>> = None;
 
-    loop {
-        let mut attempt = state.clone();
-        let update_profile = filter.allow_profile_update && catalogs.profile.is_some();
-        if update_profile && attempt.settings.profile_intent.is_none() {
-            attempt.settings.profile_intent = Some(Image::profile_intent(&attempt));
-        }
+        loop {
+            let mut attempt = state.clone();
+            let update_profile = filter.allow_profile_update && catalogs.profile.is_some();
+            if update_profile && attempt.settings.profile_intent.is_none() {
+                attempt.settings.profile_intent = Some(Image::profile_intent(&attempt));
+            }
+            let profile = catalogs.profile.as_ref().filter(|_| update_profile);
+            // Filter candidates according to the current live-only exclusions.
+            let filtered_packages: Vec<&crate::repo::Candidate> = catalogs
+                .candidates
+                .packages
+                .iter()
+                .filter(|candidate| {
+                    let name = candidate.name();
+                    if filter.blocked_packages.contains(name) {
+                        return false;
+                    }
+                    if filter.pinned_installed.contains(name) {
+                        return attempt
+                            .installed
+                            .get(name)
+                            .is_some_and(|old| old.published.sha256 == candidate.sha256());
+                    }
+                    !filter
+                        .blocked_candidates
+                        .contains(&(name.to_owned(), candidate.sha256().to_owned()))
+                })
+                .collect();
 
-        // Filter candidates according to the current live-only exclusions.
-        let filtered_packages: Vec<&crate::repo::Candidate> = catalogs
-            .candidates
-            .packages
-            .iter()
-            .filter(|candidate| {
-                let name = candidate.name();
-                if filter.blocked_packages.contains(name) {
-                    return false;
-                }
+            // Exempt pinned packages, protected profile packages (when the profile
+            // update is held back), and installed packages whose non-obsolete
+            // upgrades were all blocked so `--live-only` never uninstalls them.
+            let exempt_obsoletion = |name: &str| -> bool {
                 if filter.pinned_installed.contains(name) {
-                    return attempt
-                        .installed
-                        .get(name)
-                        .is_some_and(|old| old.published.sha256 == candidate.sha256());
-                }
-                !filter
-                    .blocked_candidates
-                    .contains(&(name.to_owned(), candidate.sha256().to_owned()))
-            })
-            .collect();
-
-        // Exempt pinned packages, protected profile packages (when the profile
-        // update is held back), and installed packages whose non-obsolete
-        // upgrades were all blocked so `--live-only` never uninstalls them.
-        let exempt_obsoletion = |name: &str| -> bool {
-            if filter.pinned_installed.contains(name) {
-                return true;
-            }
-            if !update_profile && attempt.settings.profile_packages.contains_key(name) {
-                return true;
-            }
-            if attempt.installed.contains_key(name)
-                && filter
-                    .blocked_candidates
-                    .iter()
-                    .any(|(blocked, _)| blocked == name)
-            {
-                let cutoff = catalogs.candidates.obsoletions.get(name);
-                let has_newer = filtered_packages.iter().any(|candidate| {
-                    candidate.name() == name
-                        && cutoff.is_none_or(|c| candidate.version().semantic() > c.semantic())
-                });
-                if !has_newer {
                     return true;
                 }
-            }
-            false
-        };
-        let filtered_obsoletions: BTreeMap<String, crate::model::Version> = catalogs
-            .candidates
-            .obsoletions
-            .iter()
-            .filter(|(name, _)| !exempt_obsoletion(name))
-            .map(|(name, cutoff)| (name.clone(), cutoff.clone()))
-            .collect();
-        let filtered_renames = catalogs.renames.filtered(|old, to| {
-            !exempt_obsoletion(old)
-                && !filter.blocked_packages.contains(to)
-                && filtered_packages
-                    .iter()
-                    .any(|candidate| candidate.name() == to)
-        });
-        filtered_renames.check_freezes(&attempt.settings.freezes)?;
-        filtered_renames.check_profile(
-            |name| attempt.settings.profile_packages.contains_key(name),
-            catalogs.profile.as_ref().filter(|_| update_profile),
-        )?;
-
-        let mut requirements = filtered_renames.requirements();
-        for name in &filter.pinned_installed {
-            if let Some(installed) = state.installed.get(name) {
-                let manifest = &installed.published.manifest;
-                requirements.insert(
-                    name.as_str(),
-                    PackageSpec {
-                        publisher: Some(&manifest.publisher),
-                        name: name.as_str(),
-                        version: Some(manifest.version.clone()),
-                    },
-                );
-            }
-        }
-
-        let retained = attempt
-            .settings
-            .profile_intent
-            .as_ref()
-            .filter(|_| update_profile)
-            .map(|intent| {
-                let mut retained = intent.local.clone();
-                retained.extend(
-                    attempt
-                        .installed
+                if !update_profile && attempt.settings.profile_packages.contains_key(name) {
+                    return true;
+                }
+                if attempt.installed.contains_key(name)
+                    && filter
+                        .blocked_candidates
                         .iter()
-                        .filter(|(_, package)| {
-                            deferred_publishers.contains(&package.published.manifest.publisher)
-                        })
-                        .map(|(name, _)| name.clone()),
-                );
-                retained
+                        .any(|(blocked, _)| blocked == name)
+                {
+                    let cutoff = catalogs.candidates.obsoletions.get(name);
+                    let has_newer = filtered_packages.iter().any(|candidate| {
+                        candidate.name() == name
+                            && cutoff.is_none_or(|c| candidate.version().semantic() > c.semantic())
+                    });
+                    if !has_newer {
+                        return true;
+                    }
+                }
+                false
+            };
+            let filtered_obsoletions: BTreeMap<String, crate::model::Version> = catalogs
+                .candidates
+                .obsoletions
+                .iter()
+                .filter(|(name, _)| !exempt_obsoletion(name))
+                .map(|(name, cutoff)| (name.clone(), cutoff.clone()))
+                .collect();
+            let filtered_renames = catalogs.renames.filtered(|old, to| {
+                !exempt_obsoletion(old)
+                    && !filter.blocked_packages.contains(to)
+                    && filtered_packages
+                        .iter()
+                        .any(|candidate| candidate.name() == to)
             });
-        let candidate_set = CandidateSet {
-            packages: filtered_packages,
-            obsoletions: filtered_obsoletions,
-        };
-        let select = |state: &State, reqs: &BTreeMap<&str, PackageSpec<'_>>| {
-            if update_profile {
-                let profile = catalogs
-                    .profile
-                    .as_ref()
-                    .context("missing signed release profile")?;
-                candidate_set.update_profile(
-                    &state.installed,
-                    profile,
-                    &state.settings.freezes,
-                    retained.as_ref(),
-                    reqs,
-                    install_recommends,
-                    |installed| composition_paths(&state.settings, installed),
-                )
-            } else {
-                resolve_local(
-                    state,
-                    Candidates {
-                        packages: &candidate_set.packages,
-                        obsoletions: &candidate_set.obsoletions,
-                        freezes: &state.settings.freezes,
-                        profile_packages: &state.settings.profile_packages,
-                    },
-                    reqs,
-                    true,
-                    false,
-                    install_recommends,
-                )
-            }
-        };
+            filtered_renames.check_freezes(&attempt.settings.freezes)?;
+            filtered_renames.check_profile(
+                |name| attempt.settings.profile_packages.contains_key(name),
+                catalogs.profile.as_ref().filter(|_| update_profile),
+            )?;
 
-        let (mut installed, paths) = select(&attempt, &requirements)?;
-        if let Some(intent) = &mut attempt.settings.profile_intent {
-            filtered_renames.transfer_local(&mut intent.local);
-        } else if !update_profile {
-            filtered_renames.transfer_explicit(&attempt.installed, &mut installed);
-        }
-        let receipts = catalogs.verify_builds(image, &attempt, &installed)?;
-        if update_profile {
-            let profile = catalogs.profile.as_ref().expect("applied profile");
-            attempt
-                .settings
-                .profile_packages
-                .clone_from(&profile.composition);
-            if let Some(intent) = &mut attempt.settings.profile_intent {
-                intent.roots = profile.roots.keys().cloned().collect();
+            let mut requirements = filtered_renames.requirements();
+            for name in &filter.pinned_installed {
+                if let Some(installed) = state.installed.get(name) {
+                    let manifest = &installed.published.manifest;
+                    requirements.insert(
+                        name.as_str(),
+                        PackageSpec {
+                            publisher: Some(&manifest.publisher),
+                            name: name.as_str(),
+                            version: Some(manifest.version.clone()),
+                        },
+                    );
+                }
             }
-            attempt.settings.check_profile_packages(&installed)?;
-        }
-        let previous_publishers = attempt.publishers.clone();
-        attempt.settings.catalog_checkpoints = catalogs.checkpoints.clone();
-        attempt
-            .publishers
-            .advance_pins(&attempt.settings.catalog_checkpoints)?;
-        let trust_updates = trust_updates_between(&previous_publishers, &attempt);
 
-        let (plan, next, receipts) = finalize_plan(
-            image,
-            attempt,
-            PlanAssembly {
-                request: if update_profile {
+            let candidate_set = CandidateSet {
+                packages: filtered_packages,
+                obsoletions: filtered_obsoletions,
+            };
+            let selector = Selector {
+                candidates: &candidate_set,
+                profile,
+                retained: if update_profile {
+                    retained_roots(&attempt, self.scope.deferred_publishers)
+                } else {
+                    None
+                },
+                update: true,
+                exact: false,
+                install_recommends: self.options.install_recommends,
+            };
+            let (mut installed, paths) = selector.select(&attempt, &requirements)?;
+            let (receipts, trust_updates) = self.adopt(
+                &mut attempt,
+                catalogs,
+                &filtered_renames,
+                profile,
+                &mut installed,
+            )?;
+            let (plan, next, receipts) = self.finalize(
+                attempt,
+                if update_profile {
                     Request::UpdateProfile
                 } else {
                     Request::Update
                 },
-                install_recommends,
-                force_phased_update,
-                git_updates: Vec::new(),
-                deferred_publishers: deferred_publishers.clone(),
-                live_only: true,
-                live_only_stage_packages: stage_packages.clone(),
-                trust_updates,
-                catalogs: catalogs.pins.clone(),
-                profile: catalogs.profile.as_ref().filter(|_| update_profile),
-                next_policy: None,
-                recomposed: BTreeSet::new(),
-                installed,
-                paths,
-                receipts,
-            },
-        )?;
-
-        if let Some(reason) = plan.boot_reason(stage_packages) {
-            if unconstrained_versions.is_none() {
-                unconstrained_versions = Some(
-                    next.installed
-                        .iter()
-                        .map(|(name, pkg)| (name.clone(), pkg.published.manifest.version.clone()))
-                        .collect(),
-                );
-            }
-            refine_live_filter(
-                &mut filter,
-                &state,
-                &next,
-                &plan,
-                catalogs.profile.as_ref(),
-                update_profile,
-                stage_packages,
-                &reason,
+                Composition {
+                    receipts,
+                    catalogs: catalogs.pins.clone(),
+                    trust_updates,
+                    profile,
+                    ..Composition::of(installed, paths)
+                },
             )?;
-            continue;
-        }
 
-        // Update `--check` diagnostics so held-back items explain `--live-only`
-        // deferrals cleanly and distinguish them from freezes or real blockers.
-        if let Some(diagnostics) = &mut diagnostics {
-            let profile_packages_union = |name: &str| {
-                state.settings.profile_packages.contains_key(name)
-                    || catalogs
-                        .profile
-                        .as_ref()
-                        .is_some_and(|profile| profile.composition.contains_key(name))
-            };
-            for update in diagnostics.held_back.iter_mut() {
-                if state.settings.freezes.contains_key(&update.name) {
-                    continue;
+            if let Some(reason) = plan.boot_reason(stage_packages) {
+                if unconstrained_versions.is_none() {
+                    unconstrained_versions = Some(
+                        next.installed
+                            .iter()
+                            .map(|(name, pkg)| {
+                                (name.clone(), pkg.published.manifest.version.clone())
+                            })
+                            .collect(),
+                    );
                 }
-                let final_version = next
-                    .installed
-                    .get(&update.name)
-                    .map(|pkg| &pkg.published.manifest.version);
-                let held = final_version
-                    .is_some_and(|version| version.semantic() < update.available.semantic());
-                if !held {
-                    continue;
-                }
-                if let Some(reason) = filter.reasons.get(&update.name) {
-                    update.reason = format!("Requires a reboot ({reason}); omitted by --live-only");
-                    update.live_only = true;
-                } else if let Some(profile_reason) = &filter.profile_reason
-                    && profile_packages_union(&update.name)
-                {
-                    update.reason = profile_reason.clone();
-                    update.live_only = true;
-                } else if let Some(unconstrained) = &unconstrained_versions
-                    && unconstrained.get(&update.name).is_some_and(|v| {
-                        final_version.is_some_and(|final_v| v.semantic() > final_v.semantic())
-                    })
-                {
-                    update.reason =
-                        "Depends on an update that requires a reboot; omitted by --live-only"
-                            .into();
-                    update.live_only = true;
-                }
+                filter.refine(
+                    &state,
+                    &next,
+                    &plan,
+                    catalogs.profile.as_ref().filter(|_| update_profile),
+                    stage_packages,
+                    &reason,
+                )?;
+                continue;
             }
-            if let Some(name) = diagnostics.explain
-                && !state.settings.freezes.contains_key(name)
-                && let Some(candidate) = diagnostics
-                    .held_back
-                    .iter_mut()
-                    .find(|update| update.name == name)
-                && !candidate.live_only
-                && next.installed.get(name).is_some_and(|package| {
-                    package.published.manifest.version.semantic() < candidate.available.semantic()
-                })
-            {
-                let mut forced = requirements.clone();
-                forced.insert(
-                    name,
-                    PackageSpec {
-                        publisher: Some(&candidate.publisher),
-                        name,
-                        version: Some(candidate.available.clone()),
-                    },
-                );
-                candidate.reason = match select(&state, &forced).and_then(|(installed, _)| {
-                    catalogs.verify_builds(image, &state, &installed)
-                }) {
-                    Ok(_) => "The newer version fits when explicitly required; the automatic upgrade selected another combination".into(),
-                    Err(error) => format!("{error:#}"),
+
+            // Update `--check` diagnostics so held-back items explain `--live-only`
+            // deferrals cleanly and distinguish them from freezes or real blockers.
+            if let Some(diagnostics) = &mut diagnostics {
+                let profile_packages_union = |name: &str| {
+                    state.settings.profile_packages.contains_key(name)
+                        || catalogs
+                            .profile
+                            .as_ref()
+                            .is_some_and(|profile| profile.composition.contains_key(name))
                 };
+                for update in diagnostics.held_back.iter_mut() {
+                    if state.settings.freezes.contains_key(&update.name) {
+                        continue;
+                    }
+                    let final_version = next
+                        .installed
+                        .get(&update.name)
+                        .map(|pkg| &pkg.published.manifest.version);
+                    let held = final_version
+                        .is_some_and(|version| version.semantic() < update.available.semantic());
+                    if !held {
+                        continue;
+                    }
+                    if let Some(reason) = filter.reasons.get(&update.name) {
+                        update.reason =
+                            format!("Requires a reboot ({reason}); omitted by --live-only");
+                        update.live_only = true;
+                    } else if let Some(profile_reason) = &filter.profile_reason
+                        && profile_packages_union(&update.name)
+                    {
+                        update.reason = profile_reason.clone();
+                        update.live_only = true;
+                    } else if let Some(unconstrained) = &unconstrained_versions
+                        && unconstrained.get(&update.name).is_some_and(|v| {
+                            final_version.is_some_and(|final_v| v.semantic() > final_v.semantic())
+                        })
+                    {
+                        update.reason =
+                            "Depends on an update that requires a reboot; omitted by --live-only"
+                                .into();
+                        update.live_only = true;
+                    }
+                }
+                selector.explain(
+                    self.image,
+                    catalogs,
+                    &state,
+                    &requirements,
+                    diagnostics,
+                    &next.installed,
+                );
             }
+            return Ok((plan, next, receipts));
         }
-
-        let _ = request;
-        return Ok((plan, next, receipts));
     }
 }
 
-/// Attribute every boot-staging trigger in `plan` back to the changed packages
-/// responsible for it, and tighten `filter` for the next live-only iteration.
-#[allow(clippy::too_many_arguments)]
-fn refine_live_filter(
-    filter: &mut LiveFilter,
-    before: &State,
-    after: &State,
-    plan: &Plan,
-    profile: Option<&ReleaseProfile>,
-    update_profile: bool,
-    stage_packages: &BTreeSet<String>,
-    boot_reason: &str,
-) -> Result<()> {
-    let culprits = boot_culprits(before, after, plan, stage_packages)?;
-    if update_profile
-        && let Some(profile) = profile
-        && culprits.keys().any(|name| {
-            profile.composition.contains_key(name)
-                || before.settings.profile_packages.contains_key(name)
-        })
-    {
-        filter.allow_profile_update = false;
-        filter.profile_reason = Some(format!(
-            "Signed release profile update requires a reboot because {boot_reason}; omitted by --live-only"
-        ));
-        return Ok(());
-    }
-
-    let mut progress = false;
-    for (name, culprit) in culprits {
-        filter.reasons.entry(name.clone()).or_insert(culprit.reason);
-        if culprit.pin_installed {
-            if before.installed.contains_key(&name) {
-                progress |= filter.pinned_installed.insert(name);
-            } else {
-                progress |= filter.blocked_packages.insert(name);
-            }
-        } else if let Some(selected) = after.installed.get(&name) {
-            progress |= filter
-                .blocked_candidates
-                .insert((name, selected.published.sha256.clone()));
-        } else if before.installed.contains_key(&name) {
-            progress |= filter.pinned_installed.insert(name);
+impl LiveFilter {
+    /// Attribute every boot-staging trigger in `plan` back to the changed
+    /// packages responsible for it, and tighten the filter for the next
+    /// live-only iteration. `profile` is the signed profile the attempt
+    /// moved to, if any.
+    fn refine(
+        &mut self,
+        before: &State,
+        after: &State,
+        plan: &Plan,
+        profile: Option<&ReleaseProfile>,
+        stage_packages: &BTreeSet<String>,
+        boot_reason: &str,
+    ) -> Result<()> {
+        let culprits = boot_culprits(before, after, plan, stage_packages)?;
+        if let Some(profile) = profile
+            && culprits.keys().any(|name| {
+                profile.composition.contains_key(name)
+                    || before.settings.profile_packages.contains_key(name)
+            })
+        {
+            self.allow_profile_update = false;
+            self.profile_reason = Some(format!(
+                "Signed release profile update requires a reboot because {boot_reason}; omitted by --live-only"
+            ));
+            return Ok(());
         }
+
+        let mut progress = false;
+        for (name, culprit) in culprits {
+            self.reasons.entry(name.clone()).or_insert(culprit.reason);
+            if culprit.pin_installed {
+                if before.installed.contains_key(&name) {
+                    progress |= self.pinned_installed.insert(name);
+                } else {
+                    progress |= self.blocked_packages.insert(name);
+                }
+            } else if let Some(selected) = after.installed.get(&name) {
+                progress |= self
+                    .blocked_candidates
+                    .insert((name, selected.published.sha256.clone()));
+            } else if before.installed.contains_key(&name) {
+                progress |= self.pinned_installed.insert(name);
+            }
+        }
+        ensure!(
+            progress,
+            "could not isolate a live-only upgrade from boot-sensitive change: {boot_reason}"
+        );
+        Ok(())
     }
-    ensure!(
-        progress,
-        "could not isolate a live-only upgrade from boot-sensitive change: {boot_reason}"
-    );
-    Ok(())
 }
 
 /// Identify every changed package in `plan` that directly triggers a condition

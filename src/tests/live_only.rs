@@ -345,7 +345,7 @@ publisher "canopa" {{
             ),
         )?;
         let base = fs::read_to_string(f.repo.join("current"))?;
-        let release = f._dir.path().join("release.kdl");
+        let release = f.dir.path().join("release.kdl");
         fs::write(
             &release,
             format!(
@@ -358,7 +358,7 @@ publisher "canopa" {{
     };
     publish_profile("1.0.0-0", "1.0.0-0")?;
 
-    let config = f._dir.path().join("image.kdl");
+    let config = f.dir.path().join("image.kdl");
     fs::write(
         &config,
         format!(

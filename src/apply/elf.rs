@@ -105,7 +105,7 @@ impl<'a> Known<'a> {
     /// find stale, are known.
     pub(super) fn new(records: &'a FileRecords, drift: &'a Checked, plan: &Plan) -> Self {
         let mut files = BTreeMap::new();
-        if !super::drift_checked(plan) {
+        if !plan.request.checks_drift() {
             return Self { files };
         }
         let changed = super::changed_paths(plan);

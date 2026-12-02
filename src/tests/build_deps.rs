@@ -55,7 +55,7 @@ fn publish(
     architecture: &str,
     archive_inputs: bool,
 ) -> Result<String> {
-    let bundle = tempfile::tempdir_in(fixture._dir.path())?;
+    let bundle = tempfile::tempdir_in(fixture.dir.path())?;
     fs::create_dir(bundle.path().join("proto"))?;
     fs::create_dir(bundle.path().join("templates"))?;
     let mut templates = Vec::new();
@@ -569,7 +569,7 @@ fn build_deps_enforce_builder_trust_even_for_installed_targets() -> Result<()> {
             },
         )?,
     )?;
-    let policy = fixture._dir.path().join("build-trust.kdl");
+    let policy = fixture.dir.path().join("build-trust.kdl");
     fs::write(
         &policy,
         format!(
@@ -658,7 +658,7 @@ fn build_dependencies_leave_out_bootstrap_requests_without_an_active_build() -> 
     // Obsoleting the package withdraws its only build, so a build would leave
     // the request out, and so does --build-deps.
     let base = fs::read_to_string(fixture.repo.join("current"))?;
-    let release = fixture._dir.path().join("obsolete.kdl");
+    let release = fixture.dir.path().join("obsolete.kdl");
     fs::write(
         &release,
         format!(

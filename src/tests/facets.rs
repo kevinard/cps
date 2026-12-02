@@ -463,7 +463,7 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
         )?,
     )?;
     let write_config = |name: &str, body: &str| -> Result<PathBuf> {
-        let path = f._dir.path().join(name);
+        let path = f.dir.path().join(name);
         fs::write(
             &path,
             format!(
@@ -507,11 +507,11 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
         }
     );
     assert_eq!(lock.variants["container"], "true");
-    let bundle = f._dir.path().join("bundle");
+    let bundle = f.dir.path().join("bundle");
     crate::export_image_bundle(&f.root, &bundle)?;
     // The replica's configuration may omit per-package rules: the bundle carries them.
     let plain = write_config("plain.kdl", image_rules)?;
-    let replica = f._dir.path().join("replica");
+    let replica = f.dir.path().join("replica");
     crate::create_image_from_bundle(&replica, &plain, &bundle)?;
     let lock_plan = plan(
         &replica,
@@ -537,7 +537,7 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
         ),
     ] {
         let config = write_config(name, body)?;
-        let error = crate::create_image_from_bundle(&f._dir.path().join(name), &config, &bundle)
+        let error = crate::create_image_from_bundle(&f.dir.path().join(name), &config, &bundle)
             .unwrap_err();
         assert!(format!("{error:#}").contains(message), "{error:#}");
     }
@@ -563,7 +563,7 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
     ] {
         let config = write_config("invalid.kdl", body)?;
         let error =
-            crate::create_configured_image(&f._dir.path().join("invalid"), &config).unwrap_err();
+            crate::create_configured_image(&f.dir.path().join("invalid"), &config).unwrap_err();
         assert!(format!("{error:#}").contains(message), "{body}: {error:#}");
     }
     Ok(())
@@ -588,7 +588,7 @@ publisher "canopa" {{
 "#
             ),
         )?;
-        let release = f._dir.path().join("refresh.kdl");
+        let release = f.dir.path().join("refresh.kdl");
         let base = fs::read_to_string(f.repo.join("current"))?;
         fs::write(
             &release,
@@ -601,7 +601,7 @@ publisher "canopa" {{
         Ok(())
     };
     publish_profile("")?;
-    let config = f._dir.path().join("image.kdl");
+    let config = f.dir.path().join("image.kdl");
     fs::write(
         &config,
         format!(

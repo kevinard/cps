@@ -38,7 +38,7 @@ if [ "${1:-}" != observe ]; then
         while read -r publisher; do
             set -- "$@" --repo "$publisher=/repositories/$publisher"
         done < /etc/cps-btrfs-publishers
-        cps publisher set-repository "$@"
+        cps publisher set-repository --root / "$@"
         cps verify --root /
         before=$(cps history --root /)
         if cps upgrade --root / -n --save-plan /run/blocked.json > /run/blocked.log 2>&1; then exit 1; fi

@@ -359,3 +359,294 @@ pub(crate) fn check(installed: &BTreeMap<String, Installed>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{kdl_format::parse_manifest, model::digest, test_support::Mutator};
+
+    fn published(name: &str, version: &str, body: &str) -> Result<Published> {
+        let document = format!(
+            "schema-version 1 kind=\"package-manifest\"\npackage \"{name}\" publisher=\"canopa\" version=\"{version}\" {{\n{body}}}\n"
+        );
+        Ok(serde_json::from_value(serde_json::json!({
+            "sha256": digest(document.as_bytes()),
+            "manifest": parse_manifest(&document)?,
+            "document": document,
+        }))?)
+    }
+
+    fn installed(packages: &[&Published]) -> BTreeMap<String, Installed> {
+        packages
+            .iter()
+            .map(|package| {
+                (
+                    package.manifest.name.clone(),
+                    Installed {
+                        published: (*package).clone(),
+                        explicit: true,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// What a request against `available` selects, as name and version.
+    fn select(
+        before: &BTreeMap<String, Installed>,
+        available: &[Published],
+        requested: &[&str],
+        freezes: &BTreeMap<String, FrozenPackage>,
+        update: bool,
+    ) -> Result<BTreeMap<String, String>> {
+        let requested = requested
+            .iter()
+            .map(|selector| {
+                let spec = PackageSpec::parse(selector)?;
+                Ok((spec.name, spec))
+            })
+            .collect::<Result<_>>()?;
+        let (selected, ()) = resolve(
+            before,
+            Candidates {
+                packages: available,
+                obsoletions: &BTreeMap::new(),
+                freezes,
+                profile_packages: &BTreeMap::new(),
+            },
+            &requested,
+            update,
+            Retention::All,
+            false,
+            |_| Ok(()),
+        )?;
+        Ok(selected
+            .into_iter()
+            .map(|(name, package)| (name, package.published.manifest.version.to_string()))
+            .collect())
+    }
+
+    #[test]
+    fn unsatisfiable_requests_explain_the_conflict() -> Result<()> {
+        let (none, no_freezes) = (BTreeMap::new(), BTreeMap::new());
+        let explain = |available: &[Published], requested: &[&str]| {
+            format!(
+                "{:#}",
+                select(&none, available, requested, &no_freezes, false).unwrap_err()
+            )
+        };
+        let available = [
+            published(
+                "desktop/app",
+                "1.0.0-0",
+                "    require \"library/lib\" version=\">=2.0.0-0\"\n",
+            )?,
+            published("library/lib", "1.0.0-0", "")?,
+        ];
+        let error = explain(&available, &["desktop/app"]);
+        assert!(
+            error.contains("desktop/app 1.0.0-0 would require")
+                && error.contains("library/lib >=2.0.0-0, for which no candidates were found"),
+            "{error}"
+        );
+        let available = [
+            published("desktop/app", "1.0.0-0", "    exclude \"desktop/other\"\n")?,
+            published("desktop/other", "1.0.0-0", "")?,
+        ];
+        let error = explain(&available, &["desktop/app", "desktop/other"]);
+        assert!(
+            error.contains("desktop/app 1.0.0-0 would constrain")
+                && error.contains("desktop/other outside any version"),
+            "{error}"
+        );
+        let error = explain(&available, &["desktop/missing"]);
+        assert!(
+            error.contains("No candidates were found for desktop/missing"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freezes_keep_withdrawn_releases_and_name_the_upgrades_they_block() -> Result<()> {
+        let library = published("library/lib", "1.0.0-0", "")?;
+        let app = published("desktop/app", "1.0.0-0", "    require \"library/lib\"\n")?;
+        let before = installed(&[&library, &app]);
+        // The catalog withdrew the installed library and offers a newer one
+        // with an app that needs it.
+        let available = [
+            published("library/lib", "2.0.0-0", "")?,
+            published(
+                "desktop/app",
+                "2.0.0-0",
+                "    require \"library/lib\" version=\">=2.0.0-0\"\n",
+            )?,
+        ];
+        let freezes = BTreeMap::from([(
+            "library/lib".to_owned(),
+            FrozenPackage {
+                version: library.manifest.version.clone(),
+                reason: Some("ABI audit".into()),
+            },
+        )]);
+        let versions = |lib: &str, app: &str| {
+            BTreeMap::from([
+                ("desktop/app".to_owned(), app.to_owned()),
+                ("library/lib".to_owned(), lib.to_owned()),
+            ])
+        };
+        assert_eq!(
+            select(&before, &available, &[], &BTreeMap::new(), true)?,
+            versions("2.0.0-0", "2.0.0-0")
+        );
+        // The frozen release stays though no catalog offers it, and so does
+        // the app that cannot move without it.
+        assert_eq!(
+            select(&before, &available, &[], &freezes, true)?,
+            versions("1.0.0-0", "1.0.0-0")
+        );
+        let error = select(
+            &before,
+            &available,
+            &["desktop/app@2.0.0-0"],
+            &freezes,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("freezes: library/lib@1.0.0-0 (\"ABI audit\")"),
+            "{error:#}"
+        );
+        let error = select(
+            &before,
+            &available,
+            &["library/lib@2.0.0-0"],
+            &freezes,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("library/lib is frozen at 1.0.0-0"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    /// Whether some choice of at most one release per name includes every
+    /// `wanted` name and satisfies every dependency of the chosen releases.
+    fn consistent_selection_exists(available: &[Published], wanted: &[&str]) -> bool {
+        let mut by_name = BTreeMap::<&str, Vec<&Published>>::new();
+        for package in available {
+            by_name
+                .entry(package.manifest.name.as_str())
+                .or_default()
+                .push(package);
+        }
+        let names: Vec<_> = by_name.keys().copied().collect();
+        // choice[i] is 0 for "not selected", or one more than the index of
+        // the selected release of names[i].
+        let mut choice = vec![0; names.len()];
+        loop {
+            let selected: BTreeMap<_, _> = names
+                .iter()
+                .zip(&choice)
+                .filter(|(_, chosen)| **chosen > 0)
+                .map(|(name, chosen)| {
+                    (
+                        (*name).to_owned(),
+                        Installed {
+                            published: by_name[name][chosen - 1].clone(),
+                            explicit: false,
+                        },
+                    )
+                })
+                .collect();
+            if wanted.iter().all(|name| selected.contains_key(*name)) && check(&selected).is_ok() {
+                return true;
+            }
+            let mut index = 0;
+            loop {
+                let Some(name) = names.get(index) else {
+                    return false;
+                };
+                choice[index] += 1;
+                if choice[index] <= by_name[name].len() {
+                    break;
+                }
+                choice[index] = 0;
+                index += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn random_universes_resolve_exactly_when_a_consistent_selection_exists() -> Result<()> {
+        const NAMES: [&str; 5] = ["test/a", "test/b", "test/c", "test/d", "test/e"];
+        const VERSIONS: [&str; 2] = ["1.0.0-0", "2.0.0-0"];
+        const CONSTRAINTS: [&str; 3] = ["", " version=\"=1.0.0-0\"", " version=\">=2.0.0-0\""];
+        let (none, no_freezes) = (BTreeMap::new(), BTreeMap::new());
+        let mut mutator = Mutator::new(0x5a7);
+        let (mut solved, mut unsatisfiable) = (0, 0);
+        for case in 0..250 {
+            let mut available = Vec::new();
+            for name in NAMES {
+                for version in VERSIONS {
+                    if mutator.below(4) == 0 {
+                        continue;
+                    }
+                    let mut body = String::new();
+                    for _ in 0..mutator.below(3) {
+                        let target = NAMES[mutator.below(NAMES.len())];
+                        if target != name {
+                            let kind = if mutator.below(4) == 0 {
+                                "exclude"
+                            } else {
+                                "require"
+                            };
+                            let constraint = CONSTRAINTS[mutator.below(CONSTRAINTS.len())];
+                            body.push_str(&format!("    {kind} \"{target}\"{constraint}\n"));
+                        }
+                    }
+                    available.push(published(name, version, &body)?);
+                }
+            }
+            let wanted: Vec<_> = NAMES
+                .into_iter()
+                .filter(|_| mutator.below(3) == 0)
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let result = select(&none, &available, &wanted, &no_freezes, false);
+            match (&result, consistent_selection_exists(&available, &wanted)) {
+                // The resolver checks every selection it returns.
+                (Ok(selected), true) => {
+                    assert!(wanted.iter().all(|name| selected.contains_key(*name)));
+                    solved += 1;
+                }
+                (Err(_), false) => unsatisfiable += 1,
+                (result, exists) => panic!(
+                    "case {case}: resolver returned {result:?}, but a consistent selection \
+                     exists: {exists}\nwanted {wanted:?} from {:#?}",
+                    available
+                        .iter()
+                        .map(|package| (package.manifest.id(), &package.manifest.dependency))
+                        .collect::<Vec<_>>()
+                ),
+            }
+            // The order in which the catalog lists candidates does not matter.
+            available.reverse();
+            assert_eq!(
+                result.ok(),
+                select(&none, &available, &wanted, &no_freezes, false).ok(),
+                "case {case}"
+            );
+        }
+        // Both outcomes occur, so the comparison means something.
+        assert!(
+            solved > 50 && unsatisfiable > 20,
+            "{solved} solved, {unsatisfiable} unsatisfiable"
+        );
+        Ok(())
+    }
+}

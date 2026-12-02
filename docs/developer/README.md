@@ -77,7 +77,7 @@ sit behind `cfg(test)` so dead-code checks stay strict. The one exception is
 - **Repositories, mirrors, and signing:** [`src/repo.rs`](../../src/repo.rs), [`src/repo/`](../../src/repo)
 - **Builds and provenance:** [`src/build/`](../../src/build), [`src/orchestrate.rs`](../../src/orchestrate.rs), [`src/attestation.rs`](../../src/attestation.rs)
 - **Boot environments and kernel updates:** [`src/boot/`](../../src/boot), [`src/kernel/`](../../src/kernel)
-- **Tests:** unit tests live beside each module, with cross-module suites in [`src/tests.rs`](../../src/tests.rs) and [`src/tests/`](../../src/tests)
+- **Tests:** unit tests live beside each module, with cross-module suites in [`src/tests.rs`](../../src/tests.rs) and [`src/tests/`](../../src/tests). Shared fixtures, such as the scratch publisher `Fixture`, live in [`src/test_support/`](../../src/test_support)
 
 <details markdown="1">
 <summary>Full module map</summary>

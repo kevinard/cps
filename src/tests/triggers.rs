@@ -594,7 +594,7 @@ fn with_states(
 
 /// Leave `plan` pending after its triggers ran, then abort it.
 fn abort_after_triggers(f: &Fixture, plan: &Plan) -> Result<()> {
-    let saved = f._dir.path().join("forward.json");
+    let saved = f.dir.path().join("forward.json");
     fs::write(&saved, serde_json::to_vec(plan)?)?;
     interrupt_worker(&f.root, &saved, &[("CPS_TEST_INTERRUPT_STEP", "triggers")])?;
     let revision = crate::transaction_status(&f.root)?.revision;
@@ -679,7 +679,7 @@ fn interrupted_abort_runs_each_remaining_trigger_once() -> Result<()> {
         &install_plan(&f.root, &["test/summary", "test/a"])?,
     )?;
     let forward = install_plan(&f.root, &["test/b"])?;
-    let saved = f._dir.path().join("forward.json");
+    let saved = f.dir.path().join("forward.json");
     fs::write(&saved, serde_json::to_vec(&forward)?)?;
     let finish = |resume: bool| -> Result<Option<u64>> {
         if resume {

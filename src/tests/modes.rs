@@ -100,7 +100,7 @@ fn directory_special_modes_survive_updates_offline_recovery_repair_and_staging()
     let update = plan(&f.root, Request::Update)?;
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("update.json"),
+        &f.dir.path().join("update.json"),
         &update,
         "srv/shared",
     )?;
@@ -122,7 +122,7 @@ fn directory_special_modes_survive_updates_offline_recovery_repair_and_staging()
     assert_eq!(fs::metadata(&shared)?.ino(), inode);
     assert!(verify(&f.root)?.is_empty());
     fs::rename(&offline, &f.repo)?;
-    let staged = f._dir.path().join("staged");
+    let staged = f.dir.path().join("staged");
     let keep = plan(
         &f.root,
         Request::Install {

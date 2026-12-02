@@ -138,7 +138,7 @@ fn package_freezes_constrain_updates_and_survive_offline_recovery() -> Result<()
     assert!(held_back[1].reason.contains("keep known-good graphics ABI"));
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("frozen-update.json"),
+        &f.dir.path().join("frozen-update.json"),
         &update,
         COMPOSITOR,
     )?;
@@ -228,7 +228,7 @@ publisher "canopa" {{
 "#
             ),
         )?;
-        let definition = f._dir.path().join("release.kdl");
+        let definition = f.dir.path().join("release.kdl");
         fs::write(
             &definition,
             format!(
@@ -240,7 +240,7 @@ publisher "canopa" {{
         Ok(())
     };
     publish_profile("1.0.0-0")?;
-    let config = f._dir.path().join("image.kdl");
+    let config = f.dir.path().join("image.kdl");
     fs::write(
         &config,
         format!(
@@ -307,7 +307,7 @@ publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
     assert_eq!(held_back[0].selected, None);
     assert_eq!(fs::read_to_string(f.root.join(COMPOSITOR))?, "base 1");
     let keep = plan(&f.root, freeze(name.into()))?;
-    let held_root = f._dir.path().join("held-root");
+    let held_root = f.dir.path().join("held-root");
     stage_boot_environment(&f.root, &held_root, &keep)?;
     assert_eq!(list_freezes(&held_root)?, freezes);
     assert!(plan(&held_root, Request::Update).is_err());
@@ -317,7 +317,7 @@ publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
             packages: vec![name.into()],
         },
     )?;
-    let next_root = f._dir.path().join("next-root");
+    let next_root = f.dir.path().join("next-root");
     stage_boot_environment(&f.root, &next_root, &unfreeze)?;
     assert!(list_freezes(&next_root)?.is_empty());
     let staged = Image::open_query(&next_root)?.settings()?;
