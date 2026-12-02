@@ -320,7 +320,7 @@ impl Session {
             .as_str()
             .context("missing TUF root expiry")?
             .parse()?;
-        ensure!(expires > jiff::Timestamp::now(), "the TUF root has expired");
+        ensure!(expires > crate::clock::now(), "the TUF root has expired");
         ensure!(
             root_version == latest_root_version || root_version == latest_root_version + 1,
             "use the latest published TUF root or its immediate successor"
@@ -517,7 +517,7 @@ fn sha256(path: &Path) -> Result<String> {
 }
 
 fn expiry_after(lifetime: Duration) -> Result<String> {
-    let time = jiff::Timestamp::now().checked_add(jiff::SignedDuration::try_from(lifetime)?)?;
+    let time = crate::clock::now().checked_add(jiff::SignedDuration::try_from(lifetime)?)?;
     Ok(time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
@@ -871,7 +871,7 @@ pub(crate) fn refresh_mirror(
         .as_str()
         .map(timestamp_of)
         .context("missing targets expiry")??;
-    let now = jiff::Timestamp::now();
+    let now = crate::clock::now();
     ensure!(
         targets_expires > now,
         "the targets metadata expired at {targets_expires}; deploy the release with the targets key"

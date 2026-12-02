@@ -205,7 +205,7 @@ pub(in crate::boot) fn bless(esp: &Path, volume: &BtrfsVolume, id: &str) -> Resu
         firmware.bless_handover(&esp, trial, parent)?;
     } else {
         let dir = esp.join("loader/entries");
-        uefi::rename_record(&dir, &trial.path, &dir.join(format!("{id}.conf")))?;
+        super::rename_record(&dir, &trial.path, &dir.join(format!("{id}.conf")))?;
         LoaderPolicy::pinned(id).write(&esp.join("loader/loader.conf"))?;
     }
     Ok(Some(id.to_owned()))

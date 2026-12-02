@@ -229,6 +229,50 @@ pub(crate) struct Inspected {
     pub(crate) trusted: bool,
 }
 
+/// The staging entry that holds the object a write replaced or removed.
+pub(crate) const RETIRED: &str = "retired";
+
+/// What a concurrent writer to a path changes: which object it is, its
+/// type and permissions, its size, and its modification time. Renames and
+/// links change only the ctime, which this leaves out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Identity {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: i64,
+    mtime: (i64, i64),
+}
+
+impl Identity {
+    fn of(info: &Stat) -> Self {
+        Self {
+            dev: info.st_dev,
+            ino: info.st_ino,
+            mode: info.st_mode,
+            size: info.st_size,
+            mtime: (info.st_mtime, info.st_mtime_nsec as i64),
+        }
+    }
+}
+
+/// Another writer changed a path after CPS inspected it.
+#[derive(Debug)]
+pub(crate) struct PathChanged(pub(crate) String);
+
+impl std::fmt::Display for PathChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} changed while the transaction was writing it; the newer version stays in place \
+             and the pending transaction is retained",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PathChanged {}
+
 /// Directories whose entries changed and still need an fsync.
 ///
 /// Each replacement still syncs its new inode before the rename. The rename
@@ -653,29 +697,153 @@ impl Root {
         Ok(file)
     }
 
+    /// The identity of the object at `path`, or `None` when it is absent.
+    pub(crate) fn identity(&self, path: &str) -> Result<Option<Identity>> {
+        validate_path(path)?;
+        let (parent, leaf) = match self.parent(path) {
+            Ok(found) => found,
+            Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        match statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) => Ok(Some(Identity::of(&info))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Publish `node` at `path`, where CPS last saw `expected`: absent, or
+    /// the object with that identity. The object that was actually at the
+    /// path moves to the staging entry [`RETIRED`], and if it is not the one
+    /// CPS inspected, it goes back to the path and the write fails. Another
+    /// writer's newer version therefore never disappears unnoticed.
     pub(crate) fn replace(
         &self,
         path: &str,
         node: &Node,
         payload: Option<ReplacementSource<'_>>,
         staging: &File,
-        require_absent: bool,
+        expected: Option<Identity>,
         syncs: &mut DirSyncs,
     ) -> Result<()> {
         validate_path(path)?;
+        let retired = RETIRED;
         let (parent, leaf) = self.parent(path)?;
         // A crash can leave an incomplete temporary object. The destination
         // is either untouched or has the complete object after rename.
         const TEMP: &str = "write";
         self.stage_object(staging, TEMP, path, node, payload)?;
-        if require_absent {
-            renameat_with(staging, TEMP, &parent, leaf, RenameFlags::NOREPLACE)
-                .with_context(|| format!("publishing new path {path}"))?;
-        } else {
-            renameat(staging, TEMP, &parent, leaf)?;
-        }
         syncs.parent_of(path);
         syncs.staging = true;
+        let Some(expected) = expected else {
+            renameat_with(staging, TEMP, &parent, leaf, RenameFlags::NOREPLACE)
+                .with_context(|| format!("publishing new path {path}"))?;
+            return Ok(());
+        };
+        remove_entry(staging, retired)?;
+        let exchanged = !exchange_unsupported()
+            && match renameat_with(staging, TEMP, &parent, leaf, RenameFlags::EXCHANGE) {
+                Ok(()) => true,
+                Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => false,
+                Err(error) => return Err(error).with_context(|| format!("replacing {path}")),
+            };
+        if exchanged {
+            renameat_with(staging, TEMP, staging, retired, RenameFlags::NOREPLACE)?;
+        } else {
+            // Without RENAME_EXCHANGE, keep a link to the replaced object
+            // first, so the path never goes missing.
+            linkat(&parent, leaf, staging, retired, AtFlags::empty())
+                .with_context(|| format!("keeping the replaced object at {path}"))?;
+            renameat(staging, TEMP, &parent, leaf)?;
+        }
+        if statat(staging, retired, AtFlags::SYMLINK_NOFOLLOW).map(|info| Identity::of(&info))?
+            != expected
+        {
+            if exchanged {
+                renameat_with(staging, retired, &parent, leaf, RenameFlags::EXCHANGE)?;
+                remove_entry(staging, retired)?;
+            } else {
+                renameat(staging, retired, &parent, leaf)?;
+            }
+            return Err(PathChanged(path.to_owned()).into());
+        }
+        Ok(())
+    }
+
+    /// Publish `node` at `path` whatever is there, as for the generated
+    /// outputs of a trigger, which CPS alone writes.
+    pub(crate) fn overwrite(
+        &self,
+        path: &str,
+        node: &Node,
+        payload: Option<ReplacementSource<'_>>,
+        staging: &File,
+        syncs: &mut DirSyncs,
+    ) -> Result<()> {
+        validate_path(path)?;
+        let (parent, leaf) = self.parent(path)?;
+        const TEMP: &str = "write";
+        self.stage_object(staging, TEMP, path, node, payload)?;
+        renameat(staging, TEMP, &parent, leaf)?;
+        syncs.parent_of(path);
+        syncs.staging = true;
+        Ok(())
+    }
+
+    /// Remove the object at `path`, which CPS last saw with identity
+    /// `expected`, by moving it to the staging entry [`RETIRED`]. A different
+    /// object goes back to the path and the removal fails.
+    pub(crate) fn remove_checked(
+        &self,
+        path: &str,
+        staging: &File,
+        expected: Identity,
+        syncs: &mut DirSyncs,
+    ) -> Result<()> {
+        validate_path(path)?;
+        let retired = RETIRED;
+        let (parent, leaf) = self.parent(path)?;
+        remove_entry(staging, retired)?;
+        syncs.parent_of(path);
+        syncs.staging = true;
+        match renameat_with(&parent, leaf, staging, retired, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            // A path on another subvolume than the staging directory cannot
+            // move there; remove it as before.
+            Err(Errno::XDEV) => {
+                unlinkat(&parent, leaf, AtFlags::empty())?;
+                return Ok(());
+            }
+            Err(error) => return Err(error).with_context(|| format!("removing {path}")),
+        }
+        if statat(staging, retired, AtFlags::SYMLINK_NOFOLLOW).map(|info| Identity::of(&info))?
+            != expected
+        {
+            renameat_with(staging, retired, &parent, leaf, RenameFlags::NOREPLACE)
+                .with_context(|| format!("putting back the changed {path}"))?;
+            return Err(PathChanged(path.to_owned()).into());
+        }
+        Ok(())
+    }
+
+    /// Keep the staging entry `retired` as `name`, unless an entry with that
+    /// name exists already, or drop it when `name` is `None`.
+    pub(crate) fn keep_staged(&self, retired: &str, name: Option<&str>) -> Result<()> {
+        if let Some(name) = name {
+            match renameat_with(
+                &self.file,
+                retired,
+                &self.file,
+                name,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(Errno::EXIST) => {}
+                Err(Errno::NOENT) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        remove_entry(&self.file, retired)?;
         Ok(())
     }
 
@@ -1256,12 +1424,11 @@ mod tests {
         fs::write(temp.path().join("stage/payload"), "data")?;
         for path in ["a/b/one", "a/b/two", "a/three"] {
             let payload = File::open(temp.path().join("stage/payload"))?;
-            root.replace(
+            root.overwrite(
                 path,
                 &node,
                 Some(ReplacementSource::Staged(payload)),
                 &staging,
-                false,
                 &mut syncs,
             )?;
         }
@@ -1283,6 +1450,75 @@ mod tests {
         assert!(syncs.is_empty());
         assert_eq!(fs::read_to_string(temp.path().join("a/three"))?, "data");
         assert_eq!(root.inspect("a/three")?, Some(node));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_keep_a_concurrent_edit_and_retire_what_they_replace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = Root::open(temp.path())?;
+        fs::create_dir(temp.path().join("stage"))?;
+        let stage = Root::open(&temp.path().join("stage"))?;
+        let metadata = fs::metadata(temp.path())?;
+        let node = Node::File {
+            sha256: crate::model::digest(b"new"),
+            size: 3,
+            mode: 0o644,
+            owner: metadata.uid().to_string(),
+            group: metadata.gid().to_string(),
+            capabilities: None,
+        };
+        let payload = || -> Result<_> {
+            fs::write(temp.path().join("payload"), "new")?;
+            Ok(Some(ReplacementSource::Staged(File::open(
+                temp.path().join("payload"),
+            )?)))
+        };
+        let mut syncs = DirSyncs::default();
+        let replace = |expected, syncs: &mut DirSyncs| {
+            root.replace("file", &node, payload()?, stage.as_file(), expected, syncs)
+        };
+
+        // A new path is never published over one that appeared meanwhile.
+        fs::write(temp.path().join("file"), "appeared")?;
+        assert!(replace(None, &mut syncs).is_err());
+        assert_eq!(fs::read_to_string(temp.path().join("file"))?, "appeared");
+
+        // An edit after the inspection stays in place, and the write fails.
+        let inspected = root.identity("file")?;
+        fs::remove_file(temp.path().join("file"))?;
+        fs::write(temp.path().join("file"), "edited")?;
+        let error = replace(inspected, &mut syncs).unwrap_err();
+        assert!(error.is::<PathChanged>(), "{error:#}");
+        assert_eq!(fs::read_to_string(temp.path().join("file"))?, "edited");
+        assert!(!stage.exists("retired")?);
+
+        // The inspected object moves to staging when nothing changed it.
+        let inspected = root.identity("file")?;
+        replace(inspected, &mut syncs)?;
+        assert_eq!(fs::read_to_string(temp.path().join("file"))?, "new");
+        assert_eq!(
+            fs::read_to_string(temp.path().join("stage/retired"))?,
+            "edited"
+        );
+        stage.keep_staged("retired", Some("kept"))?;
+        assert_eq!(
+            fs::read_to_string(temp.path().join("stage/kept"))?,
+            "edited"
+        );
+
+        // A removal refuses an object that replaced the inspected one.
+        let inspected = root.identity("file")?.unwrap();
+        fs::remove_file(temp.path().join("file"))?;
+        fs::write(temp.path().join("file"), "again")?;
+        let error = root
+            .remove_checked("file", stage.as_file(), inspected, &mut syncs)
+            .unwrap_err();
+        assert!(error.is::<PathChanged>(), "{error:#}");
+        assert_eq!(fs::read_to_string(temp.path().join("file"))?, "again");
+        let inspected = root.identity("file")?.unwrap();
+        root.remove_checked("file", stage.as_file(), inspected, &mut syncs)?;
+        assert!(!temp.path().join("file").exists());
         Ok(())
     }
 
@@ -1344,7 +1580,7 @@ mod tests {
         assert_eq!(root.inspect("bin/sub/tool")?, None);
         let mut syncs = DirSyncs::default();
         assert!(
-            root.replace("bin/new", &link, None, stage.as_file(), false, &mut syncs)
+            root.overwrite("bin/new", &link, None, stage.as_file(), &mut syncs)
                 .is_err()
         );
         assert!(!temp.path().join("usr/bin/new").exists());

@@ -8,6 +8,7 @@ use std::{
     process::ExitCode,
 };
 
+use crate::image::publishers::PublisherTarget;
 use crate::query::{
     ManifestSource, PackageInfo, PackageRow, Scope, direct_dependencies, explain_package,
     list_facets, list_package_intent, list_packages, package_contents, package_info, path_owners,
@@ -33,7 +34,7 @@ use crate::{
     transaction_status, unmount_boot_environment, verify, verify_pristine, verify_rebuild,
     withdraw_package,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
@@ -584,6 +585,9 @@ enum DebugCommand {
         /// New path for the restored object or archive (must not exist)
         #[arg(short, long)]
         output: PathBuf,
+        /// Refuse to write a restored file larger than this many bytes
+        #[arg(long, value_name = "BYTES", default_value_t = crate::debug::RESTORE_LIMIT)]
+        max_size: u64,
     },
 }
 
@@ -817,16 +821,33 @@ impl BootLocation {
     }
 }
 
+/// Where the ESP is: an explicit path, or the running system's configuration.
+#[derive(Args)]
+struct EspLocation {
+    /// Distribution configuration that names the ESP
+    #[arg(long, default_value = system::CONFIG)]
+    config: PathBuf,
+    /// Mount point of the EFI System Partition (default: from --config)
+    #[arg(long)]
+    esp: Option<PathBuf>,
+}
+
+impl EspLocation {
+    /// The ESP, reading the configuration only when no path is given.
+    fn resolve(self) -> Result<PathBuf> {
+        match self.esp {
+            Some(esp) => Ok(esp),
+            None => Ok(System::load(&self.config)?.boot_paths().0.to_owned()),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum BootCommand {
     /// List registered boot environments and the configured default
     List {
-        /// Distribution configuration that names the ESP
-        #[arg(long, default_value = system::CONFIG)]
-        config: PathBuf,
-        /// Mount point of the EFI System Partition (default: from --config)
-        #[arg(long)]
-        esp: Option<PathBuf>,
+        #[command(flatten)]
+        location: EspLocation,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -840,12 +861,8 @@ enum BootCommand {
     },
     /// Name or rename a known-good environment without changing its boot ID
     Rename {
-        /// Distribution configuration that names the ESP
-        #[arg(long, default_value = system::CONFIG)]
-        config: PathBuf,
-        /// Mount point of the EFI System Partition (default: from --config)
-        #[arg(long)]
-        esp: Option<PathBuf>,
+        #[command(flatten)]
+        location: EspLocation,
         /// Environment name or ID
         environment: String,
         /// New name for the environment
@@ -862,12 +879,8 @@ enum BootCommand {
     },
     /// Unmount an environment's inspection mount
     Unmount {
-        /// Distribution configuration that names the ESP
-        #[arg(long, default_value = system::CONFIG)]
-        config: PathBuf,
-        /// Mount point of the EFI System Partition (default: from --config)
-        #[arg(long)]
-        esp: Option<PathBuf>,
+        #[command(flatten)]
+        location: EspLocation,
         /// Environment name or ID
         environment: String,
         /// Path where the environment was mounted
@@ -926,7 +939,7 @@ enum BootCommand {
         #[arg(long, requires = "root")]
         initrd: Option<String>,
         /// Build a snapshot-specific UKI and sign it with the host's sbctl key
-        #[arg(long, requires = "root")]
+        #[arg(long, requires = "root", conflicts_with = "uefi")]
         uki: bool,
         /// Sign a UKI and boot it directly from UEFI, with a one-shot trial
         #[arg(long, requires = "root")]
@@ -958,7 +971,7 @@ enum BootCommand {
         #[arg(short = 'n', long)]
         dry_run: bool,
         /// Environment name or ID to retire, as shown by boot list
-        id: String,
+        environment: String,
     },
     /// Remove old environments and failed trials under the boot-btrfs retention policy
     Prune {
@@ -1039,11 +1052,7 @@ struct PreparedBuildInputs<'a> {
 
 impl BuildInputs {
     fn prepare(&mut self) -> Result<PreparedBuildInputs<'_>> {
-        let from_env = |name| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
+        let from_env = env_path;
         if self.repo.is_none() && self.toolchain_config.is_none() {
             self.toolchain_config = from_env("CPS_TOOLCHAIN_CONFIG");
         }
@@ -1148,8 +1157,9 @@ enum SourceCommand {
     },
     /// Download missing sources over HTTPS and verify their pins
     Fetch {
+        /// Source cache [default: $CPS_SOURCE_CACHE]
         #[arg(long)]
-        cache: PathBuf,
+        cache: Option<PathBuf>,
         /// Prefer files from this directory before using recipe URLs
         #[arg(long)]
         from: Option<PathBuf>,
@@ -1157,8 +1167,9 @@ enum SourceCommand {
     },
     /// Verify and cache sources from a local directory
     Import {
+        /// Source cache [default: $CPS_SOURCE_CACHE]
         #[arg(long)]
-        cache: PathBuf,
+        cache: Option<PathBuf>,
         #[arg(long)]
         from: PathBuf,
         recipe: PathBuf,
@@ -1170,8 +1181,9 @@ enum SourceCommand {
         /// Pinned trust root of the publisher, which also names it
         #[arg(long)]
         trust_root: PathBuf,
+        /// Source cache [default: $CPS_SOURCE_CACHE]
         #[arg(long)]
-        cache: PathBuf,
+        cache: Option<PathBuf>,
         /// Select a historical signed catalog by SHA-256
         #[arg(long)]
         catalog: Option<String>,
@@ -1297,8 +1309,9 @@ enum RecipeCommand {
     },
     /// Fetch payloads for the toolchain pinned by a build recipe
     FetchToolchain {
+        /// Toolchain configuration [default: $CPS_TOOLCHAIN_CONFIG]
         #[arg(long)]
-        toolchain_config: PathBuf,
+        toolchain_config: Option<PathBuf>,
         /// Worker configuration whose default environment the build adds
         /// [default: $CPS_WORKER_CONFIG]
         #[arg(long)]
@@ -1328,7 +1341,7 @@ enum PublisherCommand {
     /// Verify and append a publisher to the image's search order
     Add {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         /// Existing local repository
         #[arg(long, conflicts_with = "url", requires = "trust_root")]
         repo: Option<PathBuf>,
@@ -1358,7 +1371,7 @@ enum PublisherCommand {
     /// Replace one or more local repository paths as a single change
     SetRepository {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         #[arg(long, required = true, value_name = "PUBLISHER=PATH", value_parser = parse_repository)]
         repo: Vec<(String, PathBuf)>,
     },
@@ -1370,7 +1383,7 @@ enum PublisherCommand {
     /// Replace a publisher's locally configured builder keys and threshold
     SetBuildTrust {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         #[arg(long)]
         policy: PathBuf,
         /// Change admission policy without auditing existing packages
@@ -1387,13 +1400,13 @@ enum PublisherCommand {
     /// Search this publisher first when selecting new packages
     Prefer {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         name: String,
     },
     /// Remove a publisher that has no installed packages
     Remove {
         #[command(flatten)]
-        image: Image,
+        target: Target,
         name: String,
     },
 }
@@ -2105,6 +2118,17 @@ enum RepoCommand {
         #[command(subcommand)]
         command: ReproducibilityCommand,
     },
+    /// Check that every object a signed catalog reaches is present and intact
+    Verify {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Check this signed catalog instead of the current one
+        #[arg(long, value_name = "SHA256")]
+        catalog: Option<String>,
+    },
     /// Export signed catalogs and their objects for TUF signing
     Export {
         #[arg(long)]
@@ -2206,7 +2230,7 @@ enum RepoCommand {
         #[arg(long)]
         trust_root: PathBuf,
         /// Check the signed catalog against this installed image before promotion
-        #[arg(long)]
+        #[arg(long = "root", value_name = "IMAGE")]
         image: Option<PathBuf>,
         /// Cache the catalog, manifests, and build evidence without downloading payloads
         #[arg(long)]
@@ -2224,7 +2248,7 @@ enum RepoCommand {
         #[arg(long)]
         config: PathBuf,
         /// Check the signed catalogs against this installed image before promotion
-        #[arg(long)]
+        #[arg(long = "root", value_name = "IMAGE")]
         image: Option<PathBuf>,
         /// Cache the catalogs, manifests, and build evidence without downloading payloads
         #[arg(long)]
@@ -2244,7 +2268,7 @@ enum RepoCommand {
         #[arg(long = "keep-catalog")]
         catalogs: Vec<String>,
         /// Keep payloads for this image's installed packages and current profile
-        #[arg(long = "keep-image")]
+        #[arg(long = "keep-root", value_name = "IMAGE")]
         images: Vec<PathBuf>,
         /// Keep payloads used by this saved plan
         #[arg(long = "keep-plan")]
@@ -2253,7 +2277,7 @@ enum RepoCommand {
         #[arg(long = "keep-lock")]
         locks: Vec<PathBuf>,
         /// Retain the roots registered in this installed system's boot configuration
-        #[arg(long)]
+        #[arg(long = "config", value_name = "CONFIG")]
         system_config: Option<PathBuf>,
         /// List the files that would be removed without removing them
         #[arg(short = 'n', long)]
@@ -2478,30 +2502,53 @@ fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
             diff.after.profile.as_deref().unwrap_or("—")
         );
     }
-    if diff.before.facets != diff.after.facets {
-        println!(
-            "Facet rules {:?} → {:?}",
-            diff.before.facets, diff.after.facets
-        );
+    // Rules as `name=value` pairs, or `—` when there are none.
+    fn rules<V: std::fmt::Display>(map: &BTreeMap<String, V>) -> String {
+        if map.is_empty() {
+            return "—".to_owned();
+        }
+        map.iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
-    if diff.before.package_facets != diff.after.package_facets {
-        println!(
-            "Per-package facet rules {:?} → {:?}",
-            diff.before.package_facets, diff.after.package_facets
-        );
-    }
-    if diff.before.variants != diff.after.variants {
-        println!(
-            "Variants {:?} → {:?}",
-            diff.before.variants, diff.after.variants
-        );
-    }
-    if diff.before.mediators != diff.after.mediators {
-        println!(
-            "Mediator preferences {:?} → {:?}",
-            diff.before.mediators, diff.after.mediators
-        );
-    }
+    let package_rules = |map: &crate::model::PackageFacets| {
+        let flat: BTreeMap<String, String> = map
+            .iter()
+            .flat_map(|(package, facets)| {
+                facets.iter().map(move |(facet, rule)| {
+                    let scope = if rule.with_dependencies { "+deps" } else { "" };
+                    (format!("{package}:{facet}{scope}"), rule.value.to_string())
+                })
+            })
+            .collect();
+        rules(&flat)
+    };
+    let changed = |label: &str, before: String, after: String| {
+        if before != after {
+            println!("{label} {before} → {after}");
+        }
+    };
+    changed(
+        "Facet rules",
+        rules(&diff.before.facets),
+        rules(&diff.after.facets),
+    );
+    changed(
+        "Per-package facet rules",
+        package_rules(&diff.before.package_facets),
+        package_rules(&diff.after.package_facets),
+    );
+    changed(
+        "Variants",
+        rules(&diff.before.variants),
+        rules(&diff.after.variants),
+    );
+    changed(
+        "Mediator preferences",
+        rules(&diff.before.mediators),
+        rules(&diff.after.mediators),
+    );
     if diff.packages.is_empty() {
         println!("No package changes");
     }
@@ -2633,6 +2680,21 @@ fn change_image(
     request: Request,
     flags: ChangeFlags,
 ) -> Result<()> {
+    if matches!(request, Request::Update) {
+        // An offline image never refreshes its catalogs here, so say how old
+        // they are rather than let "Nothing to do." hide a stale cache.
+        for (publisher, age) in release::cached_catalog_ages(root)? {
+            match age {
+                Some(age) => eprintln!(
+                    "Using the cached catalog of {publisher}, refreshed {} hours ago",
+                    age / 3600
+                ),
+                None => {
+                    eprintln!("Using the cached catalog of {publisher}, with no recorded refresh")
+                }
+            }
+        }
+    }
     let plan = plan_with_options(
         root,
         request,
@@ -2710,16 +2772,19 @@ fn change_system(
         }
         confirm(options.yes, "Build this Git commit?")
     };
+    let mut added_publisher = None;
     if let Some((url, reference, signatures)) = git {
-        let Some(package) =
+        let Some(install) =
             system.prepare_git_install(url, reference, signatures, &mut approve_git)?
         else {
             return Ok(());
         };
+        added_publisher = install.added_publisher;
         request = Request::Install {
-            packages: vec![package],
+            packages: vec![install.package],
         };
     }
+    let added_publisher = added_publisher.as_deref();
     let git_updates = if refresh
         && !flags.base_only
         && !flags.live_only
@@ -2740,6 +2805,7 @@ fn change_system(
     let mut change = match result {
         Ok(change) => change,
         Err(error) => {
+            forget_git_publisher(&system, &held, added_publisher);
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
                 return Ok(());
@@ -2816,6 +2882,9 @@ fn change_system(
     // the plan is still current once the lock is held again.
     drop(held);
     if !confirm(options.yes, "Proceed?")? {
+        if added_publisher.is_some() {
+            forget_git_publisher(&system, &system.lock()?, added_publisher);
+        }
         return Err(Canceled.into());
     }
     let held = system.lock()?;
@@ -3439,7 +3508,7 @@ fn run(command: Command) -> Result<Exit> {
                         "vendor copy unavailable"
                     };
                     println!(
-                        "{status}\t{}\t{:?}\t{:?}",
+                        "{status}\t{}\t{}\t{}",
                         update.revision, update.path, update.vendor_copy
                     );
                 }
@@ -3616,9 +3685,9 @@ fn run(command: Command) -> Result<Exit> {
                     println!("PACKAGE\tVERSION\tREASON");
                     for (name, freeze) in freezes {
                         println!(
-                            "{name}\t{}\t{:?}",
+                            "{name}\t{}\t{}",
                             freeze.version,
-                            freeze.reason.as_deref().unwrap_or("")
+                            freeze.reason.as_deref().unwrap_or("-")
                         );
                     }
                 }
@@ -3925,8 +3994,9 @@ fn run(command: Command) -> Result<Exit> {
                 input,
                 symbols,
                 output,
+                max_size,
             } => {
-                crate::restore_debug(&input, &symbols, &output)?;
+                crate::restore_debug(&input, &symbols, &output, max_size)?;
                 println!("Restored {}", output.display());
             }
         },
@@ -3959,16 +4029,18 @@ fn run(command: Command) -> Result<Exit> {
 
 /// Whether a package name, or its last component, matches a `*`/`?` pattern.
 fn name_matches(pattern: &str, name: &str) -> bool {
-    fn glob(pattern: &[u8], text: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => text.is_empty(),
-            Some((b'*', rest)) => (0..=text.len()).any(|skip| glob(rest, &text[skip..])),
-            Some((b'?', rest)) => !text.is_empty() && glob(rest, &text[1..]),
-            Some((byte, rest)) => text.first() == Some(byte) && glob(rest, &text[1..]),
-        }
-    }
+    let pattern: Vec<_> = pattern.chars().collect();
+    let glob = |text: &str| {
+        let text: Vec<_> = text.chars().collect();
+        crate::build::pattern::wildcard(
+            &pattern,
+            &text,
+            |&ch| ch == '*',
+            |&p, &t| p == '?' || p == t,
+        )
+    };
     let last = name.rsplit('/').next().unwrap_or(name);
-    glob(pattern.as_bytes(), name.as_bytes()) || glob(pattern.as_bytes(), last.as_bytes())
+    glob(name) || glob(last)
 }
 
 fn print_package_info(info: &PackageInfo) {
@@ -4206,7 +4278,7 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             }
         }
         PublisherCommand::Add {
-            image,
+            target,
             repo,
             url,
             tuf_root,
@@ -4216,7 +4288,6 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             expect_root_key,
             name,
         } => {
-            let root = image.root;
             let credentials;
             let (name, url, tuf_root, trust_root) = if repo.is_none() && url.is_none() {
                 ensure!(
@@ -4263,39 +4334,52 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             };
             let trust_root = trust_root.context("missing trust root")?;
             if let Some(url) = url {
-                let (cache, _lock) = if let Some(cache) = cache {
-                    (cache, None)
-                } else {
-                    ensure!(
-                        fs::canonicalize(&root)? == Path::new("/"),
-                        "use --cache with an offline image"
-                    );
-                    let system = System::load(Path::new(system::CONFIG))?;
-                    let lock = system.lock()?;
-                    (system.publisher_cache(&name)?, Some(lock))
+                let tuf_root = tuf_root.context("missing trusted TUF root")?;
+                let cache = match (&target.root, cache) {
+                    (Some(root), Some(cache)) => add_publisher_from_url(
+                        root,
+                        &name,
+                        &url,
+                        &tuf_root,
+                        &trust_root,
+                        &cache,
+                        build_trust.as_deref(),
+                    )?,
+                    (Some(_), None) => bail!("use --cache with an offline image"),
+                    (None, cache) => {
+                        let system = System::load(&target.config)?;
+                        let held = system.lock()?;
+                        let cache = match cache {
+                            Some(cache) => cache,
+                            None => system.publisher_cache(&name)?,
+                        };
+                        add_publisher_from_url(
+                            &system.running(&held),
+                            &name,
+                            &url,
+                            &tuf_root,
+                            &trust_root,
+                            &cache,
+                            build_trust.as_deref(),
+                        )?
+                    }
                 };
-                let cache = add_publisher_from_url(
-                    &root,
-                    &name,
-                    &url,
-                    &tuf_root.context("missing trusted TUF root")?,
-                    &trust_root,
-                    &cache,
-                    build_trust.as_deref(),
-                )?;
                 println!("Added {name} from {url} (cache {})", cache.display());
             } else {
-                add_publisher_with_build_trust(
-                    &root,
-                    &name,
-                    &repo.context("missing local repository")?,
-                    &trust_root,
-                    build_trust.as_deref(),
-                )?;
+                let repo = repo.context("missing local repository")?;
+                edit_publishers(&target, |image| {
+                    add_publisher_with_build_trust(
+                        image,
+                        &name,
+                        &repo,
+                        &trust_root,
+                        build_trust.as_deref(),
+                    )
+                })?;
             }
         }
-        PublisherCommand::SetRepository { image, repo } => {
-            set_publisher_repositories(&image.root, &repo)?;
+        PublisherCommand::SetRepository { target, repo } => {
+            edit_publishers(&target, |image| set_publisher_repositories(image, &repo))?;
         }
         PublisherCommand::Mirror { command } => {
             let (report, json) = match command {
@@ -4330,12 +4414,14 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
             );
         }
         PublisherCommand::SetBuildTrust {
-            image,
+            target,
             policy,
             future_only,
             name,
         } => {
-            set_publisher_build_trust(&image.root, &name, &policy, future_only)?;
+            edit_publishers(&target, |image| {
+                set_publisher_build_trust(image, &name, &policy, future_only)
+            })?;
             if future_only {
                 println!("Configured build trust for future packages from {name}");
             } else {
@@ -4359,10 +4445,40 @@ fn run_publisher(command: PublisherCommand) -> Result<Exit> {
                 return Ok(Exit::Found);
             }
         }
-        PublisherCommand::Prefer { image, name } => prefer_publisher(&image.root, &name)?,
-        PublisherCommand::Remove { image, name } => remove_publisher(&image.root, &name)?,
+        PublisherCommand::Prefer { target, name } => {
+            edit_publishers(&target, |image| prefer_publisher(image, &name))?;
+        }
+        PublisherCommand::Remove { target, name } => {
+            edit_publishers(&target, |image| remove_publisher(image, &name))?;
+        }
     }
     Ok(Exit::Ok)
+}
+
+/// Run a publisher edit on the offline image `--root` names, or on the
+/// running system with its environments lock held.
+fn edit_publishers(
+    target: &Target,
+    edit: impl FnOnce(&dyn PublisherTarget) -> Result<()>,
+) -> Result<()> {
+    match &target.root {
+        Some(root) => edit(root),
+        None => {
+            let system = System::load(&target.config)?;
+            let held = system.lock()?;
+            edit(&system.running(&held))
+        }
+    }
+}
+
+/// Remove the publisher a Git install registered when the install does not
+/// go ahead.
+fn forget_git_publisher(system: &System, held: &system::EnvironmentsLock, name: Option<&str>) {
+    if let Some(name) = name
+        && let Err(error) = remove_publisher(&system.running(held), name)
+    {
+        eprintln!("Warning: could not remove the Git publisher {name}: {error:#}");
+    }
 }
 
 fn run_image(command: ImageCommand) -> Result<Exit> {
@@ -4491,11 +4607,8 @@ fn select_boot_environment(
 
 fn run_boot(command: BootCommand) -> Result<Exit> {
     match command {
-        BootCommand::List { config, esp, json } => {
-            let esp = match esp {
-                Some(esp) => esp,
-                None => System::load(&config)?.boot_paths().0.to_owned(),
-            };
+        BootCommand::List { location, json } => {
+            let esp = location.resolve()?;
             let environments = list_boot_environments(&esp)?;
             if json {
                 print_json(&environments)?;
@@ -4554,15 +4667,11 @@ fn run_boot(command: BootCommand) -> Result<Exit> {
             println!("Created {name} ({id})");
         }
         BootCommand::Rename {
-            config,
-            esp,
+            location,
             environment,
             name,
         } => {
-            let esp = match esp {
-                Some(esp) => esp,
-                None => System::load(&config)?.boot_paths().0.to_owned(),
-            };
+            let esp = location.resolve()?;
             let id = rename_boot_environment(&esp, &environment, &name)?;
             println!("Named {id} {name}");
         }
@@ -4576,25 +4685,21 @@ fn run_boot(command: BootCommand) -> Result<Exit> {
             println!("Mounted {environment} read-only at {}", path.display());
         }
         BootCommand::Unmount {
-            config,
-            esp,
+            location,
             environment,
             path,
         } => {
-            let esp = match esp {
-                Some(esp) => esp,
-                None => System::load(&config)?.boot_paths().0.to_owned(),
-            };
+            let esp = location.resolve()?;
             unmount_boot_environment(&esp, &environment, &path)?;
             println!("Unmounted {}", path.display());
         }
         BootCommand::Destroy {
             location,
             dry_run,
-            id,
+            environment,
         } => {
             let (esp, volume) = location.resolve()?;
-            let id = destroy_btrfs_boot_environment(&esp, &volume, &id, dry_run)?;
+            let id = destroy_btrfs_boot_environment(&esp, &volume, &environment, dry_run)?;
             println!(
                 "{} {id}",
                 if dry_run {
@@ -4776,6 +4881,7 @@ fn run_source(command: SourceCommand) -> Result<()> {
             from,
             recipe,
         } => {
+            let cache = or_env(cache, "--cache", "CPS_SOURCE_CACHE")?;
             let count = match from {
                 Some(from) => fetch_sources_with_local(&recipe, &cache, &from)?,
                 None => fetch_sources(&recipe, &cache)?,
@@ -4787,6 +4893,7 @@ fn run_source(command: SourceCommand) -> Result<()> {
             from,
             recipe,
         } => {
+            let cache = or_env(cache, "--cache", "CPS_SOURCE_CACHE")?;
             let count = import_sources(&recipe, &cache, &from)?;
             println!("Verified {count} pinned source(s) in the cache");
         }
@@ -4797,6 +4904,7 @@ fn run_source(command: SourceCommand) -> Result<()> {
             catalog,
             package_id,
         } => {
+            let cache = or_env(cache, "--cache", "CPS_SOURCE_CACHE")?;
             let count = fetch_build_sources(
                 &repo,
                 &pinned_publisher(&trust_root)?,
@@ -4935,12 +5043,13 @@ fn run_recipe(command: RecipeCommand) -> Result<Exit> {
             worker_config,
             recipe,
         } => {
+            let toolchain_config = or_env(
+                toolchain_config,
+                "--toolchain-config",
+                "CPS_TOOLCHAIN_CONFIG",
+            )?;
             let worker = worker_config
-                .or_else(|| {
-                    std::env::var_os("CPS_WORKER_CONFIG")
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                })
+                .or_else(|| env_path("CPS_WORKER_CONFIG"))
                 .as_deref()
                 .map(read_worker_config)
                 .transpose()?
@@ -5401,6 +5510,22 @@ fn run_repo(command: RepoCommand) -> Result<()> {
                 }
             }
         }
+        RepoCommand::Verify {
+            repo,
+            trust_root,
+            catalog,
+        } => {
+            let check = release::verify_objects(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                catalog.as_deref(),
+            )?;
+            println!(
+                "Verified {} objects and {} sets of rebuild inputs in catalog {}",
+                check.objects, check.rebuild_inputs, check.catalog
+            );
+        }
         RepoCommand::Export {
             repo,
             trust_root,
@@ -5720,8 +5845,43 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_FOUND: u8 = 3;
 const EXIT_CANCELED: u8 = 4;
 
+/// A path from a non-empty environment variable.
+fn env_path(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The path an option gives, or else the one its environment variable names.
+fn or_env(value: Option<PathBuf>, flag: &str, variable: &str) -> Result<PathBuf> {
+    value
+        .or_else(|| env_path(variable))
+        .with_context(|| format!("pass {flag} or set {variable}"))
+}
+
+/// Reject option combinations that clap's per-argument rules cannot express.
+fn check_usage(command: &Command) -> Result<(), clap::Error> {
+    if let Command::Install {
+        change,
+        git: Some(_),
+        ..
+    } = command
+        && change.dry_run
+        && change.save_plan.is_some()
+    {
+        // A dry run never builds the commit, so there is no plan to save.
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--save-plan needs a built Git commit, so it cannot be combined with --git and --dry-run",
+        ));
+    }
+    Ok(())
+}
+
 pub fn main() -> ExitCode {
-    let command = match Cli::from_arg_matches(&cli().get_matches()) {
+    let parsed = Cli::from_arg_matches(&cli().get_matches())
+        .and_then(|cli| check_usage(&cli.command).map(|()| cli));
+    let command = match parsed {
         Ok(cli) => cli.command,
         Err(error) => {
             // Help and version output is not a usage error.
@@ -5766,7 +5926,8 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> Result<(), clap::Error> {
-        Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied())).map(drop)
+        let cli = Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied()))?;
+        super::check_usage(&cli.command)
     }
 
     #[test]
@@ -5967,7 +6128,7 @@ mod tests {
             (["boot", "list"], ["esp", "config"].as_slice()),
             (
                 ["boot", "destroy"],
-                &["id", "esp", "btrfs_volume", "dry_run"],
+                &["environment", "esp", "btrfs_volume", "dry_run"],
             ),
             (
                 ["boot", "rollback"],
@@ -6027,6 +6188,36 @@ mod tests {
             "--json",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn boot_activate_takes_one_artifact_mode() {
+        with_stack(|| {
+            let activate = [
+                "boot",
+                "activate",
+                "--root",
+                "r",
+                "--btrfs-volume",
+                "v",
+                "--esp",
+                "e",
+            ];
+            let error = parse(&[&activate[..], &["--uki", "--uefi"]].concat());
+            assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+            parse(&[&activate[..], &["--uefi"]].concat()).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_git_dry_run_cannot_save_a_plan() {
+        with_stack(|| {
+            let git = ["--git", "u", "--commit", "c"];
+            let error = parse(&[&["install", "-n", "--save-plan", "p"], &git[..]].concat());
+            assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+            parse(&[&["install", "-n"], &git[..]].concat()).unwrap();
+            parse(&[&["install", "--save-plan", "p"], &git[..]].concat()).unwrap();
+        });
     }
 
     #[test]
@@ -6146,6 +6337,8 @@ mod tests {
             ("h?op", "apps/htop", true),
             ("top", "apps/htop", false),
             ("apps", "apps/htop", false),
+            (&"*".repeat(64), "apps/htop", true),
+            (&("*".repeat(64) + "x"), &"a".repeat(64), false),
         ] {
             assert_eq!(
                 super::name_matches(pattern, name),

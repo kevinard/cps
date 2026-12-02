@@ -114,6 +114,18 @@ fn name_component(part: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+/// An architecture name, such as `x86_64` or `aarch64`.
+pub(crate) fn validate_architecture(architecture: &str) -> Result<()> {
+    ensure!(
+        architecture.starts_with(|ch: char| ch.is_ascii_lowercase())
+            && architecture
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid architecture {architecture:?}"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         name.split('/').all(name_component),

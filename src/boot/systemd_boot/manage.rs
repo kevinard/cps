@@ -149,6 +149,8 @@ pub(crate) fn mount_boot_environment(
             propagation: libc::MS_PRIVATE,
             userns_fd: 0,
         };
+        // SAFETY: `tree` is an open mount, the path is an empty C string, and
+        // `attrs` lives across the call with the size the kernel is told.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_mount_setattr,

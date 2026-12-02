@@ -2948,6 +2948,37 @@ publisher "canopa" archive-build-inputs={archive} {{
     assert_eq!(count, 1);
     assert_ne!(with_sources, current.trim());
     assert_eq!(archive_sources()?.0, with_sources);
+    // `repo verify` reaches the rebuild inputs and archived sources.
+    let verify = || mirror_release::verify_objects(&f.repo, "canopa", &f.trust, None);
+    let checked = verify()?;
+    assert_eq!(checked.catalog, with_sources);
+    assert_eq!(checked.rebuild_inputs, 1);
+    for (object, damage, message) in [
+        (
+            format!("source-archives/{source_hash}"),
+            None,
+            "missing object source-archives",
+        ),
+        (
+            format!("build-inputs/{reviewed}"),
+            Some(b"x".as_slice()),
+            "checking the archived rebuild inputs",
+        ),
+    ] {
+        let path = f.repo.join(&object);
+        let saved = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        if let Some(bytes) = damage {
+            fs::write(&path, bytes)?;
+        }
+        let error = verify().unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        if damage.is_some() {
+            fs::remove_file(&path)?;
+        }
+        fs::write(&path, saved)?;
+    }
+    verify()?;
     fs::remove_file(input)?;
     let anchor = work.join("root.json");
     let tuf_key = work.join("tuf.der");
@@ -6260,75 +6291,59 @@ fn expired_trust_roots_stop_mirror_sync_and_deferral() -> Result<()> {
     let defer = mirror_release::RefreshPolicy {
         defer_unavailable_hours: Some(24),
     };
-    // Setup signs two releases and can be slow under load. Retry with a
-    // longer trust root lifetime if it expired before the first sync.
-    let mut attempt = None;
-    for seconds in [10, 60, 240] {
-        let f = Fixture::new()?;
-        let expires = Timestamp::now()
-            .checked_add(jiff::Span::new().seconds(seconds))?
-            .round(jiff::Unit::Second)?;
-        fs::remove_dir_all(f.repo.join("trust"))?;
-        fs::copy(
-            crate::init_trust(&f.repo, "canopa", &f.private, Some(&expires.to_string()))?,
-            &f.trust,
+    let f = Fixture::new()?;
+    let expires = crate::clock::now()
+        .checked_add(jiff::Span::new().hours(1))?
+        .round(jiff::Unit::Second)?;
+    fs::remove_dir_all(f.repo.join("trust"))?;
+    fs::copy(
+        crate::init_trust(&f.repo, "canopa", &f.private, Some(&expires.to_string()))?,
+        &f.trust,
+    )?;
+    let work = f._dir.path().to_owned();
+    let anchor = work.join("root.json");
+    let tuf_key = work.join("tuf-key.der");
+    sign_root(&anchor, &tuf_key, None)?;
+    let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
+    for (version, mirror) in [(1, "first"), (2, "second")] {
+        f.package(
+            "desktop/compositor",
+            &format!("{version}.0.0-0"),
+            String::new(),
         )?;
-        let work = f._dir.path();
-        let anchor = work.join("root.json");
-        let tuf_key = work.join("tuf-key.der");
-        sign_root(&anchor, &tuf_key, None)?;
-        let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
-        for (version, mirror) in [(1, "first"), (2, "second")] {
-            f.package(
-                "desktop/compositor",
-                &format!("{version}.0.0-0"),
-                String::new(),
-            )?;
-            sign_release(&f, &work.join(mirror), version, fresh, &anchor, &tuf_key)?;
-        }
-        let cache = work.join("cache");
-        let sync = |mirror: &str| {
-            let mirror = work.join(mirror);
-            mirror_release::sync(
-                &cache,
-                &anchor,
-                Url::from_directory_path(mirror.join("metadata"))
-                    .unwrap()
-                    .as_str(),
-                Url::from_directory_path(mirror.join("targets"))
-                    .unwrap()
-                    .as_str(),
-                "canopa",
-                &f.trust,
-            )
-        };
-        let Ok(first) = sync("first") else { continue };
-        fs::write(
-            cache.join(".tuf/refreshed"),
-            format!("{}\n", Timestamp::now().as_second()),
-        )?;
-        let publisher = crate::image::Publisher {
-            name: "canopa".to_owned(),
-            repo: cache.clone(),
-            key: fs::read(&f.trust)?,
-            build_trust: None,
-            git: None,
-        };
-        let deferral = mirror_release::check_deferral(&publisher, defer, "unavailable");
-        if Timestamp::now() < expires {
-            let state = deferral?;
-            assert_eq!(state.trust_root_expires, Some(expires.to_string()));
-            assert!(!state.beyond_policy);
-            let work = work.to_owned();
-            attempt = Some((expires, first, publisher, f, work, anchor));
-            break;
-        }
+        sign_release(&f, &work.join(mirror), version, fresh, &anchor, &tuf_key)?;
     }
-    let (expires, first, publisher, f, work, anchor) =
-        attempt.expect("trust root setup kept expiring");
-    while Timestamp::now() <= expires {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    let cache = work.join("cache");
+    let mirror = work.join("first");
+    let first = mirror_release::sync(
+        &cache,
+        &anchor,
+        Url::from_directory_path(mirror.join("metadata"))
+            .unwrap()
+            .as_str(),
+        Url::from_directory_path(mirror.join("targets"))
+            .unwrap()
+            .as_str(),
+        "canopa",
+        &f.trust,
+    )?;
+    fs::write(
+        cache.join(".tuf/refreshed"),
+        format!("{}\n", crate::clock::now().as_second()),
+    )?;
+    let publisher = crate::image::Publisher {
+        name: "canopa".to_owned(),
+        repo: cache.clone(),
+        key: fs::read(&f.trust)?,
+        build_trust: None,
+        git: None,
+    };
+    let state = mirror_release::check_deferral(&publisher, defer, "unavailable")?;
+    assert_eq!(state.trust_root_expires, Some(expires.to_string()));
+    assert!(!state.beyond_policy);
+    // Two hours later the trust root has expired, while the cache is still
+    // younger than the 24-hour deferral policy.
+    crate::clock::advance(jiff::SignedDuration::from_hours(2));
     let cache = &publisher.repo;
 
     // The second release is validly signed for TUF, but its catalog's trust
@@ -7243,7 +7258,7 @@ fn withdrawal_pruning_keeps_pins_installed_packages_and_identities() -> Result<(
     assert!(format!("{error:#}").contains("was withdrawn and cannot be republished"));
     let previous = crate::repo::read_catalog(&f.repo, &installed, "canopa", &key)?;
     let next = crate::repo::read_catalog(&f.repo, &pruned, "canopa", &key)?;
-    previous.check_successor(&next, &installed)?;
+    previous.check_successor(&next)?;
     let refresh = plan(
         &f.root,
         Request::Install {

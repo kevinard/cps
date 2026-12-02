@@ -177,6 +177,14 @@ pub(crate) fn expand(
                     "the build did not install declared file {path} for {}",
                     name(index)
                 );
+            } else {
+                // Any other action would replace the built file without a word.
+                ensure!(
+                    !matches!(tree.get(path), Some(Entry::File { .. })),
+                    "the build installed a regular file at {path}, but {} declares another kind \
+                     of entry there",
+                    name(index)
+                );
             }
         }
     }
@@ -426,6 +434,16 @@ fn is_debug_action(action: &Action, actions: &[Action]) -> bool {
     else {
         return false;
     };
+    // Debug information carries the ownership and variants of a shipped
+    // object, so a build cannot add files that only it chose to own.
+    let shipped = |source_path: Option<&str>| {
+        actions.iter().any(|source| matches!(source,
+            Action::File { path, owner: source_owner, group: source_group, variants: source_variants, .. }
+                if !path.starts_with("usr/lib/debug/")
+                    && source_path.is_none_or(|source_path| path == source_path)
+                    && (owner, group, variants) == (source_owner, source_group, source_variants)
+        ))
+    };
     let build_id = path
         .strip_prefix("usr/lib/debug/.build-id/")
         .and_then(|rest| rest.split_once('/'))
@@ -437,18 +455,12 @@ fn is_debug_action(action: &Action, actions: &[Action]) -> bool {
                     .bytes()
                     .chain(name.bytes())
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        });
+        })
+        && shipped(None);
     let delta = path
         .strip_prefix("usr/lib/debug/")
         .and_then(|path| path.strip_suffix(".cps-debug"))
-        .is_some_and(|source_path| {
-            !source_path.starts_with("usr/lib/debug/")
-                && actions.iter().any(|source| matches!(source,
-                    Action::File { path, owner: source_owner, group: source_group, variants: source_variants, .. }
-                        if path == source_path
-                            && (owner, group, variants) == (source_owner, source_group, source_variants)
-                ))
-        });
+        .is_some_and(|source_path| shipped(Some(source_path)));
     mode == "0644" && facet == DEBUG_FACET && (build_id || delta)
 }
 
@@ -722,6 +734,12 @@ package "runtime/libcc" publisher="canopa" {
         );
         check_expansion(&templates[0], compiler, true)?;
         assert!(check_expansion(&templates[0], compiler, false).is_err());
+        // A build-ID file must carry the ownership of a shipped object.
+        let mut changed = compiler.clone();
+        if let Some(Action::File { owner, .. }) = changed.action.last_mut() {
+            *owner = "nobody".into();
+        }
+        assert!(check_expansion(&templates[0], &changed, true).is_err());
 
         // Debug deltas without build IDs must correspond to a packaged file
         // and carry the same owner and variants.
@@ -776,6 +794,22 @@ package "runtime/libcc" publisher="canopa" {
         changed.action.remove(0);
         assert!(check_expansion(&templates[0], &changed, true).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn explicit_actions_cannot_hide_a_built_file() {
+        let recipe = recipe("");
+        let template = parse_template(
+            "schema-version 1 kind=\"package-manifest\"\npackage \"devel/compiler\" publisher=\"canopa\" {\n    symlink \"usr/bin/cc\" target=\"gcc\"\n}\n",
+            &recipe,
+        )
+        .unwrap();
+        let tree = Tree::from([("usr/bin/cc".into(), file(true, 1))]);
+        let error = expand(&[template], &[], &tree).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("installed a regular file at usr/bin/cc"),
+            "{error:#}"
+        );
     }
 
     #[test]

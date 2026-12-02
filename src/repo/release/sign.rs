@@ -257,12 +257,6 @@ fn check_metadata_limits(metadata: &Path) -> Result<()> {
     Ok(())
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?)
-}
-
 pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
     let root = read_root(request.root)?;
     let keys = request.keys;
@@ -271,7 +265,7 @@ pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
         let targets = stage.join("targets");
         let metadata = stage.join("metadata");
         fs::create_dir(&targets)?;
-        runtime()?.block_on(async {
+        crate::transport::runtime()?.block_on(async {
             let (targets_keys, targets_ids) = open_keys(keys.targets, "targets").await?;
             let (snapshot_keys, snapshot_ids) = open_keys(keys.snapshot, "snapshot").await?;
             let (timestamp_keys, timestamp_ids) = open_keys(keys.timestamp, "timestamp").await?;
@@ -420,7 +414,7 @@ pub(crate) fn refresh_metadata(request: RefreshMetadata<'_>) -> Result<()> {
         .timestamp_expires
         .parse()
         .context("invalid timestamp expiry")?;
-    let now = jiff::Timestamp::now();
+    let now = crate::clock::now();
     ensure!(
         timestamp_expires > now,
         "the timestamp expiry is in the past"
@@ -428,7 +422,7 @@ pub(crate) fn refresh_metadata(request: RefreshMetadata<'_>) -> Result<()> {
     let holder = KeyHolder::Root(root.signed.clone());
     let rng = SystemRandom::new();
     publish_stage(request.output, |stage| {
-        runtime()?.block_on(async {
+        crate::transport::runtime()?.block_on(async {
             let (timestamp_keys, timestamp_ids) =
                 open_keys(request.timestamp_keys, "timestamp").await?;
             check_role_keys(&root.signed, RoleType::Timestamp, &timestamp_ids)?;
@@ -619,7 +613,7 @@ mod tests {
         fn load_with(&self, mirror: &str, datastore: &Path) -> Result<tough::Repository> {
             let mirror = self.path(mirror);
             let root = fs::read(&self.root)?;
-            runtime()?.block_on(async {
+            crate::transport::runtime()?.block_on(async {
                 Ok(RepositoryLoader::new(
                     &root,
                     url::Url::from_directory_path(mirror.join("metadata")).unwrap(),

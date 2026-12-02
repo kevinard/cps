@@ -144,6 +144,13 @@ rehearse() {
 }
 reject rehearse "$base" "$candidate"
 reject rehearse "$candidate" '../not-a-digest'
+# A snapshot that lost a reachable object fails before any image is installed.
+[[ -f snapshot/trust-root.json ]]
+blob=$(find snapshot/blobs -type f -print -quit)
+mv -- "$blob" "$work/held-blob"
+reject rehearse "$candidate" "$base"
+[[ ! -s $CPS_TEST_LOG ]]
+mv -- "$work/held-blob" "$blob"
 if CPS_TEST_FAIL_GATE=upgrade rehearse "$candidate" "$base"; then
     echo 'An upgrade check unexpectedly passed' >&2
     exit 1

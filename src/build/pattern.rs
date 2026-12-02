@@ -21,53 +21,69 @@ pub(crate) fn validate(pattern: &str) -> Result<()> {
 
 /// Match a validated pattern against a root-relative path.
 pub(crate) fn matches(pattern: &str, path: &str) -> bool {
-    let pattern: Vec<_> = pattern.split('/').collect();
-    let path: Vec<_> = path.split('/').collect();
-    components(&pattern, &path)
-}
-
-fn components(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        // A trailing `**` names what is inside a directory, not the directory itself.
-        Some((&"**", [])) => !path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| components(rest, &path[skip..])),
-        Some((first, rest)) => path.split_first().is_some_and(|(name, tail)| {
-            component(first.as_bytes(), name.as_bytes()) && components(rest, tail)
-        }),
+    let mut parts: Vec<_> = pattern.split('/').collect();
+    // A trailing `**` names what is inside a directory, not the directory
+    // itself: it is one component followed by any number more.
+    if parts.last() == Some(&"**") {
+        parts.insert(parts.len() - 1, "*");
     }
+    let path: Vec<_> = path.split('/').collect();
+    wildcard(
+        &parts,
+        &path,
+        |part| *part == "**",
+        |part, name| {
+            let part: Vec<_> = part.chars().collect();
+            let name: Vec<_> = name.chars().collect();
+            wildcard(&part, &name, |&ch| ch == '*', |&p, &n| p == '?' || p == n)
+        },
+    )
 }
 
-fn component(pattern: &[u8], name: &[u8]) -> bool {
-    // Iterative wildcard matching with single-star backtracking.
-    let (mut p, mut n) = (0, 0);
+/// Match `pattern` against `text`, where `is_star` items match any run of
+/// items and `matches` compares the rest one to one. Backtracking only to
+/// the last star keeps this linear in practice, whatever the stars.
+pub(crate) fn wildcard<P, T>(
+    pattern: &[P],
+    text: &[T],
+    is_star: impl Fn(&P) -> bool,
+    matches: impl Fn(&P, &T) -> bool,
+) -> bool {
+    let (mut p, mut t) = (0, 0);
     let mut star = None;
-    while n < name.len() {
+    while t < text.len() {
         match pattern.get(p) {
-            Some(b'*') => {
-                star = Some((p, n));
+            Some(item) if is_star(item) => {
+                star = Some((p, t));
                 p += 1;
             }
-            Some(&byte) if byte == b'?' || byte == name[n] => {
+            Some(item) if matches(item, &text[t]) => {
                 p += 1;
-                n += 1;
+                t += 1;
             }
             _ => match star {
-                Some((star_p, star_n)) => {
+                Some((star_p, star_t)) => {
                     p = star_p + 1;
-                    n = star_n + 1;
-                    star = Some((star_p, star_n + 1));
+                    t = star_t + 1;
+                    star = Some((star_p, star_t + 1));
                 }
                 None => return false,
             },
         }
     }
-    pattern[p..].iter().all(|&byte| byte == b'*')
+    pattern[p..].iter().all(is_star)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_recursive_wildcards_stay_fast() {
+        let pattern = "**/".repeat(40) + "z";
+        let path = "a/".repeat(60) + "b";
+        assert!(!matches(&pattern, &path));
+    }
 
     #[test]
     fn patterns_match_components_and_recursive_trees() {
@@ -85,6 +101,8 @@ mod tests {
             ("**", "a"),
             ("usr/**/man?", "usr/share/man1"),
             ("usr/bin/a*b*c", "usr/bin/axxbyyc"),
+            ("usr/share/?", "usr/share/é"),
+            ("**/a/**/b/**", "x/a/y/b/z"),
         ] {
             validate(pattern).unwrap();
             assert!(matches(pattern, path), "{pattern} should match {path}");
@@ -97,6 +115,8 @@ mod tests {
             ("usr/share/locale/*/**", "usr/share/locale/locale.alias"),
             ("usr/bin/a*b*c", "usr/bin/axxbyyca"),
             ("?", "ab"),
+            ("usr/share/??", "usr/share/é"),
+            ("**/a/**/b/**", "x/a/y/b"),
         ] {
             assert!(!matches(pattern, path), "{pattern} should not match {path}");
         }

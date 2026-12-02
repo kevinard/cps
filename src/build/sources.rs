@@ -19,14 +19,14 @@ use reqwest::{
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use url::Url;
 
 use crate::{
     image::root::Root,
     kdl_format::build::{self, Source},
     model::{FileDigest, digest_reader},
-    transport::https_client,
+    transport::{TransferBudget, TransferLimits, https_client},
 };
 
 pub(crate) const OBJECTS: &str = "sha256";
@@ -84,7 +84,7 @@ fn cache_sources(recipe: &Path, cache: &Path, local: Option<Root>, fetch: bool) 
                 .flat_map(|(_, source)| &source.urls)
                 .collect();
             ensure!(!urls.is_empty(), "source {name} is uncached and has no URL");
-            let (runtime, client) = match &https {
+            let (runtime, client, budget) = match &https {
                 Some(https) => https,
                 None => https.insert(http()?),
             };
@@ -92,7 +92,7 @@ fn cache_sources(recipe: &Path, cache: &Path, local: Option<Root>, fetch: bool) 
             // only after a failure.
             let mut failures = Vec::new();
             for url in urls {
-                match fetch_url(runtime, client, url, temp.as_file_mut(), pin) {
+                match fetch_url(runtime, client, *budget, url, temp.as_file_mut(), pin) {
                     Ok(()) => {
                         failures.clear();
                         break;
@@ -174,8 +174,10 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest `Retry-After` delay accepted before giving up on a URL.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn http() -> Result<(Runtime, Client)> {
-    let runtime = Builder::new_current_thread().enable_all().build()?;
+/// The runtime and client for one fetch, with the transfer budget that
+/// bounds every download in it.
+fn http() -> Result<(Runtime, Client, TransferBudget)> {
+    let runtime = crate::transport::runtime()?;
     // Release assets and mirrors usually redirect. The content is pinned by
     // digest, so following HTTPS redirects cannot change what is accepted.
     let redirects = Policy::custom(|attempt| {
@@ -187,11 +189,10 @@ fn http() -> Result<(Runtime, Client)> {
             attempt.follow()
         }
     });
-    let client = https_client()
-        .redirect(redirects)
-        .timeout(Duration::from_secs(30 * 60))
-        .build()?;
-    Ok((runtime, client))
+    let client = https_client().redirect(redirects).build()?;
+    // CPS_TRANSFER_DEADLINE_SECONDS bounds the whole fetch, and each body must
+    // keep CPS_TRANSFER_MIN_BYTES_PER_SECOND, as for mirror transfers.
+    Ok((runtime, client, TransferLimits::from_env()?.start()))
 }
 
 enum DownloadError {
@@ -208,6 +209,7 @@ enum DownloadError {
 fn fetch_url(
     runtime: &Runtime,
     client: &Client,
+    budget: TransferBudget,
     url: &Url,
     file: &mut File,
     pin: &FileDigest,
@@ -215,7 +217,7 @@ fn fetch_url(
     for attempt in 1..=MAX_ATTEMPTS {
         file.set_len(0)?;
         file.rewind()?;
-        match runtime.block_on(download(client, url, file, pin)) {
+        match runtime.block_on(download(client, budget, url, file, pin)) {
             Ok(()) => return Ok(()),
             Err(DownloadError::Permanent(error)) => return Err(error),
             Err(DownloadError::Transient { error, retry_after }) => {
@@ -285,12 +287,18 @@ fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> 
 
 async fn download(
     client: &Client,
+    budget: TransferBudget,
     url: &Url,
     file: &mut File,
     pin: &FileDigest,
 ) -> std::result::Result<(), DownloadError> {
     let response = client
         .get(url.clone())
+        .timeout(
+            budget
+                .remaining()
+                .map_err(|err| DownloadError::Permanent(err.into()))?,
+        )
         .header(ACCEPT_ENCODING, "identity")
         .send()
         .await
@@ -319,7 +327,11 @@ async fn download(
     let mut body = response.bytes_stream();
     let mut hasher = Sha256::new();
     let mut remaining = pin.size;
+    let mut meter = budget.meter();
     while let Some(chunk) = body.try_next().await.map_err(classify_reqwest)? {
+        meter
+            .record(chunk.len())
+            .map_err(|err| DownloadError::Permanent(err.into()))?;
         remaining = remaining
             .checked_sub(chunk.len() as u64)
             .ok_or_else(|| DownloadError::Permanent(anyhow!("source exceeded its pinned size")))?;

@@ -261,8 +261,9 @@ commands pause until you resolve it. Normally, fix the cause and finish with
 `sudo cps resume` (add `--repair` if managed files differ; local edits to
 preserved configs are kept).
 
-To undo the change instead, run `sudo cps abort` (add `--fetch` if original
-payloads need to be downloaded; omit `--root` on a live transaction). Once an
+To undo the change instead, run `sudo cps abort` (omit `--root` on a live
+transaction). The replaced files stay staged until the commit, so this needs
+no network; `--fetch` downloads payloads only if a staged copy is gone. Once an
 abort starts, it only moves backward — re-run `sudo cps abort` if interrupted —
 rolling back files, re-running triggers, and restoring affected services. See
 the [recovery table](images.md#choose-a-recovery-command) and

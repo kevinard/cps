@@ -2,6 +2,8 @@ mod btrfs;
 mod btrfs_boot;
 mod device;
 mod disk;
+#[cfg(fuzzing)]
+pub(crate) use disk::fuzz as fuzz_gpt;
 mod esp;
 pub(crate) mod etc_merge;
 pub(crate) mod kernel;

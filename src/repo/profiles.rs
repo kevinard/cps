@@ -68,11 +68,9 @@ impl<'a> CompanionCatalogs<'a> {
                             previous.sha256, config.name
                         )
                     })?;
-                baseline
-                    .check_successor(&catalog, &previous.sha256)
-                    .with_context(|| {
-                        format!("checking new companion catalog for {}", config.name)
-                    })?;
+                baseline.check_successor(&catalog).with_context(|| {
+                    format!("checking new companion catalog for {}", config.name)
+                })?;
             }
         }
         let current = catalog_snapshot(&config.repository, catalog, companion.catalog.clone())?;

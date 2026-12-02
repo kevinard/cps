@@ -61,6 +61,9 @@
 .B \&reproducibility
 \&Inspect and update the repository's package reproducibility registry
 .TP
+.B \&verify
+\&Check that every object a signed catalog reaches is present and intact
+.TP
 .B \&export
 \&Export signed catalogs and their objects for TUF signing
 .TP
@@ -750,6 +753,23 @@
 .TP
 .B \&\-h, \-\-help
 \&Print help
+.SS "\&cps repo verify"
+\&Check that every object a signed catalog reaches is present and intact
+.PP
+.B \&cps repo verify [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-\-catalog <SHA256>
+\&Check this signed catalog instead of the current one
+.TP
+.B \&\-h, \-\-help
+\&Print help
 .SS "\&cps repo export"
 \&Export signed catalogs and their objects for TUF signing
 .PP
@@ -886,7 +906,7 @@
 .B \&\-\-trust\-root <TRUST_ROOT>
 \&Pinned trust root of the publisher, which also names it
 .TP
-.B \&\-\-image <IMAGE>
+.B \&\-\-root <IMAGE>
 \&Check the signed catalog against this installed image before promotion
 .TP
 .B \&\-\-index\-only
@@ -910,7 +930,7 @@
 .B \&\-\-config <CONFIG>
 \&Image configuration with mirror settings for every publisher
 .TP
-.B \&\-\-image <IMAGE>
+.B \&\-\-root <IMAGE>
 \&Check the signed catalogs against this installed image before promotion
 .TP
 .B \&\-\-index\-only
@@ -936,7 +956,7 @@
 .B \&\-\-keep\-catalog <CATALOGS>
 \&Also retain payloads from this historical catalog
 .TP
-.B \&\-\-keep\-image <IMAGES>
+.B \&\-\-keep\-root <IMAGE>
 \&Keep payloads for this image's installed packages and current profile
 .TP
 .B \&\-\-keep\-plan <PLANS>
@@ -945,7 +965,7 @@
 .B \&\-\-keep\-lock <LOCKS>
 \&Keep the locked packages and payloads for this publisher
 .TP
-.B \&\-\-system\-config <SYSTEM_CONFIG>
+.B \&\-\-config <CONFIG>
 \&Retain the roots registered in this installed system's boot configuration
 .TP
 .B \&\-n, \-\-dry\-run

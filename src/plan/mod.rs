@@ -3,7 +3,7 @@ mod config;
 pub(crate) mod freeze;
 mod intent;
 mod order;
-mod paths;
+pub(crate) mod paths;
 mod rename;
 mod repair;
 mod resolve;
@@ -119,11 +119,204 @@ pub(crate) enum Request {
     UpdateProfile,
 }
 
+/// The properties of a request. Each method lists every variant, so a new
+/// request must state each property instead of defaulting to `false`.
 impl Request {
     /// Whether the running system can apply this request. Provisioning a
     /// release profile or a lock only makes sense for a new, empty image.
     pub(crate) fn applies_live(&self) -> bool {
-        !matches!(self, Self::InstallProfile | Self::InstallLock { .. })
+        match self {
+            Self::InstallProfile | Self::InstallLock { .. } => false,
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::ChangeFacet { .. }
+            | Self::ChangeVariant { .. }
+            | Self::SetMediator { .. }
+            | Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. }
+            | Self::Update
+            | Self::UpdateProfile => true,
+        }
+    }
+
+    /// Whether the request restores package files on a root that fails
+    /// verification, rather than moving to a new composition.
+    pub(crate) fn is_recovery(&self) -> bool {
+        match self {
+            Self::Repair { .. } | Self::RepairPaths { .. } | Self::Revert { .. } => true,
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::InstallProfile
+            | Self::InstallLock { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::ChangeFacet { .. }
+            | Self::ChangeVariant { .. }
+            | Self::SetMediator { .. }
+            | Self::ResolveConfig { .. }
+            | Self::Update
+            | Self::UpdateProfile => false,
+        }
+    }
+
+    /// Whether the request selects packages anew, so recommendations apply.
+    pub(crate) fn selects_packages(&self) -> bool {
+        match self {
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::Update
+            | Self::UpdateProfile
+            | Self::Autoremove => true,
+            Self::InstallProfile
+            | Self::InstallLock { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::ChangeFacet { .. }
+            | Self::ChangeVariant { .. }
+            | Self::SetMediator { .. }
+            | Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. } => false,
+        }
+    }
+
+    /// Whether the request changes which actions of the installed packages
+    /// apply, so the image changes even with the same packages.
+    pub(crate) fn changes_selection(&self) -> bool {
+        match self {
+            Self::ChangeFacet { .. } | Self::ChangeVariant { .. } | Self::SetMediator { .. } => {
+                true
+            }
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::InstallProfile
+            | Self::InstallLock { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. }
+            | Self::Update
+            | Self::UpdateProfile => false,
+        }
+    }
+
+    /// Whether the request can change which ELF objects the image holds,
+    /// so their dependencies are checked.
+    pub(crate) fn changes_elf_objects(&self) -> bool {
+        match self {
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::ChangeFacet { .. }
+            | Self::ChangeVariant { .. }
+            | Self::SetMediator { .. }
+            | Self::Update
+            | Self::UpdateProfile => true,
+            // A new image's profile or lock is checked when it is published,
+            // and recovery restores files that the composition already had.
+            Self::InstallProfile
+            | Self::InstallLock { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. } => false,
+        }
+    }
+
+    /// The mediator preferences and facet and variant policy that this
+    /// request leaves, starting from `settings`. Planning and the check of a
+    /// resumed plan both use it, so they cannot disagree.
+    pub(crate) fn requested_selection(
+        &self,
+        settings: &crate::image::Settings,
+    ) -> Result<(BTreeMap<String, String>, crate::model::ImagePolicy)> {
+        let mut mediators = settings.mediators.clone();
+        let mut policy = settings.policy();
+        match self {
+            Self::SetMediator { group, provider } => match provider {
+                Some(provider) => {
+                    mediators.insert(group.clone(), provider.clone());
+                }
+                None => {
+                    mediators.remove(group);
+                }
+            },
+            Self::InstallLock { lock } => mediators.clone_from(&lock.mediators),
+            Self::ChangeFacet {
+                facets,
+                with_dependencies,
+            } => policy.change_facets(facets, *with_dependencies)?,
+            Self::ChangeVariant { variants } => policy.change_variants(variants)?,
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::InstallProfile
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. }
+            | Self::Update
+            | Self::UpdateProfile => {}
+        }
+        Ok((mediators, policy))
+    }
+
+    /// Whether the request reads catalogs that a system command refreshes
+    /// first.
+    pub(crate) fn refreshes_catalogs(&self) -> bool {
+        match self {
+            Self::Install { .. }
+            | Self::InstallBuildDeps { .. }
+            | Self::ExactInstall { .. }
+            | Self::Update => true,
+            Self::InstallProfile
+            | Self::InstallLock { .. }
+            | Self::Mark { .. }
+            | Self::Freeze { .. }
+            | Self::Unfreeze { .. }
+            | Self::Remove { .. }
+            | Self::Autoremove
+            | Self::ChangeFacet { .. }
+            | Self::ChangeVariant { .. }
+            | Self::SetMediator { .. }
+            | Self::Repair { .. }
+            | Self::RepairPaths { .. }
+            | Self::Revert { .. }
+            | Self::ResolveConfig { .. }
+            | Self::UpdateProfile => false,
+        }
     }
 
     /// The cps command that makes this request, as `cps history` shows it.
@@ -270,10 +463,7 @@ pub(crate) enum SystemMode {
 
 impl Plan {
     pub(crate) fn is_recovery(&self) -> bool {
-        matches!(
-            self.request,
-            Request::Repair { .. } | Request::RepairPaths { .. } | Request::Revert { .. }
-        )
+        self.request.is_recovery()
     }
 
     pub(crate) fn boot_reason(&self, stage_packages: &BTreeSet<String>) -> Option<String> {
@@ -328,12 +518,7 @@ impl Plan {
             || !self.freeze_changes.is_empty()
             || !self.recomposed.is_empty()
             || self.config_update_revision.is_some()
-            || matches!(
-                self.request,
-                Request::ChangeFacet { .. }
-                    | Request::ChangeVariant { .. }
-                    | Request::SetMediator { .. }
-            )
+            || self.request.changes_selection()
     }
 
     pub(crate) fn has_changes(&self) -> bool {
@@ -443,7 +628,7 @@ impl Plan {
                 |publisher| format!("cps://{publisher}/{}", change.name),
             );
             lines.push(match (&change.from, &change.to) {
-                (Some(old), Some(new)) => format!("Update {name} {old} -> {new}"),
+                (Some(old), Some(new)) => format!("Update {name} {old} → {new}"),
                 (None, Some(new)) => format!("Install {name} {new}"),
                 (Some(old), None) => format!("Remove {name} {old}"),
                 (None, None) => continue,
@@ -688,31 +873,11 @@ impl Plan {
             "pending package freezes differ from the verified plan"
         );
         freeze::check(&after.freezes, &next.installed)?;
-        let mut mediators = before.mediators.clone();
-        match &self.request {
-            Request::SetMediator { group, provider } => {
-                if let Some(provider) = provider {
-                    mediators.insert(group.clone(), provider.clone());
-                } else {
-                    mediators.remove(group);
-                }
-            }
-            Request::InstallLock { lock } => mediators.clone_from(&lock.mediators),
-            _ => {}
-        }
+        let (mediators, policy) = self.request.requested_selection(before)?;
         ensure!(
             after.mediators == mediators,
             "pending mediator preferences differ from the verified plan"
         );
-        let mut policy = before.policy();
-        match &self.request {
-            Request::ChangeFacet {
-                facets,
-                with_dependencies,
-            } => policy.change_facets(facets, *with_dependencies)?,
-            Request::ChangeVariant { variants } => policy.change_variants(variants)?,
-            _ => {}
-        }
         ensure!(
             after.policy() == policy,
             "pending facet or variant policy differs from the verified plan"
@@ -888,16 +1053,7 @@ fn plan_with_state(
     diagnostics: Option<UpdateDiagnostics<'_>>,
     selection: UpdateSelection<'_>,
 ) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let install_recommends = options.install_recommends
-        && matches!(
-            request,
-            Request::Install { .. }
-                | Request::InstallBuildDeps { .. }
-                | Request::ExactInstall { .. }
-                | Request::Update
-                | Request::UpdateProfile
-                | Request::Autoremove
-        );
+    let install_recommends = options.install_recommends && request.selects_packages();
     build_with_update_diagnostics(
         image,
         state,
@@ -1044,6 +1200,9 @@ fn composition_paths(
 ) -> Result<BTreeMap<String, Managed>> {
     let paths = effective_paths(settings, installed)?;
     kernel::selected(installed, &paths)?;
+    // Inside the resolver, a trigger output conflict rules out these
+    // candidates as a file conflict does, instead of failing the plan.
+    triggers::check_conflicts(installed, &paths)?;
     Ok(paths)
 }
 
@@ -1069,6 +1228,83 @@ pub(crate) fn build(
     Ok((plan, next, receipts))
 }
 
+/// What an upgrade selects beyond its request, from the saved plan when one
+/// is being applied: tracked Git commits, deferred publishers, and the
+/// live-only filter.
+struct UpgradeScope<'a> {
+    git_updates: &'a [String],
+    deferred_publishers: &'a BTreeSet<String>,
+    live_only: bool,
+    stage_packages: &'a BTreeSet<String>,
+}
+
+impl<'a> UpgradeScope<'a> {
+    fn of(saved: Option<&'a Plan>, selection: &UpdateSelection<'a>) -> Self {
+        static NONE: BTreeSet<String> = BTreeSet::new();
+        match saved {
+            Some(plan) => Self {
+                git_updates: &plan.git_updates,
+                deferred_publishers: &plan.deferred_publishers,
+                live_only: plan.live_only,
+                stage_packages: &plan.live_only_stage_packages,
+            },
+            None => Self {
+                git_updates: selection.git_updates,
+                deferred_publishers: selection.deferred_publishers.unwrap_or(&NONE),
+                live_only: selection.live_only,
+                stage_packages: selection.stage_packages.unwrap_or(&NONE),
+            },
+        }
+    }
+
+    /// Refuse a scope that the request cannot have.
+    fn check(&self, state: &State, updating: bool) -> Result<()> {
+        if !self.deferred_publishers.is_empty() {
+            ensure!(updating, "deferring publishers requires an upgrade");
+            let publishers = &state.publishers;
+            let required = publishers.signed_publishers().len().max(1);
+            for name in self.deferred_publishers {
+                ensure!(
+                    publishers.as_slice()[required..]
+                        .iter()
+                        .any(|publisher| &publisher.name == name),
+                    "cannot defer required or unknown publisher {name}"
+                );
+            }
+        }
+        ensure!(
+            self.git_updates.is_empty() || updating,
+            "Git update selections require an upgrade"
+        );
+        ensure!(
+            !self.live_only || updating,
+            "--live-only requires an upgrade"
+        );
+        ensure!(
+            !self.live_only || self.git_updates.is_empty(),
+            "--live-only cannot include tracked Git updates"
+        );
+        ensure!(
+            self.live_only || self.stage_packages.is_empty(),
+            "live_only_stage_packages requires a live-only plan"
+        );
+        Ok(())
+    }
+}
+
+/// Check that the committed state is intact before a request reuses it:
+/// its path ownership index matches the installed manifests, and its
+/// archived catalogs verify. Returns the index.
+fn check_committed(image: &Image, state: &State) -> Result<BTreeMap<String, Managed>> {
+    let paths = crate::verify::manifest_paths(state)?;
+    ensure!(
+        paths == state.paths,
+        "path ownership index differs from installed manifests"
+    );
+    image.verify_catalog_archives(state)?;
+    Ok(paths)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_with_update_diagnostics(
     image: &Image,
@@ -1080,43 +1316,15 @@ fn build_with_update_diagnostics(
     mut diagnostics: Option<UpdateDiagnostics<'_>>,
     selection: UpdateSelection<'_>,
 ) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    let git_updates = saved.map_or(selection.git_updates, |plan| plan.git_updates.as_slice());
-    let empty = BTreeSet::new();
-    let deferred_publishers = saved
-        .map_or(selection.deferred_publishers.unwrap_or(&empty), |plan| {
-            &plan.deferred_publishers
-        });
-    let live_only = saved.map_or(selection.live_only, |plan| plan.live_only);
-    let stage_packages = saved.map_or(selection.stage_packages.unwrap_or(&empty), |plan| {
-        &plan.live_only_stage_packages
-    });
     let updating = matches!(request, Request::Update | Request::UpdateProfile);
-    if !deferred_publishers.is_empty() {
-        ensure!(updating, "deferring publishers requires an upgrade");
-        let publishers = &state.publishers;
-        let required = publishers.signed_publishers().len().max(1);
-        for name in deferred_publishers {
-            ensure!(
-                publishers.as_slice()[required..]
-                    .iter()
-                    .any(|publisher| &publisher.name == name),
-                "cannot defer required or unknown publisher {name}"
-            );
-        }
-    }
-    ensure!(
-        git_updates.is_empty() || updating,
-        "Git update selections require an upgrade"
-    );
-    ensure!(!live_only || updating, "--live-only requires an upgrade");
-    ensure!(
-        !live_only || git_updates.is_empty(),
-        "--live-only cannot include tracked Git updates"
-    );
-    ensure!(
-        live_only || stage_packages.is_empty(),
-        "live_only_stage_packages requires a live-only plan"
-    );
+    let scope = UpgradeScope::of(saved, &selection);
+    scope.check(&state, updating)?;
+    let UpgradeScope {
+        git_updates,
+        deferred_publishers,
+        live_only,
+        stage_packages,
+    } = scope;
     let git_selected = if git_updates.is_empty() {
         BTreeMap::new()
     } else {
@@ -1164,11 +1372,7 @@ fn build_with_update_diagnostics(
         return Ok((plan, state, Vec::new()));
     }
     if matches!(request, Request::Freeze { .. } | Request::Unfreeze { .. }) {
-        ensure!(
-            crate::verify::manifest_paths(&state)? == state.paths,
-            "path ownership index differs from installed manifests"
-        );
-        image.verify_catalog_archives(&state)?;
+        check_committed(image, &state)?;
         let (freezes, changes) = freeze::changes(&state, &request)?;
         let mut plan = Plan::with_selection(
             &state.settings,
@@ -1190,19 +1394,14 @@ fn build_with_update_diagnostics(
     let mut trust_updates = BTreeSet::new();
     let (installed, paths) = match &request {
         Request::ChangeFacet { .. } | Request::ChangeVariant { .. } => {
-            let mut policy = state.settings.policy();
             let profile = state.publishers.release_profile().is_some();
             match &request {
-                Request::ChangeFacet {
-                    facets,
-                    with_dependencies,
-                } => {
+                Request::ChangeFacet { facets, .. } => {
                     ensure!(!facets.is_empty(), "specify at least one facet change");
                     ensure!(
                         !profile || facets.keys().all(|key| key.contains(':')),
                         "the signed release profile fixes this image's image-wide facets; change PACKAGE:FACET rules instead"
                     );
-                    policy.change_facets(facets, *with_dependencies)?;
                 }
                 Request::ChangeVariant { variants } => {
                     ensure!(!variants.is_empty(), "specify at least one variant change");
@@ -1210,15 +1409,11 @@ fn build_with_update_diagnostics(
                         !profile,
                         "the signed release profile fixes this image's variants"
                     );
-                    policy.change_variants(variants)?;
                 }
                 _ => unreachable!(),
             }
-            ensure!(
-                crate::verify::manifest_paths(&state)? == state.paths,
-                "path ownership index differs from installed manifests"
-            );
-            image.verify_catalog_archives(&state)?;
+            let (_, policy) = request.requested_selection(&state.settings)?;
+            check_committed(image, &state)?;
             let paths = select_paths(
                 policy.selection(&state.settings.arch),
                 &state.settings.mediators,
@@ -1235,11 +1430,7 @@ fn build_with_update_diagnostics(
         }
         Request::SetMediator { group, provider } => {
             validate_publisher(group).context("invalid mediator group")?;
-            image.verify_catalog_archives(&state)?;
-            ensure!(
-                crate::verify::manifest_paths(&state)? == state.paths,
-                "path ownership index differs from installed manifests"
-            );
+            check_committed(image, &state)?;
             if let Some(provider) = provider {
                 validate_name(provider)?;
                 ensure!(
@@ -1251,13 +1442,8 @@ fn build_with_update_diagnostics(
                     .is_some_and(|offers| offers.contains_key(provider.as_str())),
                     "{provider} is not an installed provider for mediator {group}"
                 );
-                state
-                    .settings
-                    .mediators
-                    .insert(group.clone(), provider.clone());
-            } else {
-                state.settings.mediators.remove(group);
             }
+            state.settings.mediators = request.requested_selection(&state.settings)?.0;
             (
                 state.installed.clone(),
                 effective_paths(&state.settings, &state.installed)?,
@@ -1267,13 +1453,7 @@ fn build_with_update_diagnostics(
         | Request::RepairPaths { .. }
         | Request::Revert { .. }
         | Request::ResolveConfig { .. } => {
-            image.verify_catalog_archives(&state)?;
-            let paths = crate::verify::manifest_paths(&state)?;
-            ensure!(
-                paths == state.paths,
-                "path ownership index differs from installed manifests"
-            );
-            (state.installed.clone(), paths)
+            (state.installed.clone(), check_committed(image, &state)?)
         }
         Request::Remove { packages } => {
             let names = requested_names(packages)?;

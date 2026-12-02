@@ -64,15 +64,16 @@
 .SS "\&cps source fetch"
 \&Download missing sources over HTTPS and verify their pins
 .PP
-.B \&cps source fetch [OPTIONS] \-\-cache <CACHE> <RECIPE>
+.B \&cps source fetch [OPTIONS] <RECIPE>
 .PP
 .B Arguments
 .PP
 .B \&<RECIPE>
 .PP
 .B Options
-.PP
+.TP
 .B \&\-\-cache <CACHE>
+\&Source cache [default: $CPS_SOURCE_CACHE]
 .TP
 .B \&\-\-from <FROM>
 \&Prefer files from this directory before using recipe URLs
@@ -82,15 +83,16 @@
 .SS "\&cps source import"
 \&Verify and cache sources from a local directory
 .PP
-.B \&cps source import \-\-cache <CACHE> \-\-from <FROM> <RECIPE>
+.B \&cps source import [OPTIONS] \-\-from <FROM> <RECIPE>
 .PP
 .B Arguments
 .PP
 .B \&<RECIPE>
 .PP
 .B Options
-.PP
+.TP
 .B \&\-\-cache <CACHE>
+\&Source cache [default: $CPS_SOURCE_CACHE]
 .PP
 .B \&\-\-from <FROM>
 .TP
@@ -99,7 +101,7 @@
 .SS "\&cps source fetch\-archived"
 \&Fetch the sources a publisher archived for a published build
 .PP
-.B \&cps source fetch\-archived [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT> \-\-cache <CACHE> <PACKAGE_ID>
+.B \&cps source fetch\-archived [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT> <PACKAGE_ID>
 .PP
 .B Arguments
 .PP
@@ -111,8 +113,9 @@
 .TP
 .B \&\-\-trust\-root <TRUST_ROOT>
 \&Pinned trust root of the publisher, which also names it
-.PP
+.TP
 .B \&\-\-cache <CACHE>
+\&Source cache [default: $CPS_SOURCE_CACHE]
 .TP
 .B \&\-\-catalog <CATALOG>
 \&Select a historical signed catalog by SHA\-256

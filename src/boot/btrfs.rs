@@ -114,15 +114,10 @@ pub(crate) fn is_read_only(root: &Root) -> Result<bool> {
 
 /// Make a read-only environment writable before it is booted.
 pub(crate) fn make_writable(root: &Root) -> Result<()> {
-    let flags = subvolume_flags(root)?;
-    if flags & READ_ONLY == 0 {
+    if !is_read_only(root)? {
         return Ok(());
     }
-    let mut flags = flags & !READ_ONLY;
-    const SET_FLAGS: Opcode = opcode::write::<u64>(0x94, 26);
-    // SAFETY: BTRFS_IOC_SUBVOL_SETFLAGS reads one u64 from the provided buffer.
-    unsafe { ioctl(root.as_file(), Updater::<SET_FLAGS, _>::new(&mut flags)) }
-        .context("making the selected backup environment writable")?;
+    set_read_only(root, false).context("making the selected backup environment writable")?;
     root.sync()
 }
 
@@ -285,7 +280,7 @@ fn snapshot_environment(
         if !from_running {
             image.root.offline_path()?;
             ensure!(
-                read_only(&image.root)?,
+                is_read_only(&image.root)?,
                 "Btrfs staging requires a read-only baseline"
             );
         }
@@ -347,12 +342,13 @@ fn snapshot_environment(
                 )?;
             }
             if plan.is_none() {
-                set_read_only(&snapshot)?;
+                snapshot.sync()?;
+                set_read_only(&snapshot, true).context("making the capture read-only")?;
             }
         }
         let captured = Image::open_query(&scratch.path().join("root"))?;
         ensure!(
-            read_only(&captured.root)? == plan.is_none(),
+            is_read_only(&captured.root)? == plan.is_none(),
             "the snapshot read-only flag differs from the requested mode"
         );
         let captured_settings = captured.settings()?;
@@ -464,17 +460,17 @@ fn subvolume_flags(root: &Root) -> Result<u64> {
     Ok(flags)
 }
 
-fn read_only(root: &Root) -> Result<bool> {
-    Ok(subvolume_flags(root)? & READ_ONLY != 0)
-}
-
-fn set_read_only(root: &Root) -> Result<()> {
-    root.sync()?;
-    let mut flags = subvolume_flags(root)? | READ_ONLY;
+/// Set or clear a subvolume's read-only flag, keeping its other flags.
+fn set_read_only(root: &Root, read_only: bool) -> Result<()> {
+    let flags = subvolume_flags(root)?;
+    let mut flags = if read_only {
+        flags | READ_ONLY
+    } else {
+        flags & !READ_ONLY
+    };
     const SET_FLAGS: Opcode = opcode::write::<u64>(0x94, 26);
     // SAFETY: BTRFS_IOC_SUBVOL_SETFLAGS reads one u64 from the provided buffer.
-    unsafe { ioctl(root.as_file(), Updater::<SET_FLAGS, _>::new(&mut flags)) }
-        .context("making the capture read-only")?;
+    unsafe { ioctl(root.as_file(), Updater::<SET_FLAGS, _>::new(&mut flags)) }?;
     Ok(())
 }
 

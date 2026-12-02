@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{RenameFlags, renameat_with};
 use tempfile::TempDir;
 
 use crate::{
@@ -104,27 +103,30 @@ pub(crate) fn prepare_git_snapshot_ref(
     fs::write(stage.path().join("manifest.kdl"), manifest_text)?;
     fs::write(stage.path().join("build.kdl"), recipe_text)?;
 
-    Root::open(stage.path())?.sync()?;
-    let parent = File::open(destination)?;
-    renameat_with(
-        &parent,
-        stage.path().file_name().context("missing staging name")?,
-        &parent,
-        name,
-        RenameFlags::NOREPLACE,
-    )?;
-    parent.sync_all()?;
+    super::publish_bundle(&stage, &destination, name)?;
     Ok((manifest.id(), commit))
 }
 
+/// A `git` command isolated from the caller's configuration and environment,
+/// so the same commit always yields the same archive. System and global
+/// config could add `filter.*` drivers (`git lfs install` sets one), line-ending
+/// conversion or URL rewrites; repository variables could redirect it.
 pub(crate) fn git() -> Command {
     let mut command = Command::new("git");
     command
         .env("GIT_ALLOW_PROTOCOL", "file:https:ssh")
         .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
     for variable in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXEC_PATH",
+        "GIT_ASKPASS",
+        "GIT_SSL_NO_VERIFY",
         "GIT_DIR",
         "GIT_COMMON_DIR",
         "GIT_WORK_TREE",
@@ -210,6 +212,10 @@ pub(crate) fn archive_commit(
         .args([
             "-c",
             "core.attributesFile=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
             "-c",
             "tar.umask=0002",
             "archive",

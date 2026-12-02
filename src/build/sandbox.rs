@@ -100,8 +100,69 @@ pub(crate) fn filter(terminal: bool, allowed: &BTreeSet<Allowance>) -> Result<Fi
 /// over the image's read-only files, and a read-only mount does not stop
 /// connect() to a UNIX socket, so handlers cannot create a socket that
 /// could address one. Connected stream and sequenced-packet pairs remain.
+///
+/// A live handler also keeps the file ownership capabilities in the initial
+/// user namespace, so it may not create or enter namespaces, where it would
+/// gain every capability, or touch mounts, where it could undo the read-only
+/// view of the image.
 pub(crate) fn trigger_filter() -> Result<File> {
     policy(false, None)
+}
+
+/// Mount and namespace system calls that no trigger handler may make.
+const TRIGGER_SYSCALLS: [&str; 12] = [
+    "mount",
+    "umount2",
+    "mount_setattr",
+    "move_mount",
+    "open_tree",
+    "fsopen",
+    "fsmount",
+    "fsconfig",
+    "fspick",
+    "pivot_root",
+    "setns",
+    "unshare",
+];
+
+/// Flags that make `clone` create a namespace.
+const NAMESPACE_FLAGS: [libc::c_int; 7] = [
+    libc::CLONE_NEWUSER,
+    libc::CLONE_NEWNS,
+    libc::CLONE_NEWPID,
+    libc::CLONE_NEWNET,
+    libc::CLONE_NEWUTS,
+    libc::CLONE_NEWIPC,
+    libc::CLONE_NEWCGROUP,
+];
+
+/// Limit core dumps and file sizes, and close every inherited descriptor
+/// above stderr on exec. For use in `pre_exec`, so it makes only
+/// async-signal-safe system calls.
+pub(crate) fn limit_child(file_bytes: u64) -> io::Result<()> {
+    for (resource, limit) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, file_bytes)] {
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `inherited` is a valid rlimit for the kernel to fill.
+        if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let limit = libc::rlimit {
+            rlim_cur: inherited.rlim_cur.min(limit),
+            rlim_max: inherited.rlim_max.min(limit),
+        };
+        // SAFETY: `limit` is a valid rlimit that only lowers the inherited one.
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: marking descriptors close-on-exec touches no memory.
+    if unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as _) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A build (`Some` allowances) may create UNIX sockets and the families its
@@ -139,6 +200,20 @@ fn policy(terminal: bool, build: Option<&BTreeSet<Allowance>>) -> Result<File> {
             }
         }
     } else {
+        for syscall in TRIGGER_SYSCALLS {
+            rules.add_rule(denied, ScmpSyscall::from_name(syscall)?)?;
+        }
+        let clone = ScmpSyscall::from_name("clone")?;
+        for flag in NAMESPACE_FLAGS {
+            let flag = flag as u64;
+            rules.add_rule_conditional(denied, clone, &[scmp_cmp!($arg0 & flag == flag)])?;
+        }
+        // Seccomp cannot read clone3's flags, which it passes in memory.
+        // ENOSYS makes the C library fall back to clone.
+        rules.add_rule(
+            ScmpAction::Errno(libc::ENOSYS),
+            ScmpSyscall::from_name("clone3")?,
+        )?;
         rules.add_rule(denied, ScmpSyscall::from_name("socket")?)?;
         // A datagram socket from a pair can still send to any address.
         rules.add_rule_conditional(
@@ -346,29 +421,12 @@ pub(super) fn run(
             None
         }
     };
-    // Only async-signal-safe system calls run here.
     let file_bytes = worker.file_bytes;
+    // SAFETY: the closure runs between fork and exec and makes only
+    // async-signal-safe system calls; it allocates nothing.
     unsafe {
         command.pre_exec(move || {
-            for (resource, limit) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, file_bytes)] {
-                let mut inherited = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(resource, &mut inherited) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let limit = libc::rlimit {
-                    rlim_cur: inherited.rlim_cur.min(limit),
-                    rlim_max: inherited.rlim_max.min(limit),
-                };
-                if libc::setrlimit(resource, &limit) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as _) != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            limit_child(file_bytes)?;
             if let Some(file) = &enter {
                 // cgroup.procs treats 0 as the writing process. The fd is close-on-exec.
                 let pid = b"0\n";

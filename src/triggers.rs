@@ -22,6 +22,7 @@ use std::{
     os::{
         fd::{AsFd, AsRawFd},
         unix::{
+            ffi::OsStringExt,
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
             process::CommandExt,
         },
@@ -34,7 +35,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
-    fs::{AtFlags, FileType, statat},
+    fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, openat2, readlinkat, statat},
     io::{Errno, FdFlags, fcntl_setfd},
 };
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,7 @@ use crate::{
         root::{DirSyncs, ReplacementSource, Root},
     },
     model::{Node, digest_reader, validate_path},
-    plan::{Write, boot_sensitive_pattern},
+    plan::{Write, boot_sensitive_pattern, paths::PathConflict},
 };
 
 /// Seconds a handler may run unless its trigger declares a timeout.
@@ -641,11 +642,16 @@ pub(crate) fn check_conflicts(
     for (index, &((package, name), output)) in outputs.iter().enumerate() {
         // Handlers write, and CPS publishes and removes, outputs without
         // following symlinks, so an output's directories must be real.
-        if let Some(link) = linked_ancestor(output, paths) {
-            bail!(
-                "trigger {package}:{name} output {output} lies beneath the symbolic link {link}; \
-                 declare the output at the link's target instead"
-            );
+        if let Some((link, owner)) = linked_ancestor(output, paths) {
+            return Err(PathConflict::between(
+                format!(
+                    "trigger {package}:{name} output {output} lies beneath the symbolic link \
+                     {link}; declare the output at the link's target instead"
+                ),
+                package,
+                owner,
+            )
+            .into());
         }
         let prefix = literal_prefix(output);
         let nested = format!("{prefix}/");
@@ -659,35 +665,50 @@ pub(crate) fn check_conflicts(
                     std::ops::Bound::Excluded(end.as_str()),
                 )));
         for (path, managed) in candidates {
-            ensure!(
-                !covers(output, path),
-                "path conflict for {path} between {} and trigger {package}:{name}, which generates {output}",
-                managed
-                    .owners
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            if covers(output, path) {
+                let owners = managed.owners.iter().cloned().collect::<Vec<_>>();
+                return Err(PathConflict::between(
+                    format!(
+                        "path conflict for {path} between {} and trigger {package}:{name}, \
+                         which generates {output}",
+                        owners.join(", ")
+                    ),
+                    owners.first().map_or(package, String::as_str),
+                    package,
+                )
+                .into());
+            }
         }
         for &((other_package, other_name), other) in &outputs[index + 1..] {
-            ensure!(
-                (package, name) == (other_package, other_name) || !intersects(output, other),
-                "triggers {package}:{name} and {other_package}:{other_name} both generate paths matching {output} and {other}"
-            );
+            if (package, name) != (other_package, other_name) && intersects(output, other) {
+                return Err(PathConflict::between(
+                    format!(
+                        "triggers {package}:{name} and {other_package}:{other_name} both \
+                         generate paths matching {output} and {other}"
+                    ),
+                    package,
+                    other_package,
+                )
+                .into());
+            }
         }
     }
     Ok(())
 }
 
-/// A managed symlink among the literal directories that hold an output.
-fn linked_ancestor<'a>(output: &str, paths: &'a BTreeMap<String, Managed>) -> Option<&'a str> {
+/// A managed symlink among the literal directories that hold an output, and
+/// one of its owners.
+fn linked_ancestor<'a>(
+    output: &str,
+    paths: &'a BTreeMap<String, Managed>,
+) -> Option<(&'a str, &'a str)> {
     let parts: Vec<_> = output.split('/').collect();
     (1..parts.len())
         .take_while(|&end| !wildcard(parts[end - 1]))
         .find_map(|end| {
             let (path, managed) = paths.get_key_value(parts[..end].join("/").as_str())?;
-            matches!(managed.node, Node::Symlink { .. }).then_some(path.as_str())
+            let owner = managed.owners.iter().next()?;
+            matches!(managed.node, Node::Symlink { .. }).then_some((path.as_str(), owner.as_str()))
         })
 }
 
@@ -1030,7 +1051,7 @@ pub(crate) fn run(
                 Ok(Layer { base, upper, work })
             })
             .collect::<Result<Vec<_>>>()?;
-        execute(path, &layers, trigger, handler, &label)?;
+        execute(root, path, &layers, trigger, handler, &label)?;
         let others: Vec<&str> = active(&next.installed, &next.paths)
             .iter()
             .filter(|&(&key, _)| key != planned.key())
@@ -1097,7 +1118,26 @@ fn remove_scratch(scratch: &Path) -> Result<()> {
     fs::remove_dir_all(scratch).context("removing trigger scratch directory")
 }
 
+/// Open `path` beneath `directory` without following symlinks, as a
+/// descriptor that bwrap binds or mounts. bwrap never resolves the image
+/// path again, so the image cannot be swapped after its checks.
+fn sandbox_source(directory: impl AsFd, path: &str) -> Result<std::os::fd::OwnedFd> {
+    Ok(openat2(
+        directory,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?)
+}
+
+/// The path through which bwrap reaches a descriptor it inherited.
+fn inherited(fd: &std::os::fd::OwnedFd) -> String {
+    format!("/proc/self/fd/{}", fd.as_raw_fd())
+}
+
 fn execute(
+    root: &Root,
     path: &Path,
     layers: &[Layer],
     trigger: &Trigger,
@@ -1141,7 +1181,9 @@ fn execute(
             "0",
         ]);
     }
-    let mut entries = fs::read_dir(path)?
+    // Descriptors bwrap inherits for its binds and overlays.
+    let mut sources = Vec::new();
+    let mut entries = fs::read_dir(Root::fd_path(root.as_file()))?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
     entries.sort();
@@ -1152,30 +1194,50 @@ fn execute(
         if HIDDEN.contains(&text) {
             continue;
         }
-        let source = path.join(&name);
-        let destination = Path::new("/").join(&name);
-        let metadata = fs::symlink_metadata(&source)?;
-        if metadata.file_type().is_symlink() {
-            command
-                .arg("--symlink")
-                .arg(fs::read_link(&source)?)
-                .arg(destination);
-        } else if metadata.is_dir() || metadata.is_file() {
-            command.arg("--ro-bind").arg(source).arg(destination);
+        let destination = format!("/{text}");
+        let source = sandbox_source(root.as_file(), text)?;
+        match rustix::fs::fstat(&source).map(|info| FileType::from_raw_mode(info.st_mode))? {
+            FileType::Symlink => {
+                let target = readlinkat(root.as_file(), text, Vec::new())?;
+                command
+                    .arg("--symlink")
+                    .arg(std::ffi::OsString::from_vec(target.into_bytes()))
+                    .arg(destination);
+            }
+            FileType::Directory | FileType::RegularFile => {
+                command
+                    .arg("--ro-bind-fd")
+                    .arg(source.as_raw_fd().to_string())
+                    .arg(destination);
+                sources.push(source);
+            }
+            _ => {}
         }
     }
-    if path.join(STATE_DIRECTORY).is_dir() {
+    if root.exists(STATE_DIRECTORY)? {
         let hidden = format!("/{STATE_DIRECTORY}");
         command.args(["--tmpfs", &hidden, "--remount-ro", &hidden]);
     }
     for layer in layers {
+        let base = sandbox_source(root.as_file(), &layer.base)?;
+        let scratch = |directory: &Path| -> Result<_> {
+            let relative = directory
+                .strip_prefix(path)
+                .ok()
+                .and_then(Path::to_str)
+                .context("trigger scratch lies outside the image")?;
+            sandbox_source(root.as_file(), relative)
+        };
+        let upper = scratch(&layer.upper)?;
+        let work = scratch(&layer.work)?;
         command
             .arg("--overlay-src")
-            .arg(path.join(&layer.base))
+            .arg(inherited(&base))
             .arg("--overlay")
-            .arg(&layer.upper)
-            .arg(&layer.work)
+            .arg(inherited(&upper))
+            .arg(inherited(&work))
             .arg(format!("/{}", layer.base));
+        sources.extend([base, upper, work]);
     }
     command.args([
         "--proc",
@@ -1215,29 +1277,15 @@ fn execute(
         .args(&trigger.args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(io::stderr().as_fd().try_clone_to_owned()?));
-    // Only async-signal-safe system calls run here.
+    // SAFETY: the closure runs between fork and exec and makes only
+    // async-signal-safe system calls; it allocates nothing.
     unsafe {
         command.pre_exec(move || {
-            for (resource, limit) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, FILE_LIMIT)] {
-                let mut inherited = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(resource, &mut inherited) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let limit = libc::rlimit {
-                    rlim_cur: inherited.rlim_cur.min(limit),
-                    rlim_max: inherited.rlim_max.min(limit),
-                };
-                if libc::setrlimit(resource, &limit) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            if libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as _) != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            crate::build::sandbox::limit_child(FILE_LIMIT)?;
             fcntl_setfd(&filter, FdFlags::empty())?;
+            for source in &sources {
+                fcntl_setfd(source, FdFlags::empty())?;
+            }
             Ok(())
         });
     }
@@ -1421,7 +1469,7 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                     remove_tree(root, path, &mut syncs)?;
                 }
                 match root.inspect(path)? {
-                    None => root.replace(path, node, None, staging, true, &mut syncs)?,
+                    None => root.replace(path, node, None, staging, None, &mut syncs)?,
                     Some(current) if current == *node => {}
                     Some(_) => root.set_directory_metadata(&root.dir(path)?, node)?,
                 }
@@ -1447,12 +1495,11 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                     group: group.clone(),
                     capabilities: None,
                 };
-                root.replace(
+                root.overwrite(
                     path,
                     &node,
                     Some(ReplacementSource::Staged(File::open(source)?)),
                     staging,
-                    false,
                     &mut syncs,
                 )?;
             }
@@ -1460,7 +1507,7 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                 if kind(root, path)? == Some(FileType::Directory) {
                     remove_tree(root, path, &mut syncs)?;
                 }
-                root.replace(path, node, None, staging, false, &mut syncs)?;
+                root.overwrite(path, node, None, staging, &mut syncs)?;
             }
         }
     }
@@ -1555,13 +1602,9 @@ mod tests {
     }
 
     #[test]
-    fn handlers_cannot_create_sockets_that_reach_other_services() -> Result<()> {
+    fn handlers_cannot_reach_other_services_create_namespaces_or_mount() -> Result<()> {
         let python = Path::new("/usr/bin/python3");
-        let usable = python.is_file()
-            && Command::new(BWRAP)
-                .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
-                .output()
-                .is_ok_and(|output| output.status.success());
+        let usable = python.is_file() && crate::tests::triggers::sandbox_available();
         if !usable {
             eprintln!(
                 "Skipping: this test needs a working {BWRAP} and {}",
@@ -1585,6 +1628,14 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
     left, right = socket.socketpair(socket.AF_UNIX, kind)
     left.send(b'x')
     assert right.recv(1) == b'x'
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.unshare(0x10000000) == -1 and ctypes.get_errno() == 1
+assert libc.mount(b'none', b'/tmp', b'tmpfs', 0, None) == -1 and ctypes.get_errno() == 1
+child = os.fork()
+if child == 0:
+    os._exit(0)
+assert os.waitpid(child, 0)[1] == 0
 ";
         let filter = crate::build::sandbox::trigger_filter()?;
         let mut command = Command::new(BWRAP);
@@ -1594,6 +1645,7 @@ for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
             .arg("--")
             .arg(python)
             .args(["-I", "-c", script]);
+        // SAFETY: the closure only clears close-on-exec between fork and exec.
         unsafe {
             command.pre_exec(move || {
                 fcntl_setfd(&filter, FdFlags::empty())?;

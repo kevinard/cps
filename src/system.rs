@@ -27,9 +27,9 @@ use crate::{
         with_running_environment,
     },
     fetch_plan,
-    git_install::{GitBuild, GitSource, GitStore},
+    git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
     image::Image,
-    image::publishers::register_git_publisher,
+    image::publishers::{PublisherTarget, register_git_publisher},
     image::root::Root,
     kdl_format::{BtrfsConfig, ImageDefinition, read_image_definition},
     list_boot_environments,
@@ -56,6 +56,8 @@ pub(crate) const FINALIZE_FLAG: &str = "/run/cps/finalize-trial";
 const HANDOVER_REQUEST: &str = "/run/cps/staged-handover";
 const ROOT: &str = "/";
 const GIT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.kdl";
+/// The pins `toolchain "default"` stands for with the packaged configuration.
+const GIT_DEFAULT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.default.kdl";
 
 pub(crate) struct System {
     config: PathBuf,
@@ -63,6 +65,42 @@ pub(crate) struct System {
     plan_options: PlanOptions,
     base_only: bool,
     live_only: bool,
+}
+
+/// A Git commit built and ready to install.
+pub(crate) struct GitInstall {
+    /// The package ID of the build.
+    pub(crate) package: String,
+    /// The publisher this install registered. Remove it again if the install
+    /// does not go ahead.
+    pub(crate) added_publisher: Option<String>,
+}
+
+/// The running system as the target of a publisher edit. The environments
+/// lock keeps transactions and boot changes out while the edit runs.
+pub(crate) struct RunningImage<'a> {
+    system: &'a System,
+    _held: &'a EnvironmentsLock,
+}
+
+impl PublisherTarget for RunningImage<'_> {
+    fn root(&self) -> &Path {
+        Path::new(ROOT)
+    }
+
+    fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()> {
+        let boot = self.system.boot();
+        with_running_environment(
+            &boot.volume,
+            &boot.esp,
+            boot.activation.root_partuuid.as_deref(),
+            |root, id, revision| {
+                let mut image = Image::open_for_live_apply(root, id, revision)?;
+                image.require_clean()?;
+                edit(&mut image, true)
+            },
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -271,7 +309,7 @@ impl Change {
 /// change boot environments take it, so a caller cannot forget the lock and
 /// no method takes it a second time.
 pub(crate) struct EnvironmentsLock {
-    _file: File,
+    _file: crate::lock_order::Held,
 }
 
 impl System {
@@ -358,7 +396,9 @@ impl System {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(EnvironmentsLock { _file: lock })
+        Ok(EnvironmentsLock {
+            _file: crate::lock_order::Held::new(crate::lock_order::Level::Environments, lock),
+        })
     }
 
     /// Prune a system cache while retaining payloads for its registered boot roots
@@ -445,26 +485,47 @@ impl System {
             .join(publisher))
     }
 
-    fn git_toolchain(&self) -> Result<&Path> {
-        if let Some(config) = &self.definition.git_toolchain_config {
-            return Ok(config);
-        }
-        let config = Path::new(GIT_TOOLCHAIN);
-        ensure!(
-            config.is_file(),
-            "install system/git-build or set git-toolchain-config in the system image configuration"
-        );
-        Ok(config)
+    fn git_build(&self) -> Result<GitBuildConfig<'_>> {
+        let definition = &self.definition;
+        let (toolchain, default_toolchain) = match &definition.git_toolchain_config {
+            Some(config) => (
+                config.as_path(),
+                definition.git_default_toolchain.as_deref(),
+            ),
+            None => {
+                let config = Path::new(GIT_TOOLCHAIN);
+                ensure!(
+                    config.is_file(),
+                    "install system/git-build or set git-toolchain-config in the system image \
+                     configuration"
+                );
+                (config, Some(Path::new(GIT_DEFAULT_TOOLCHAIN)))
+            }
+        };
+        Ok(GitBuildConfig {
+            toolchain,
+            default_toolchain,
+            worker: definition.git_worker_config.as_deref(),
+        })
     }
 
-    /// Prepare an explicitly selected Git commit and return its local package ID.
+    /// The running system as the target of a publisher edit.
+    pub(crate) fn running<'a>(&'a self, held: &'a EnvironmentsLock) -> RunningImage<'a> {
+        RunningImage {
+            system: self,
+            _held: held,
+        }
+    }
+
+    /// Build an explicitly selected Git commit and register its publisher.
+    /// Returns `None` when `approve` declines the build.
     pub(crate) fn prepare_git_install(
         &self,
         url: &str,
         reference: GitSnapshotRef<'_>,
         signatures: Option<GitSignatures>,
         approve: impl FnOnce(&GitChange) -> Result<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<GitInstall>> {
         self.check_running()?;
         let source = GitSource::new(url, reference, signatures)?;
         let build =
@@ -480,25 +541,32 @@ impl System {
         if !approve(&build.change)? {
             return Ok(None);
         }
-        let toolchain = self.git_toolchain()?;
+        let config = self.git_build()?;
         let store = GitStore::open(self.publisher_cache(&source.publisher())?)?;
-        let package = build.publish(&source, &store, toolchain)?;
+        let package = build.publish(&source, &store, &config)?;
+        let publisher = source.publisher();
         let boot = self.boot();
-        with_running_environment(
+        let added = with_running_environment(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
             |root, id, revision| {
+                let mut image = Image::open_for_live_apply(root, id, revision)?;
+                let added = image.publishers()?.get(&publisher).is_none();
                 register_git_publisher(
-                    &mut Image::open_for_live_apply(root, id, revision)?,
+                    &mut image,
                     source,
                     &store.repo(),
                     &store.trust_root(),
                     true,
-                )
+                )?;
+                Ok(added)
             },
         )?;
-        Ok(Some(package))
+        Ok(Some(GitInstall {
+            package,
+            added_publisher: added.then_some(publisher),
+        }))
     }
 
     /// Check opted-in Git sources and build the exact commits approved for this upgrade.
@@ -544,7 +612,7 @@ impl System {
                         )?)? == crate::repo::trust_root_genesis(&publisher.key)?,
                     "Git publisher cache or signing key changed for {name}"
                 );
-                updates.push(build.publish(source, &store, self.git_toolchain()?)?);
+                updates.push(build.publish(source, &store, &self.git_build()?)?);
             }
         }
         Ok(updates)
@@ -1399,13 +1467,7 @@ impl System {
 
     fn refresh_for_request(&self, request: &Request, refresh: bool) -> Result<BTreeSet<String>> {
         let upgrade = matches!(request, Request::Update);
-        let installs = matches!(
-            request,
-            Request::Install { .. }
-                | Request::InstallBuildDeps { .. }
-                | Request::ExactInstall { .. }
-        );
-        if refresh && (upgrade || installs) {
+        if refresh && request.refreshes_catalogs() {
             self.refresh_configured_mirrors(upgrade)?;
         }
         if upgrade && (refresh || self.base_only) {

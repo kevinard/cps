@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_lc_rs::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -132,6 +132,41 @@ fn local_facets(root: &Path) -> Result<BTreeMap<String, bool>> {
 
 fn dependency(kind: &str, name: &str, version: &str) -> String {
     format!("    {kind} {name:?} version=\"={version}\"\n")
+}
+
+#[test]
+fn read_only_opens_recover_a_commit_interrupted_by_a_crash() -> Result<()> {
+    let f = Fixture::new()?;
+    f.create()?;
+    let state = crate::image::STATE_DIRECTORY;
+    let crashed = f._dir.path().join("crashed");
+    {
+        // Spill a transaction's pages into the database file, then copy the
+        // image while the transaction is open: the copy looks like a crash
+        // during a commit.
+        let db = rusqlite::Connection::open(f.root.join(state).join("state.sqlite"))?;
+        db.pragma_update(None, "cache_size", 1)?;
+        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE filler(data BLOB);")?;
+        for _ in 0..64 {
+            db.execute("INSERT INTO filler VALUES (zeroblob(8192))", [])?;
+        }
+        let copied = Command::new("cp")
+            .arg("-a")
+            .arg(&f.root)
+            .arg(&crashed)
+            .status()?;
+        assert!(copied.success());
+        db.execute_batch("ROLLBACK")?;
+    }
+    let journal = crashed.join(state).join("state.sqlite-journal");
+    assert!(
+        fs::metadata(&journal)?.len() > 0,
+        "the copy has a hot journal"
+    );
+    let image = crate::image::Image::open_query(&crashed)?;
+    image.state()?;
+    assert!(fs::metadata(&journal).map_or(true, |journal| journal.len() == 0));
+    Ok(())
 }
 
 #[test]
@@ -2510,6 +2545,40 @@ fn conditional_dependency_tracks_the_selected_runtime_version() -> Result<()> {
     Ok(())
 }
 
+/// The stored objects of `kind` in a repository with two published
+/// packages, one depending on the other.
+fn published_objects(kind: &str) -> Result<Vec<Vec<u8>>> {
+    let f = Fixture::new()?;
+    f.package(
+        "library/libdisplay",
+        "1.0.0-0",
+        f.file(LIBRARY, "ABI 1", "0644", "")?,
+    )?;
+    f.package(
+        "desktop/compositor",
+        "1.0.0-0",
+        dependency("require", "library/libdisplay", "1.0.0-0")
+            + &f.file(COMPOSITOR, "installed", "0755", "")?,
+    )?;
+    let mut paths: Vec<_> = fs::read_dir(f.repo.join(kind))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<std::io::Result<_>>()?;
+    paths.sort();
+    paths.iter().map(|object| Ok(fs::read(object)?)).collect()
+}
+
+#[test]
+fn catalog_fuzz_seeds_decode() -> Result<()> {
+    use crate::{repo, test_support::fuzz_seeds};
+
+    fuzz_seeds("catalog_root", repo::fuzz_catalog_root, 300, || {
+        published_objects("catalogs")
+    })?;
+    fuzz_seeds("catalog_shard", repo::fuzz_catalog_shard, 300, || {
+        published_objects(repo::SHARD_OBJECTS)
+    })
+}
+
 #[test]
 fn queries_signed_catalog_and_committed_installs_independently() -> Result<()> {
     use crate::query::{Scope, Status, list_packages, package_manifest};
@@ -3460,13 +3529,6 @@ fn rejects_development_journals_and_verifies_completed_transactions() -> Result<
 
 #[test]
 fn install_upgrade_and_resume_offline() -> Result<()> {
-    if let (Some(root), Some(saved)) = (
-        std::env::var_os("CPS_TEST_IMAGE"),
-        std::env::var_os("CPS_TEST_PLAN"),
-    ) {
-        return interrupt_apply_worker(Path::new(&root), Path::new(&saved));
-    }
-
     let f = Fixture::new()?;
     f.package(
         "library/libdisplay",
@@ -3540,7 +3602,7 @@ fn install_upgrade_and_resume_offline() -> Result<()> {
 
     let upgrade = plan(&f.root, Request::Update)?;
     let summary = upgrade.summary();
-    assert!(summary.contains("Update desktop/plugin 1.0.0-0 -> 2.0.0-0"));
+    assert!(summary.contains("Update desktop/plugin 1.0.0-0 → 2.0.0-0"));
     assert!(summary.contains(&format!("Transfer {CONFIG}")));
     assert!(summary.contains(&format!("Preserve local config {CONFIG}")));
     assert_eq!(fs::read_to_string(f.root.join(COMPOSITOR))?, "compositor 1");
@@ -3693,12 +3755,13 @@ fn reconciles_preserved_config_metadata_atomically() -> Result<()> {
     assert_ne!(fs::metadata(&config)?.ino(), fs::metadata(&alias)?.ino());
     assert_eq!(mode(&alias)?, 0o644);
     assert_eq!(fs::read_to_string(&alias)?, LOCAL);
-    assert!(
-        !f.root
-            .join("usr/lib/sysimage/cps/stage")
-            .join(digest(LOCAL.as_bytes()))
-            .exists()
-    );
+    // The replaced inode stays staged under its digest until the commit, so
+    // an abort can restore the local configuration.
+    let retained = f
+        .root
+        .join("usr/lib/sysimage/cps/stage")
+        .join(digest(LOCAL.as_bytes()));
+    assert_eq!(fs::read_to_string(&retained)?, LOCAL);
 
     fs::rename(&f.repo, f.repo.with_extension("offline"))?;
     assert_eq!(apply(&f.root, &upgrade)?, 2);
@@ -4168,12 +4231,7 @@ fn interrupt_apply_at(root: &Path, saved: &Path, plan: &Plan, path: &str) -> Res
 /// `CPS_TEST_NO_EXCHANGE` makes transitions use the fallback without
 /// RENAME_EXCHANGE.
 fn interrupt_worker(root: &Path, saved: &Path, env: &[(&str, &str)]) -> Result<()> {
-    let worker = Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "tests::install_upgrade_and_resume_offline",
-            "--nocapture",
-        ])
+    let worker = crash_worker_command()?
         .env("CPS_TEST_IMAGE", root)
         .env("CPS_TEST_PLAN", saved)
         .envs(env.iter().copied())
@@ -4185,6 +4243,24 @@ fn interrupt_worker(root: &Path, saved: &Path, env: &[(&str, &str)]) -> Result<(
         String::from_utf8_lossy(&worker.stderr)
     );
     Ok(())
+}
+
+/// The test binary running only [`crash_worker`].
+pub(crate) fn crash_worker_command() -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["--exact", "tests::crash_worker", "--ignored", "--nocapture"]);
+    Ok(command)
+}
+
+/// The worker process of the crash tests, which run it through
+/// [`crash_worker_command`] with the image in `CPS_TEST_IMAGE` and the saved
+/// plan in `CPS_TEST_PLAN`. It is ignored, so a normal test run skips it.
+#[test]
+#[ignore = "crash tests run it in a worker process"]
+fn crash_worker() -> Result<()> {
+    let root = std::env::var_os("CPS_TEST_IMAGE").context("CPS_TEST_IMAGE is not set")?;
+    let saved = std::env::var_os("CPS_TEST_PLAN").context("CPS_TEST_PLAN is not set")?;
+    interrupt_apply_worker(Path::new(&root), Path::new(&saved))
 }
 
 fn interrupt_apply_worker(root: &Path, saved: &Path) -> Result<()> {
@@ -4643,7 +4719,7 @@ mod freezes;
 mod live_only;
 mod modes;
 mod records;
-mod triggers;
+pub(crate) mod triggers;
 
 #[test]
 fn compares_independent_committed_roots_without_the_repository() -> Result<()> {

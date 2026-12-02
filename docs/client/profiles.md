@@ -96,7 +96,7 @@ with a protected file.
 
 On a Btrfs host, CPS refreshes URL-added publishers independently and combines
 signed companion pins with each local publisher's verified catalog during
-profile updates. For manually managed mirrors, run `repo sync --image /` to
+profile updates. For manually managed mirrors, run `repo sync --root /` to
 verify new catalogs against the installed system.
 
 ## Facet rules on profile images

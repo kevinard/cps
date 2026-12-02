@@ -411,9 +411,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             "use separate source and replica directories"
         );
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
 
     let served_timestamp = read_optional(&web.join("metadata/timestamp.json"), TIMESTAMP_LIMIT)?;
     let served_version = served_timestamp.as_ref().and_then(|bytes| {

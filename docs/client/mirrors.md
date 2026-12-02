@@ -48,7 +48,7 @@ untouched.
 | `--url URL` | Base URL serving `metadata/` and `targets/` (or pass `--metadata` and `--targets` separately). |
 | `--fallback-url URL` | Up to four extra base URLs tried in order (`repo sync` ignores mirror lists). |
 | `--index-only` | Download catalogs, manifests, and build evidence only; fetch payloads on demand. |
-| `--image PATH` | Check the candidate catalog against an existing image before advancing the cache checkpoint. |
+| `--root IMAGE` | Check the candidate catalog against an existing image before advancing the cache checkpoint. |
 | `--require-catalog SHA256` | Require the mirror's verified catalog to match this exact digest. |
 
 See [cps-repo(1)](../reference/man/cps-repo.1) for all sync options.
@@ -66,7 +66,7 @@ Tune limits on slow links with environment variables:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CPS_TRANSFER_DEADLINE_SECONDS` | `14400` (4 hours) | Overall deadline for one sync or fetch (`1` s to `7` days). |
+| `CPS_TRANSFER_DEADLINE_SECONDS` | `14400` (4 hours) | Overall deadline for one sync, fetch, or `cps source fetch` (`1` s to `7` days). |
 | `CPS_TRANSFER_MIN_BYTES_PER_SECOND` | `4096` | Minimum average throughput per download (`0` disables). |
 
 ## Catalog checkpoints and archived signatures
@@ -117,12 +117,12 @@ release. Give each profile its own primary cache and always update it with
 profile.
 
 Add `--profile-payloads` to pre-fetch only the payloads selected by the signed
-composition (skipping disabled facets like `debug.symbols`), and `--image PATH`
+composition (skipping disabled facets like `debug.symbols`), and `--root IMAGE`
 to validate the candidate release against an installed image before advancing
 checkpoints:
 
 ```sh
-cps repo sync-profile --config image.kdl --profile-payloads --image image
+cps repo sync-profile --config image.kdl --profile-payloads --root image
 ```
 
 ## Fetch payloads for an index-only cache
@@ -183,17 +183,17 @@ cache.
 
 ```sh
 cps repo prune-cache -n --repo /var/lib/cps/canopa \
-    --trust-root canopa.trust.json --keep-image current-root \
-    --keep-image fallback-root --keep-plan upgrade.json
+    --trust-root canopa.trust.json --keep-root current-root \
+    --keep-root fallback-root --keep-plan upgrade.json
 ```
 
 `prune-cache` always preserves payloads for the current catalog, retained
 catalogs, and visible profile companion pins. Pass protection flags for extra
 state (see [cps-repo(1)](../reference/man/cps-repo.1)):
 
-- `--system-config /etc/cps/image.kdl` — protects every registered Btrfs root
+- `--config /etc/cps/image.kdl` — protects every registered Btrfs root
   using this cache and locks boot entries while pruning.
-- `--keep-image PATH` (repeatable) — keeps payloads needed for offline repair
+- `--keep-root IMAGE` (repeatable) — keeps payloads needed for offline repair
   (include fallback roots too).
 - `--keep-plan PATH` / `--keep-catalog SHA256` / `--keep-lock FILE` — keeps
   payloads required by saved plans, historical catalogs, or image locks.

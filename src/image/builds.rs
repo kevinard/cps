@@ -77,12 +77,12 @@ pub(super) fn save_audit(
             && previous_hash != hash
         {
             previous
-                .check_successor(&catalog, &previous_hash)
+                .check_successor(&catalog)
                 .context("checking build admission catalog succession")?;
         }
         if let Some(point) = point {
             catalogs::read_checkpoint(tx, publisher, point)?
-                .check_successor(&catalog, &point.catalog)
+                .check_successor(&catalog)
                 .context("checking build admission against the applied catalog")?;
         }
         tx.execute_batch(

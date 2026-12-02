@@ -14,12 +14,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::Permissions,
     io::Read,
+    os::unix::fs::PermissionsExt,
 };
 
 use anyhow::{Context, Result, ensure};
-use object::{Object, ObjectSection, elf};
+use object::{
+    Object, ObjectSection, ReadCache, ReadCacheOps, ReadRef, elf, read::archive::ArchiveFile,
+};
 
 use crate::{
     image::root::Root,
@@ -54,11 +57,11 @@ fn machine(arch: &str) -> Option<u16> {
     }
 }
 
-fn native_elf<'a>(bytes: &'a [u8], arch: &str) -> Option<(object::File<'a>, u16)> {
-    if !bytes.starts_with(b"\x7fELF") {
+fn native_elf<'a, R: ReadRef<'a>>(data: R, arch: &str) -> Option<(object::File<'a, R>, u16)> {
+    if data.read_bytes_at(0, 4).ok()? != b"\x7fELF" {
         return None;
     }
-    let file = object::File::parse(bytes).ok()?;
+    let file = object::File::parse(data).ok()?;
     let header_type = match &file {
         object::File::Elf64(file) => file.elf_header().e_type.get(file.endian()),
         object::File::Elf32(file) => file.elf_header().e_type.get(file.endian()),
@@ -72,7 +75,7 @@ fn native_elf<'a>(bytes: &'a [u8], arch: &str) -> Option<(object::File<'a>, u16)
     (Some(machine_type) == machine(arch)).then_some((file, header_type))
 }
 
-fn has_debug(file: &object::File<'_>) -> bool {
+fn has_debug<'a, R: ReadRef<'a>>(file: &object::File<'a, R>) -> bool {
     file.sections().any(|section| {
         section.name().is_ok_and(|name| {
             name.starts_with(".debug_")
@@ -84,15 +87,22 @@ fn has_debug(file: &object::File<'_>) -> bool {
 }
 
 /// Choose a split strategy without mistaking required linker symbols for debug data.
-fn inspect(bytes: &[u8], arch: &str, path: &str) -> Result<Option<Symbols>> {
-    if bytes.starts_with(b"!<arch>\n") {
-        let archive = object::read::archive::ArchiveFile::parse(bytes)
-            .with_context(|| format!("reading static archive {path}"))?;
+/// `data` reads only the headers and section names, never whole sections, so
+/// a multi-gigabyte archive does not have to fit in memory.
+fn inspect<R: ReadCacheOps>(
+    data: &ReadCache<R>,
+    arch: &str,
+    path: &str,
+) -> Result<Option<Symbols>> {
+    let size = data.len().ok().context("reading the object size")?;
+    if data.read_bytes_at(0, 8).ok() == Some(b"!<arch>\n".as_slice()) {
+        let archive =
+            ArchiveFile::parse(data).with_context(|| format!("reading static archive {path}"))?;
         let mut debug = false;
         for member in archive.members() {
             let member = member.with_context(|| format!("reading archive member in {path}"))?;
-            let bytes = member.data(bytes)?;
-            let Some((file, elf::ET_REL)) = native_elf(bytes, arch) else {
+            let (offset, length) = member.file_range();
+            let Some((file, elf::ET_REL)) = native_elf(data.range(offset, length), arch) else {
                 // Do not rewrite mixed-format or foreign archives (including bitcode).
                 return Ok(None);
             };
@@ -100,11 +110,14 @@ fn inspect(bytes: &[u8], arch: &str, path: &str) -> Result<Option<Symbols>> {
         }
         return Ok(debug.then_some(Symbols::Linkable));
     }
-    if bytes.ends_with(MODULE_SIGNATURE) {
+    let signature = MODULE_SIGNATURE.len() as u64;
+    if size >= signature
+        && data.read_bytes_at(size - signature, signature).ok() == Some(MODULE_SIGNATURE)
+    {
         // Any rewrite, even of debug sections, invalidates an appended signature.
         return Ok(None);
     }
-    let Some((file, header_type)) = native_elf(bytes, arch) else {
+    let Some((file, header_type)) = native_elf(data, arch) else {
         return Ok(None);
     };
     if header_type == elf::ET_REL {
@@ -156,14 +169,13 @@ pub(crate) fn plan(
                 continue;
             }
             // Read only the magic number of files that cannot be ELF objects or archives.
-            let mut file = root.file(path)?;
-            let mut bytes = Vec::new();
-            file.by_ref().take(8).read_to_end(&mut bytes)?;
-            if !bytes.starts_with(b"\x7fELF") && bytes != b"!<arch>\n" {
+            let file = root.file(path)?;
+            let mut magic = Vec::new();
+            (&file).take(8).read_to_end(&mut magic)?;
+            if !magic.starts_with(b"\x7fELF") && magic != b"!<arch>\n" {
                 continue;
             }
-            file.read_to_end(&mut bytes)?;
-            let Some(symbols) = inspect(&bytes, arch, path)? else {
+            let Some(symbols) = inspect(&ReadCache::new(&file), arch, path)? else {
                 continue;
             };
             let linkable = symbols == Symbols::Linkable;
@@ -252,26 +264,39 @@ pub(crate) fn script(splits: &[Split]) -> String {
     script
 }
 
-/// Turn temporary linkable copies into debug deltas and fix debug file modes.
-pub(crate) fn finish(output: &std::path::Path, splits: &[Split]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// Turn temporary linkable copies into debug deltas and fix debug file
+/// modes. Every path resolves beneath the output root without following
+/// symlinks, so a symlink the build created cannot redirect these writes.
+pub(crate) fn finish(root: &Root, splits: &[Split]) -> Result<()> {
     for split in splits {
         let Some(debug) = &split.debug else { continue };
-        let path = output.join(debug);
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("objcopy did not create {debug}"))?;
-        ensure!(metadata.is_file(), "{debug} is not a regular file");
+        let mut file = root
+            .file(debug)
+            .with_context(|| format!("objcopy did not create {debug} as a regular file"))?;
         if split.linkable {
-            crate::debug::create_delta(&output.join(&split.path), &path)?;
+            let (parent, name) = debug.rsplit_once('/').context("debug file has no parent")?;
+            file = crate::debug::create_delta(
+                &root.file(&split.path)?,
+                &file,
+                &root.dir(parent)?,
+                name,
+            )
+            .with_context(|| format!("splitting debug information for {}", split.path))?;
         }
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        file.set_permissions(Permissions::from_mode(0o644))?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn inspect(bytes: &[u8], arch: &str, path: &str) -> Result<Option<Symbols>> {
+        super::inspect(&ReadCache::new(Cursor::new(bytes)), arch, path)
+    }
 
     #[test]
     fn strip_script_quotes_paths_and_creates_build_id_directories() {
@@ -299,7 +324,7 @@ mod tests {
     fn only_native_unstripped_objects_with_build_ids_are_split() -> Result<()> {
         assert_eq!(inspect(b"#!/bin/sh\n", "x86_64", "script")?, None);
         assert_eq!(inspect(b"\x7fELF garbage", "x86_64", "broken")?, None);
-        let own = fs::read(std::env::current_exe()?)?;
+        let own = std::fs::read(std::env::current_exe()?)?;
         let arch = std::env::consts::ARCH;
         let file = object::File::parse(own.as_slice())?;
         let has_symbols = file
@@ -367,7 +392,7 @@ mod tests {
         let mut signed = module.clone();
         signed.extend_from_slice(&[0; 12]);
         signed.extend_from_slice(MODULE_SIGNATURE);
-        assert!(native_elf(&signed, arch).is_some());
+        assert!(native_elf(signed.as_slice(), arch).is_some());
         assert_eq!(inspect(&signed, arch, "signed.ko")?, None);
 
         let mut archive = b"!<arch>\n".to_vec();

@@ -10,8 +10,10 @@ use crate::{
     model::{Node, Ownership, Resolved, Selection},
 };
 
+/// Two packages that cannot be installed together because of one path. The
+/// resolver rules out that pairing and searches on.
 #[derive(Debug)]
-pub(super) struct PathConflict {
+pub(crate) struct PathConflict {
     message: String,
     pub owners: [String; 2],
     /// Package patterns of the rules applied with dependencies that could
@@ -32,7 +34,7 @@ impl PathConflict {
         Self::between(message, first, second)
     }
 
-    fn between(message: String, first: &str, second: &str) -> Self {
+    pub(crate) fn between(message: String, first: &str, second: &str) -> Self {
         Self {
             message,
             owners: [first.to_owned(), second.to_owned()],

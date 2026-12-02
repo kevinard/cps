@@ -58,7 +58,7 @@ jobs:
           '
       - name: Build and test
         run: |
-          ci/run.sh --network none \
+          ci/run.sh --network none --env CPS_TEST_REQUIRE_SANDBOX=1 \
               --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
               --security-opt systempaths=unconfined -- bash -euc '
             cargo test --frozen --all-targets

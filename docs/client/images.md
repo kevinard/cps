@@ -43,7 +43,9 @@ Each command plans from cached catalogs, previews every package change,
 trigger, and path transition, and asks for confirmation before fetching or
 writing anything (`-y` confirms automatically; `-n` previews only). For
 `upgrade` to have changes to select, publish a newer version or
-[sync your mirror](mirrors.md) first.
+[sync your mirror](mirrors.md) first. `upgrade --root` prints how long ago
+each mirror cache was refreshed, so a stale cache does not look like an
+up-to-date image.
 
 Settings commands (`freeze`, `unfreeze`, `mark`, `facet set`, `variant set`,
 `mediator set`) also accept `--root`, while `config resolve`,
@@ -184,12 +186,24 @@ systemd actions and triggers, restores replaced catalog archives, and clears
 the pending record. Your committed revision and history stay intact, so the
 same saved plan can still be applied later.
 
-Before touching disk, `abort` checks that it can restore every modified path
-from staged payloads or publisher caches; if anything is missing, it stops and
-lists what is needed. Pass `--fetch` to download missing committed payloads
-from mirrors in one step. Note that `--fetch` cannot recover unpackaged content
-(such as a locally edited config already replaced by `revert`) — restore those
-from your own backup or finish with `resume`.
+Every write keeps the file it replaces or removes in the transaction's
+staging directory until the commit, so `abort` restores the exact earlier
+contents locally, offline, and including local edits. Before touching disk,
+`abort` checks that it can restore every modified path. It looks in staging
+first and then in publisher caches, and if anything is missing, it stops and
+lists what is needed. That happens only when a staged copy is gone. Pass
+`--fetch` to download missing committed payloads from mirrors in one step.
+`--fetch` cannot recover unpackaged content, such as a locally edited config;
+restore it from a backup or finish with `resume`.
+
+### Other programs writing during a transaction
+
+CPS checks each path just before it writes it. If another program, such as an
+editor or a service, changes a path after that check and before CPS replaces
+or removes it, CPS puts the newer version back, stops the transaction, and
+keeps it pending. Resolve the change, then `resume` or `abort`. A program that
+keeps writing a file in place after CPS has replaced it is not detected, just
+as with other package managers.
 
 Abort is journaled and one-way: once `cps status` reports `Abort in progress`,
 re-run `cps abort` to finish it (`cps resume` also finishes an in-progress

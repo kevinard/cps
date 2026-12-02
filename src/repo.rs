@@ -48,6 +48,8 @@ pub(crate) mod profiles;
 mod rebuild;
 pub(crate) mod release;
 mod shards;
+#[cfg(any(fuzzing, test))]
+pub(crate) use shards::{fuzz_root as fuzz_catalog_root, fuzz_shard as fuzz_catalog_shard};
 mod source_archive;
 pub(crate) use git_snapshots::{assign_git_version, lock_snapshot_series};
 pub(crate) use rebuild::build_recipe;
@@ -929,7 +931,7 @@ impl Catalog {
             .collect())
     }
 
-    pub(crate) fn check_successor(&self, next: &Self, _previous_hash: &str) -> Result<()> {
+    pub(crate) fn check_successor(&self, next: &Self) -> Result<()> {
         check_catalog_sequence(self.sequence, next.sequence)?;
         self.trust.check_successor(&next.trust)?;
         ensure!(
@@ -2724,6 +2726,19 @@ pub(crate) fn rotate_trust(
     change: &TrustDraft<'_>,
     keys: &(impl KeySpecs + ?Sized),
 ) -> Result<PathBuf> {
+    rotate_trust_unless(repo, change, keys, |_| false)?
+        .context("the trust root rotation wrote no version")
+}
+
+/// Rotate the trust root unless `current` says the newest version can stay.
+/// The decision and the rotation share the repository lock, so concurrent
+/// callers cannot both rotate.
+fn rotate_trust_unless(
+    repo: &Path,
+    change: &TrustDraft<'_>,
+    keys: &(impl KeySpecs + ?Sized),
+    current: impl FnOnce(&trust::TrustRoot) -> bool,
+) -> Result<Option<PathBuf>> {
     let signers = Signers::open(keys)?;
     let (_lock, store) = lock_trust(repo)?;
     let store = store.with_context(|| {
@@ -2733,9 +2748,12 @@ pub(crate) fn rotate_trust(
         )
     })?;
     let previous = store.verified.current();
+    if current(previous) {
+        return Ok(None);
+    }
     let payload = trust::draft(Some(previous), change)?.encode()?;
     let signed = trust::combine(Some(previous), &payload, Vec::new(), Some(&signers))?;
-    trust::store(repo, &signed)
+    trust::store(repo, &signed).map(Some)
 }
 
 /// The path of a stored trust root version in a repository.
@@ -2746,13 +2764,11 @@ pub(crate) fn trust_root_path(repo: &Path, version: u64) -> PathBuf {
 /// Re-sign the newest trust root version with a later expiry when it expires
 /// within `days`. The key must meet both root thresholds on its own.
 pub(crate) fn renew_trust(repo: &Path, key: &Path, days: i64) -> Result<bool> {
-    let store = trust::Store::read(repo)?.context("repository has no trust root")?;
-    let soon = jiff::Timestamp::now().checked_add(jiff::Span::new().hours(24 * days))?;
-    if store.verified.current().expires() > soon {
-        return Ok(false);
-    }
-    rotate_trust(repo, &TrustDraft::default(), key)?;
-    Ok(true)
+    let soon = crate::clock::now().checked_add(jiff::Span::new().hours(24 * days))?;
+    let renewed = rotate_trust_unless(repo, &TrustDraft::default(), key, |current| {
+        current.expires() > soon
+    })?;
+    Ok(renewed.is_some())
 }
 
 /// Describe a trust root file, or a repository's newest trust root version.
@@ -3020,7 +3036,7 @@ pub(crate) fn publish_release_with_mode(
             key.anchor(),
         )?;
         if previous.is_none_or(|profiles| profiles != catalog.release_profiles) {
-            return save_catalog(repo, catalog, &key, mode);
+            return write_catalog_document(repo, catalog, &key, mode);
         }
     }
     let hash = current.context("empty release has no published catalog")?;
@@ -3535,20 +3551,11 @@ fn index_shard(repo: &Path, previous: Option<&Shard>, shard: &Shard) -> Result<O
     Ok(Some(store(repo, FILE_INDEX_OBJECTS, &bytes)?))
 }
 
+/// Sign and publish `catalog` as an ordinary publication.
 fn write_catalog(repo: &Path, catalog: Catalog, key: &Publication) -> Result<String> {
     write_catalog_document(repo, catalog, key, ReleaseMode::Publish)
 }
 
-fn save_catalog(
-    repo: &Path,
-    catalog: Catalog,
-    key: &Publication,
-    mode: ReleaseMode<'_>,
-) -> Result<String> {
-    write_catalog_document(repo, catalog, key, mode)
-}
-
-/// Sign and store a catalog. The caller holds the repository lock.
 fn write_catalog_document(
     repo: &Path,
     mut catalog: Catalog,
@@ -3950,7 +3957,7 @@ mod tests {
         let forged = read_catalog(&repo, &forged_hash, "canopa", &pinned_v1)?;
         assert_eq!(forged.sequence, 3);
         // ... but cannot follow a catalog signed under the newer version,
-        let error = current.check_successor(&forged, &second).unwrap_err();
+        let error = current.check_successor(&forged).unwrap_err();
         assert!(format!("{error:#}").contains("publisher trust root history"));
         // ... and a client pinned to version 2 rejects it outright.
         for hash in [&first, &forged_hash] {
@@ -3977,31 +3984,20 @@ mod tests {
             &key,
             Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap(),
         )?;
-        // Repository setup syncs to disk and can be slow under load. Retry
-        // with a longer lifetime if the trust root expired during setup.
-        let mut attempt = None;
-        for (index, seconds) in [5, 30, 120].into_iter().enumerate() {
-            let repo = work.path().join(format!("repo-{index}"));
-            let expires = jiff::Timestamp::now()
-                .checked_add(jiff::Span::new().seconds(seconds))?
-                .round(jiff::Unit::Second)?;
-            let pin = read_trust_root(&init_trust(
-                &repo,
-                "canopa",
-                &key,
-                Some(&expires.to_string()),
-            )?)?;
-            let publication = Publication::open(&repo, &key)?;
-            let first = write_catalog(&repo, Catalog::empty("canopa"), &publication)?;
-            if read_current_catalog(&repo, "canopa", &pin).is_ok() {
-                attempt = Some((repo, expires, pin, first));
-                break;
-            }
-        }
-        let (repo, expires, pin, first) = attempt.context("trust root setup kept expiring")?;
-        while jiff::Timestamp::now() <= expires {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let repo = work.path().join("repo");
+        let expires = crate::clock::now()
+            .checked_add(jiff::Span::new().hours(1))?
+            .round(jiff::Unit::Second)?;
+        let pin = read_trust_root(&init_trust(
+            &repo,
+            "canopa",
+            &key,
+            Some(&expires.to_string()),
+        )?)?;
+        let publication = Publication::open(&repo, &key)?;
+        let first = write_catalog(&repo, Catalog::empty("canopa"), &publication)?;
+        read_current_catalog(&repo, "canopa", &pin)?;
+        crate::clock::advance(jiff::SignedDuration::from_hours(2));
         let error = read_current_catalog(&repo, "canopa", &pin).unwrap_err();
         assert!(format!("{error:#}").contains("expired"), "{error:#}");
         // An exact pin is still readable.
@@ -4053,10 +4049,9 @@ mod tests {
                 advisories: Vec::new(),
             },
         );
-        let previous_hash = digest(b"previous primary catalog");
         let mut next = previous.clone();
         next.sequence = 2;
-        previous.check_successor(&next, &previous_hash)?;
+        previous.check_successor(&next)?;
         let changed_pin = |update: CatalogPin, expected: &str| {
             let mut successor = next.clone();
             successor
@@ -4064,9 +4059,7 @@ mod tests {
                 .get_mut("desktop")
                 .unwrap()
                 .companions = vec![update];
-            let error = previous
-                .check_successor(&successor, &previous_hash)
-                .unwrap_err();
+            let error = previous.check_successor(&successor).unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         };
         let mut update = pin.clone();
@@ -4171,7 +4164,6 @@ mod tests {
 
     #[test]
     fn successors_drop_withdrawals_only_through_the_signed_pruning_cutoff() -> Result<()> {
-        let base = digest(b"previous catalog");
         let id = "cps://canopa/apps/old@1.0.0-0";
         let keep = "cps://canopa/apps/kept@1.0.0-0";
         let mut previous = Catalog::empty("canopa");
@@ -4207,7 +4199,7 @@ mod tests {
         let mut next = previous.clone();
         next.sequence = 3;
         next.withdrawals.remove(id);
-        let error = previous.check_successor(&next, &base).unwrap_err();
+        let error = previous.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("drops or changes the withdrawal"));
         next.retired.insert(
             id.to_owned(),
@@ -4216,12 +4208,12 @@ mod tests {
                 withdrawn: 2,
             },
         );
-        let error = previous.check_successor(&next, &base).unwrap_err();
+        let error = previous.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("drops or changes the withdrawal"));
         next.pruned_through = 2;
-        previous.check_successor(&next, &base)?;
+        previous.check_successor(&next)?;
         next.retired.get_mut(id).unwrap().manifest = digest(b"another manifest");
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
 
         // Pruning keeps records that a signed composition names.
         let mut pruned = previous.clone();
@@ -4229,7 +4221,7 @@ mod tests {
         assert!(pruned.withdrawals.contains_key(keep) && pruned.retired.contains_key(id));
         assert!(pruned.is_withdrawn(id) && !pruned.is_active(id));
         pruned.sequence = 3;
-        previous.check_successor(&pruned, &base)?;
+        previous.check_successor(&pruned)?;
         let error = pruned.clone().prune_withdrawals(1).unwrap_err();
         assert!(format!("{error:#}").contains("must not move back"));
         assert!(pruned.clone().prune_withdrawals(4).is_err());
@@ -4238,11 +4230,11 @@ mod tests {
         let mut later = pruned.clone();
         later.sequence = 4;
         later.retired.clear();
-        assert!(pruned.check_successor(&later, &base).is_err());
+        assert!(pruned.check_successor(&later).is_err());
         let mut later = pruned.clone();
         later.sequence = 4;
         later.pruned_through = 1;
-        assert!(pruned.check_successor(&later, &base).is_err());
+        assert!(pruned.check_successor(&later).is_err());
         // An active package may be withdrawn and pruned between two catalogs.
         let mut skipped = Catalog::empty("canopa");
         skipped.sequence = 1;
@@ -4261,9 +4253,9 @@ mod tests {
                 withdrawn: 2,
             },
         );
-        skipped.check_successor(&later, &base)?;
+        skipped.check_successor(&later)?;
         later.retired.get_mut(keep).unwrap().withdrawn = 1;
-        assert!(skipped.check_successor(&later, &base).is_err());
+        assert!(skipped.check_successor(&later).is_err());
         Ok(())
     }
 
@@ -4324,23 +4316,21 @@ mod tests {
         }
         previous.rename("cps://canopa/apps/old@2.0.0-0", "apps/new".into())?;
         previous.sequence = 1;
-        let base = digest(b"previous catalog");
         let mut next = previous.clone();
         next.sequence = 2;
         next.withdraw(new)?;
         assert_eq!(next.rename_targets()?["apps/old"], "apps/new");
-        previous.check_successor(&next, &base)?;
+        previous.check_successor(&next)?;
         next.renames.clear();
-        let error = previous.check_successor(&next, &base).unwrap_err();
+        let error = previous.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("drops or changes the signed rename"));
         next.renames.insert("apps/old".into(), "apps/other".into());
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         Ok(())
     }
 
     #[test]
     fn catalog_successors_preserve_signed_publication_records() -> Result<()> {
-        let base = digest(b"base catalog");
         let active = "cps://canopa/desktop@2.0.0-0".to_owned();
         let withdrawn = "cps://canopa/desktop@1.0.0-0".to_owned();
         let manifest = CatalogEntry::digest_only(digest(b"active manifest"));
@@ -4399,10 +4389,10 @@ mod tests {
         };
         let mut next = previous.clone();
         next.sequence = 3;
-        previous.check_successor(&next, &base)?;
+        previous.check_successor(&next)?;
 
         let inputs = next.build_inputs.remove(&active).unwrap();
-        let error = previous.check_successor(&next, &base).unwrap_err();
+        let error = previous.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("drops or changes the rebuild inputs"));
         next.build_inputs.insert(active.clone(), inputs);
         let mut with_sources = previous.clone();
@@ -4411,10 +4401,10 @@ mod tests {
             .get_mut(&active)
             .unwrap()
             .sources_archived = true;
-        let error = with_sources.check_successor(&next, &base).unwrap_err();
+        let error = with_sources.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("drops or changes the rebuild inputs"));
         next.build_inputs.get_mut(&active).unwrap().sources_archived = true;
-        previous.check_successor(&next, &base)?;
+        previous.check_successor(&next)?;
 
         // Reproducibility status transitions: unverified -> non-reproducible -> reproducible
         // are allowed, while dropping or downgrading a verified reproducible build is rejected.
@@ -4429,15 +4419,15 @@ mod tests {
             active.clone(),
             rebuild::ReproducibilityRecord::reproducible(None),
         );
-        non_repro.check_successor(&repro, &base)?;
-        let error = repro.check_successor(&next, &base).unwrap_err();
+        non_repro.check_successor(&repro)?;
+        let error = repro.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("drops or downgrades the reproducibility status"));
         let mut downgraded = next.clone();
         downgraded.reproducibility.insert(
             active.clone(),
             rebuild::ReproducibilityRecord::non_reproducible(None)?,
         );
-        let error = repro.check_successor(&downgraded, &base).unwrap_err();
+        let error = repro.check_successor(&downgraded).unwrap_err();
         assert!(format!("{error:#}").contains("drops or downgrades the reproducibility status"));
         let witness = digest(b"witness builder");
         let mut witnessed = next.clone();
@@ -4445,48 +4435,46 @@ mod tests {
             active.clone(),
             rebuild::ReproducibilityRecord::reproducible(Some(witness)),
         );
-        repro.check_successor(&witnessed, &base)?;
+        repro.check_successor(&witnessed)?;
         let mut dropped_witness = next.clone();
         dropped_witness.sequence = 4;
         dropped_witness.reproducibility.insert(
             active.clone(),
             rebuild::ReproducibilityRecord::reproducible(None),
         );
-        let error = witnessed
-            .check_successor(&dropped_witness, &base)
-            .unwrap_err();
+        let error = witnessed.check_successor(&dropped_witness).unwrap_err();
         assert!(format!("{error:#}").contains("drops or downgrades the reproducibility status"));
 
         with_sources.source_archives_required = true;
         let error = with_sources.check_source_archives().unwrap_err();
         assert!(format!("{error:#}").contains(&withdrawn));
-        let error = with_sources.check_successor(&next, &base).unwrap_err();
+        let error = with_sources.check_successor(&next).unwrap_err();
         assert!(
             format!("{error:#}").contains("disables the publisher's source archive requirement")
         );
         let added = "cps://canopa/new@1.0.0-0";
         next.entries.insert(added.to_owned(), manifest.clone());
-        let error = previous.check_successor(&next, &base).unwrap_err();
+        let error = previous.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("omits rebuild inputs for new package"));
         next.entries.remove(added);
 
         next.attestations_required = false;
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         next.attestations_required = true;
         next.toolchains_verified = false;
-        let error = previous.check_successor(&next, &base).unwrap_err();
+        let error = previous.check_successor(&next).unwrap_err();
         assert!(format!("{error:#}").contains("disables the publisher's toolchain verification"));
         let mut unchecked = previous.clone();
         unchecked.toolchains_verified = false;
         next.toolchains_verified = true;
-        let error = unchecked.check_successor(&next, &base).unwrap_err();
+        let error = unchecked.check_successor(&next).unwrap_err();
         assert!(
             format!("{error:#}")
                 .contains("claims toolchain verification after packages were published")
         );
 
         next.profiles_required = false;
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         next.profiles_required = true;
         next.release_profiles
             .get_mut("desktop")
@@ -4494,7 +4482,7 @@ mod tests {
             .elf_symbol_versions = false;
         assert!(
             previous
-                .check_successor(&next, &base)
+                .check_successor(&next)
                 .unwrap_err()
                 .to_string()
                 .contains("ELF symbol version checking")
@@ -4504,18 +4492,18 @@ mod tests {
             .unwrap()
             .elf_symbol_versions = true;
         next.obsoletions.clear();
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         next.obsoletions
             .insert("desktop/retired".to_owned(), "1.0.0-0".parse()?);
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         next.obsoletions
             .insert("desktop/retired".to_owned(), "3.0.0-0".parse()?);
-        previous.check_successor(&next, &base)?;
+        previous.check_successor(&next)?;
 
         next.attestations.remove(&active);
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         next.entries.remove(&active);
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         next.withdrawals.insert(
             active,
             Withdrawal {
@@ -4524,10 +4512,10 @@ mod tests {
                 sequence: 2,
             },
         );
-        previous.check_successor(&next, &base)?;
+        previous.check_successor(&next)?;
 
         next.withdrawals.remove(&withdrawn);
-        assert!(previous.check_successor(&next, &base).is_err());
+        assert!(previous.check_successor(&next).is_err());
         Ok(())
     }
 

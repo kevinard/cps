@@ -65,6 +65,10 @@ const RECORDS: [&str; 6] = [
     "etc/subgid",
 ];
 
+/// Account databases that describe the same accounts. Each pair merges or
+/// conflicts as a whole, so a user added to one is never missing from the other.
+const PAIRS: [(&str, &str); 2] = [("etc/passwd", "etc/shadow"), ("etc/group", "etc/gshadow")];
+
 /// One path below `/etc`. Timestamps are not compared.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -218,6 +222,7 @@ enum Reason {
     ParentRemoved,
     NotEmpty,
     Opaque,
+    Paired,
 }
 
 impl Reason {
@@ -233,6 +238,9 @@ impl Reason {
             Self::ParentRemoved => "its directory was removed or replaced by the update",
             Self::NotEmpty => "removed on the running system, but the update added files to it",
             Self::Opaque => "a mount point or nested subvolume",
+            Self::Paired => {
+                "its paired account database keeps the update's version, and the two must match"
+            }
         }
     }
 }
@@ -596,6 +604,21 @@ fn plan(
             Action::Conflict(Reason::BothChanged)
         };
         actions.insert(path.clone(), action);
+    }
+    for (left, right) in PAIRS {
+        for (this, other) in [(left, right), (right, left)] {
+            let keeps_update = matches!(
+                actions.get(other),
+                Some(Action::Conflict(_) | Action::Keep(_))
+            );
+            let applies_running = matches!(
+                actions.get(this),
+                Some(Action::Take | Action::Records { .. } | Action::ConfigUpdate)
+            );
+            if keeps_update && applies_running {
+                actions.insert(this.to_owned(), Action::Conflict(Reason::Paired));
+            }
+        }
     }
     Ok(actions)
 }
@@ -1887,6 +1910,60 @@ mod tests {
         assert!(unique_ids(b"a:x:1:\nb:x:2:\n"));
         assert!(!unique_ids(b"a:x:1:\nb:x:1:\n"));
         assert!(!unique_ids(b"a:x\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn paired_account_databases_merge_or_conflict_together() -> Result<()> {
+        let paths = BTreeMap::new();
+        let empty = tempfile::tempdir()?;
+        let accounts = Accounts::new(std::fs::File::open(empty.path())?);
+        let policy = Policy {
+            paths: &paths,
+            generated: Vec::new(),
+            accounts: &accounts,
+        };
+        let mut manifests = [manifest(&[]), manifest(&[]), manifest(&[])];
+        // The running system added alice to both files. The update added
+        // sysd to passwd but changed root's shadow line, which alice's
+        // addition cannot merge with because both sides changed it.
+        for (manifest, passwd, shadow) in [
+            (
+                0,
+                "root:x:0:0::/:/bin/sh
+",
+                "root:!:1::::::
+",
+            ),
+            (
+                1,
+                "root:x:0:0::/:/bin/sh
+alice:x:1000:1000::/:/bin/sh
+",
+                "root:*:1::::::
+alice:!:1::::::
+",
+            ),
+            (
+                2,
+                "root:x:0:0::/:/bin/sh
+sysd:x:999:999::/:/bin/false
+",
+                "root:x:2::::::
+",
+            ),
+        ] {
+            for (path, text) in [("etc/passwd", passwd), ("etc/shadow", shadow)] {
+                manifests[manifest].entries.insert(path.into(), file(text));
+                manifests[manifest]
+                    .records
+                    .insert(path.into(), STANDARD.encode(text));
+            }
+        }
+        let [base, ours, theirs] = &manifests;
+        let actions = plan(&base.clone().into_base()?, ours, theirs, &policy)?;
+        assert_eq!(actions["etc/shadow"], Action::Conflict(Reason::BothChanged));
+        assert_eq!(actions["etc/passwd"], Action::Conflict(Reason::Paired));
         Ok(())
     }
 

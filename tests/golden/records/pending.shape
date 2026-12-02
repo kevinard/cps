@@ -5,5 +5,5 @@
 .data.journaled.state_sha256: string
 .progress.abort.files_ready: bool
 .progress.abort.triggers_done: number
-.progress.files_ready: bool
-.progress.triggers_done: number
+.progress.forward.files_ready: bool
+.progress.forward.triggers_done: number

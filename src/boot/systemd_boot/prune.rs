@@ -1,9 +1,9 @@
 //! Retention of Btrfs boot environments, built on retirement records.
 
-use std::{collections::BTreeSet, fs::File, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{CWD, FlockOperation, RenameFlags, renameat_with};
+use rustix::fs::FlockOperation;
 
 use super::{
     Inventory, NO_SELECTION, destroy, inventory, lock_esp,
@@ -346,12 +346,12 @@ fn exhaust_trial(esp: &Path, volume: &BtrfsVolume, id: &str, dry_run: bool) -> R
         .and_then(|name| name.to_str())
         .context("invalid boot entry filename")?;
     let exhausted = entry.path.with_file_name(exhausted_name(id, name)?);
-    renameat_with(CWD, &entry.path, CWD, &exhausted, RenameFlags::NOREPLACE)
-        .context("exhausting the abandoned trial's boot counter")?;
-    // On VFAT the renamed entry's size is durable only with its inode.
-    File::open(&exhausted)?.sync_all()?;
-    File::open(entry.path.parent().context("missing entries directory")?)?.sync_all()?;
-    Ok(())
+    super::rename_record(
+        entry.path.parent().context("missing entries directory")?,
+        &entry.path,
+        &exhausted,
+    )
+    .context("exhausting the abandoned trial's boot counter")
 }
 
 /// The boot-counted filename with no attempts left, keeping the count of

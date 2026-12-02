@@ -18,6 +18,13 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Product token sent on every CPS HTTPS request.
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
+/// The single-threaded runtime every network operation blocks on.
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
 pub(crate) fn https_client() -> ClientBuilder {
     Client::builder()
         .user_agent(USER_AGENT)

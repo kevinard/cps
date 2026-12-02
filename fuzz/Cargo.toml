@@ -1,0 +1,50 @@
+[package]
+name = "cps-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+cps = { path = ".." }
+libfuzzer-sys = "0.4"
+
+# Its own workspace, so the fuzz build never joins the main one.
+[workspace]
+
+[[bin]]
+name = "delta"
+path = "fuzz_targets/delta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpt"
+path = "fuzz_targets/gpt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog_root"
+path = "fuzz_targets/catalog_root.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog_shard"
+path = "fuzz_targets/catalog_shard.rs"
+test = false
+doc = false
+bench = false

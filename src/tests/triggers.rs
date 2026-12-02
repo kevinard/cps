@@ -224,6 +224,49 @@ fn package_paths_and_overlapping_outputs_conflict() -> Result<()> {
 }
 
 #[test]
+fn an_upgrade_whose_trigger_output_conflicts_keeps_the_installed_version() -> Result<()> {
+    let f = Fixture::new()?;
+    f.package(
+        "test/shipped-index",
+        "1.0.0-0",
+        "    dir \"usr/share/items\" mode=\"0755\"\n".to_string()
+            + &f.file("usr/share/items/index", "shipped", "0644", "")?,
+    )?;
+    f.package(
+        "test/indexer",
+        "1.0.0-0",
+        f.file("usr/share/indexer", "1", "0644", "")?,
+    )?;
+    f.create()?;
+    apply(
+        &f.root,
+        &install_plan(&f.root, &["test/shipped-index", "test/indexer"])?,
+    )?;
+    f.package(
+        "test/indexer",
+        "2.0.0-0",
+        f.file("usr/share/indexer", "2", "0644", "")?
+            + &handler(&f, "usr/libexec/indexer")?
+            + &trigger(
+                "index",
+                "        run \"usr/libexec/indexer\"\n        watch \"usr/share/items/*.item\"\n        output \"usr/share/items/index\"\n",
+            ),
+    )?;
+    // The newer version would generate a path another package ships, so the
+    // resolver keeps the installed one instead of failing the upgrade.
+    let upgrade = plan(&f.root, Request::Update)?;
+    assert!(
+        upgrade
+            .package_changes()
+            .iter()
+            .all(|change| change.name != "test/indexer"),
+        "{:?}",
+        upgrade.package_changes()
+    );
+    Ok(())
+}
+
+#[test]
 fn outputs_beneath_symlinks_are_refused_or_skipped() -> Result<()> {
     let f = Fixture::new()?;
     f.package(
@@ -445,13 +488,18 @@ pub(super) fn runtime(f: &Fixture, executables: &[&str]) -> Result<String> {
     Ok(actions)
 }
 
-/// Whether this host can run trigger handlers under Bubblewrap.
-pub(super) fn sandbox_available() -> bool {
+/// Whether this host can run trigger handlers under Bubblewrap. CI, which
+/// sets `CPS_TEST_REQUIRE_SANDBOX`, fails instead of skipping.
+pub(crate) fn sandbox_available() -> bool {
     let available = Command::new("/usr/bin/bwrap")
         .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
         .output()
         .is_ok_and(|output| output.status.success());
     if !available {
+        assert!(
+            std::env::var_os("CPS_TEST_REQUIRE_SANDBOX").is_none(),
+            "trigger handlers need a working /usr/bin/bwrap, which CPS_TEST_REQUIRE_SANDBOX requires"
+        );
         eprintln!("Skipping: trigger handlers need a working /usr/bin/bwrap");
     }
     available

@@ -573,12 +573,7 @@ fn abort_restores_the_committed_revision_from_any_interruption() -> Result<()> {
         interrupt_apply_at(&f.root, &saved, &update, last)?;
         let saved = f._dir.path().join("abort.json");
         fs::write(&saved, serde_json::to_vec(&update)?)?;
-        let worker = Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "tests::install_upgrade_and_resume_offline",
-                "--nocapture",
-            ])
+        let worker = crash_worker_command()?
             .env("CPS_TEST_IMAGE", &f.root)
             .env("CPS_TEST_PLAN", &saved)
             .env("CPS_TEST_AFTER_PATH", path)
@@ -605,11 +600,52 @@ fn abort_restores_the_committed_revision_from_any_interruption() -> Result<()> {
     Ok(())
 }
 
+/// Drop the copies of replaced contents that a transaction keeps in its
+/// staging directory, as if it had been interrupted before keeping them.
+fn drop_retained(f: &Fixture, contents: &[&[u8]]) -> Result<()> {
+    let stage = f.root.join("usr/lib/sysimage/cps/stage");
+    for content in contents {
+        match fs::remove_file(stage.join(digest(content))) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn abort_restores_replaced_contents_without_the_repository() -> Result<()> {
+    let (f, update) = upgrade_fixture()?;
+    let saved = f._dir.path().join("update.json");
+    interrupt_apply_at(&f.root, &saved, &update, COMPOSITOR)?;
+    let offline = f.repo.with_extension("offline");
+    fs::rename(&f.repo, &offline)?;
+    assert_eq!(abort_transaction(&f.root, false)?, Some(1));
+    assert_committed_release(&f)?;
+    // A local edit that the transaction replaced, which no payload holds,
+    // comes back too.
+    fs::rename(&offline, &f.repo)?;
+    let revert = plan(
+        &f.root,
+        Request::Revert {
+            paths: vec![CONFIG.into()],
+        },
+    )?;
+    interrupt_apply_at(&f.root, &saved, &revert, CONFIG)?;
+    assert_eq!(abort_transaction(&f.root, false)?, Some(1));
+    assert_eq!(
+        fs::read_to_string(f.root.join(CONFIG))?,
+        "administrator edit"
+    );
+    Ok(())
+}
+
 #[test]
 fn abort_lists_missing_payloads_and_local_contents_before_changing_anything() -> Result<()> {
     let (f, update) = upgrade_fixture()?;
     let saved = f._dir.path().join("update.json");
     interrupt_apply_at(&f.root, &saved, &update, COMPOSITOR)?;
+    drop_retained(&f, &[b"display ABI 1", b"compositor 1"])?;
     let offline = f.repo.with_extension("offline");
     fs::rename(&f.repo, &offline)?;
     let error = abort_transaction(&f.root, false).unwrap_err();
@@ -656,6 +692,7 @@ fn abort_lists_missing_payloads_and_local_contents_before_changing_anything() ->
         },
     )?;
     interrupt_apply_at(&f.root, &saved, &revert, CONFIG)?;
+    drop_retained(&f, &[b"administrator edit"])?;
     let error = abort_transaction(&f.root, false).unwrap_err();
     let message = format!("{error:#}");
     assert!(

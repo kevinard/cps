@@ -7,13 +7,18 @@ mod attestation;
 mod boot;
 mod build;
 pub mod cli;
+mod clock;
 mod debug;
 mod file_caps;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz;
 mod generate;
 mod git_install;
 mod image;
 mod kdl_format;
 mod kernel;
+mod lock_order;
 mod model;
 mod orchestrate;
 mod plan;
@@ -91,6 +96,8 @@ pub(crate) use {
     repo::{publish, publish_bundle, publish_release, publish_release_with_sources},
 };
 
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 

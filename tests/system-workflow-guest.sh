@@ -275,7 +275,7 @@ if [ ! -f /volume/@captures/live-upgrade.json ]; then
     # Settings changes apply to the running system and need no backup.
     cps freeze --dry-run test/cps-demo | $bb grep -Fx 'Freeze test/cps-demo at 1.0.0-0'
     cps freeze --yes --reason 'Hold for the test' test/cps-demo
-    cps list --frozen cps-demo | $bb grep -F 'test/cps-demo	1.0.0-0	"Hold for the test"'
+    cps list --frozen cps-demo | $bb grep -F 'test/cps-demo	1.0.0-0	Hold for the test'
     cps mark --yes automatic test/cps-demo
     cps list --intent cps-demo | $bb grep -F '	-	'
     cps mark --yes explicit test/cps-demo

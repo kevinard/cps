@@ -1,0 +1,1 @@
+{"format":1,"publisher":"canopa","prefix":"19","entries":{"cps://canopa/desktop/compositor@1.0.0-0":{"manifest":"577ab9f7a586512868da4f56d0979c9186f4107e95b9c8a732ecd70cdeae176c","depends":[{"kind":"require","package":"library/libdisplay","version":"=1.0.0-0"}]}}}

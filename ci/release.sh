@@ -111,7 +111,10 @@ case ${1:-} in
             [[ $candidate != "$base" ]] || fail 'The request produced no new catalog'
             stage=$(mktemp -d -- "$(dirname -- "$output")/.cps-rehearsal.XXXXXXXX")
             trap 'rm -rf -- "$stage"' EXIT
-            for dir in catalogs catalog-shards manifests blobs attestations file-indexes; do
+            # The rehearsal copies whatever this exports, so this is the one
+            # list of object directories a candidate can reach.
+            for dir in catalogs catalog-shards manifests blobs attestations file-indexes \
+                build-inputs source-archives; do
                 if [[ ! -e $repo/$dir && ! -L $repo/$dir ]]; then
                     continue
                 fi
@@ -122,6 +125,9 @@ case ${1:-} in
                 [[ -z $unexpected ]] || fail "Unexpected file in publishing object directory $dir"
                 cp -a --reflink=auto -- "$repo/$dir" "$stage/"
             done
+            trust=$repo/trust/1.json
+            [[ -f $trust && ! -L $trust ]] || fail 'The publishing repository has no trust root'
+            cp -- "$trust" "$stage/trust-root.json"
             printf '%s\n' "$candidate" > "$stage/candidate"
             printf '%s\n' "$base" > "$stage/base"
             mv -T --no-clobber -- "$stage" "$output"

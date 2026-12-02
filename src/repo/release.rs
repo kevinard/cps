@@ -193,6 +193,8 @@ mod archive;
 mod bootstrap;
 mod cache;
 mod delta;
+#[cfg(fuzzing)]
+pub(crate) use delta::fuzz as fuzz_delta;
 mod deploy;
 mod mirrors;
 mod profile;
@@ -405,7 +407,7 @@ pub(crate) fn sync_mirrors(
         ensure!(
             guard.state.publishers.release_profile().is_none()
                 || guard.state.publishers.is_local(publisher),
-            "use repo sync-profile --image for an image that follows a signed profile"
+            "use repo sync-profile --root for an image that follows a signed profile"
         );
         guard.check_source(&source)?;
     }
@@ -685,9 +687,7 @@ fn classify_refresh_failure(error: &anyhow::Error) -> RefreshFailure {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+    crate::clock::unix_seconds()
 }
 
 fn record_refresh(repo: &Path) -> Result<()> {
@@ -703,14 +703,31 @@ fn last_refresh(directory: &Root) -> Option<u64> {
     std::str::from_utf8(&bytes).ok()?.trim_end().parse().ok()
 }
 
+/// Seconds since the refresh at `last`, or `None` when the clock reads
+/// earlier than that refresh. A clock moved backwards then makes the cache
+/// count as stale rather than fresh.
+fn refresh_age(now: u64, last: u64) -> Option<u64> {
+    now.checked_sub(last)
+}
+
+/// The latest time known to have passed: the clock, or a later recorded
+/// refresh. Expiry checks use it, so moving the clock back cannot make an
+/// expired trust root valid again.
+fn known_time(now: u64, last: Option<u64>) -> Result<jiff::Timestamp> {
+    let latest = last.map_or(now, |last| last.max(now));
+    Ok(jiff::Timestamp::from_second(i64::try_from(latest)?)?)
+}
+
 pub(crate) fn freshness(
     publisher: &Publisher,
     policy: RefreshPolicy,
 ) -> Result<PublisherFreshness> {
     // Reporting reads the cache without requiring the sync account.
     let directory = Root::open(&publisher.repo)?.subdir(".tuf")?;
+    let now = unix_now();
     let last_refreshed = last_refresh(&directory);
-    let age_seconds = last_refreshed.map(|time| unix_now().saturating_sub(time));
+    let age_seconds = last_refreshed.and_then(|time| refresh_age(now, time));
+    let known = known_time(now, last_refreshed)?;
     let metadata_expires = directory
         .file("trusted/timestamp.json")
         .ok()
@@ -720,7 +737,7 @@ pub(crate) fn freshness(
     let trust_root = current_trust_root(&publisher.repo, &publisher.name, &publisher.key).ok();
     let trust_unexpired = trust_root
         .as_ref()
-        .is_some_and(|root| root.check_unexpired().is_ok());
+        .is_some_and(|root| root.check_unexpired_at(known).is_ok());
     let beyond_policy = match (policy.defer_unavailable_hours, age_seconds) {
         (Some(hours), Some(age)) => age > hours.saturating_mul(3600) || !trust_unexpired,
         _ => true,
@@ -749,8 +766,15 @@ pub(crate) fn check_deferral(
         policy.defer_unavailable_hours.is_some(),
         "publisher {name} is {kind} and its refresh policy does not allow deferral"
     );
+    let known = known_time(
+        unix_now(),
+        Root::open(&publisher.repo)
+            .and_then(|repo| repo.subdir(".tuf"))
+            .ok()
+            .and_then(|directory| last_refresh(&directory)),
+    )?;
     current_trust_root(&publisher.repo, name, &publisher.key)
-        .and_then(|root| root.check_unexpired())
+        .and_then(|root| root.check_unexpired_at(known))
         .with_context(|| {
             format!("publisher {name} is {kind} and its cached catalog cannot be used past its trust root")
         })?;
@@ -770,6 +794,24 @@ fn url_publishers(
         .iter()
         .enumerate()
         .skip(publishers.signed_publishers().len())
+}
+
+/// The age of each TUF-cached catalog an image plans from, without contacting
+/// mirrors: seconds since its last verified refresh, or `None` when none is
+/// recorded or the clock reads earlier than it. Local repositories, which
+/// are always current, are left out.
+pub(crate) fn cached_catalog_ages(root: &Path) -> Result<Vec<(String, Option<u64>)>> {
+    let image = Image::open_query(root)?;
+    let now = unix_now();
+    let mut ages = Vec::new();
+    for publisher in image.publishers()?.as_slice() {
+        let Ok(directory) = Root::open(&publisher.repo).and_then(|repo| repo.subdir(".tuf")) else {
+            continue;
+        };
+        let age = last_refresh(&directory).and_then(|time| refresh_age(now, time));
+        ages.push((publisher.name.clone(), age));
+    }
+    Ok(ages)
 }
 
 /// Report the freshness of each URL-added publisher without contacting mirrors.
@@ -1157,9 +1199,7 @@ fn stage_release(
     let state = repo.join(".tuf");
     let directory = initialize_cache(repo, source, &selection)?;
     let mirror = source.sources.resolve(&directory)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     let (release, verified, scratch) = try_mirrors(source.publisher, &mirror, |endpoint| {
         runtime.block_on(async {
             let (verified, scratch) =
@@ -1335,9 +1375,7 @@ fn fetch_payload_set<'a>(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
         runtime.block_on(async {
             let (verified, _scratch) = load_mirror(&state, &directory, endpoint, None).await?;
@@ -1539,9 +1577,7 @@ pub(super) fn fetch_source_archives(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
         runtime.block_on(async {
             let (verified, _scratch) = load_mirror(&state, &directory, endpoint, None).await?;
@@ -1622,7 +1658,7 @@ async fn materialize(
         .transpose()?;
     if trusted.as_deref() != Some(&hash) {
         if let Some(previous) = trusted {
-            read_catalog(repo, &previous, publisher, key)?.check_successor(&catalog, &previous)?;
+            read_catalog(repo, &previous, publisher, key)?.check_successor(&catalog)?;
         }
         // Remember the signed catalog even when its payloads cannot be fetched.
         if !defer_checkpoint {
@@ -1651,7 +1687,7 @@ async fn materialize(
         for pin in retained {
             fetch_catalog(verified, repo, pin).await?;
             let previous = read_catalog(repo, pin, publisher, key)?;
-            previous.check_successor(&catalog, pin).with_context(|| {
+            previous.check_successor(&catalog).with_context(|| {
                 format!("checking retained catalog {pin} against current {hash}")
             })?;
             for required in required.iter().filter(|required| required.sha256 == pin) {
@@ -2142,7 +2178,7 @@ fn export_targets(
                 catalog
             } else {
                 let archived = read_catalog(repo, pin, publisher, key)?;
-                archived.check_successor(&catalog, pin).with_context(|| {
+                archived.check_successor(&catalog).with_context(|| {
                     format!("checking archive catalog {pin} against current {current}")
                 })?;
                 archived
@@ -2160,7 +2196,7 @@ fn export_targets(
     for pin in &retained {
         let previous = read_catalog(repo, pin, publisher, key)?;
         previous
-            .check_successor(&catalog, pin)
+            .check_successor(&catalog)
             .with_context(|| format!("checking retained catalog {pin} against current {hash}"))?;
         let release = catalog_snapshot(repo, previous, (*pin).to_owned())?;
         export_catalog(&root, stage.path(), &release, &mut blobs)?;
@@ -2179,28 +2215,15 @@ fn export_targets(
         for pin in pins {
             let previous = read_catalog(repo, pin, publisher, key)?;
             previous
-                .check_successor(&current, pin)
+                .check_successor(&current)
                 .with_context(|| format!("checking delta base catalog {pin}"))?;
             let previous = catalog_snapshot(repo, previous, pin.to_owned())?;
             delta::export(&root, stage.path(), &previous, &release, &mut seen)?;
         }
     }
     if include_sources {
-        for inputs in release
-            .build_inputs
-            .values()
-            .filter(|inputs| inputs.sources_archived)
-        {
-            for pin in source_archive::archived_pins(repo, inputs)? {
-                export_object(
-                    &root,
-                    stage.path(),
-                    source_archive::OBJECTS,
-                    &pin.sha256,
-                    pin.size,
-                    Some(pin.size),
-                )?;
-            }
+        for object in source_objects(repo, &release)? {
+            export_object(&root, stage.path(), &object)?;
         }
     }
     if !retained.is_empty() {
@@ -2252,50 +2275,105 @@ pub(crate) fn export_mirror_list(output: &Path, list: &Path) -> Result<()> {
     write_atomic(&output.join(SIGNED_MIRRORS_TARGET), &bytes, true)
 }
 
-fn export_catalog(
-    root: &Root,
-    output: &Path,
+/// One object a signed catalog reaches: its object directory, digest, size
+/// limit, and exact length where the catalog signs one.
+struct Reachable {
+    kind: &'static str,
+    hash: String,
+    limit: u64,
+    length: Option<u64>,
+}
+
+impl Reachable {
+    fn new(kind: &'static str, hash: &str, limit: u64) -> Self {
+        Self {
+            kind,
+            hash: hash.to_owned(),
+            limit,
+            length: None,
+        }
+    }
+
+    fn exact(kind: &'static str, hash: &str, length: u64) -> Self {
+        Self {
+            kind,
+            hash: hash.to_owned(),
+            limit: length,
+            length: Some(length),
+        }
+    }
+
+    fn name(&self) -> String {
+        format!("{}/{}", self.kind, self.hash)
+    }
+}
+
+/// Every object `release` reaches except payloads and archived sources.
+/// Payloads go into `blobs`, shared across catalogs, because export
+/// compresses them separately.
+fn catalog_objects(
     release: &Snapshot,
     blobs: &mut BTreeMap<String, u64>,
-) -> Result<()> {
-    export_object(
-        root,
-        output,
+) -> Result<Vec<Reachable>> {
+    let mut objects = vec![Reachable::new(
         "catalogs",
         &release.sha256,
         CATALOG_ROOT_LIMIT,
-        None,
-    )?;
+    )];
     for (kind, hash, limit) in &release.metadata {
-        export_object(root, output, kind, hash, *limit, None)?;
+        objects.push(Reachable::new(kind, hash, *limit));
     }
     for package in &release.packages {
-        export_object(
-            root,
-            output,
-            "manifests",
-            &package.sha256,
-            MANIFEST_LIMIT,
-            None,
-        )?;
+        objects.push(Reachable::new("manifests", &package.sha256, MANIFEST_LIMIT));
     }
     for (hash, length) in release_blobs(&release.packages)? {
         let saved = blobs.entry(hash.to_owned()).or_insert(length);
         ensure!(*saved == length, "conflicting payload lengths for {hash}");
     }
     for hash in release.builds.attestations.values() {
-        export_object(root, output, "attestations", hash, ATTESTATION_LIMIT, None)?;
+        objects.push(Reachable::new("attestations", hash, ATTESTATION_LIMIT));
     }
     for inputs in release.build_inputs.values() {
         for (hash, limit) in inputs.objects() {
-            export_object(root, output, rebuild::OBJECTS, hash, limit, None)?;
+            objects.push(Reachable::new(rebuild::OBJECTS, hash, limit));
         }
+    }
+    Ok(objects)
+}
+
+/// The source files a catalog says it archives for its builds.
+fn source_objects(repo: &Path, release: &Snapshot) -> Result<Vec<Reachable>> {
+    let mut objects = Vec::new();
+    for inputs in release
+        .build_inputs
+        .values()
+        .filter(|inputs| inputs.sources_archived)
+    {
+        for pin in source_archive::archived_pins(repo, inputs)? {
+            objects.push(Reachable::exact(
+                source_archive::OBJECTS,
+                &pin.sha256,
+                pin.size,
+            ));
+        }
+    }
+    Ok(objects)
+}
+
+fn export_catalog(
+    root: &Root,
+    output: &Path,
+    release: &Snapshot,
+    blobs: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    for object in catalog_objects(release, blobs)? {
+        export_object(root, output, &object)?;
     }
     Ok(())
 }
 
 fn export_payload(root: &Root, output: &Path, hash: &str, length: u64) -> Result<()> {
-    export_object(root, output, "blobs", hash, length, Some(length))?;
+    export_object(root, output, &Reachable::exact("blobs", hash, length))?;
     let raw_path = output.join(format!("blobs-{hash}"));
     let compressed_path = output.join(compressed_payload_name(hash));
     let compressed = OpenOptions::new()
@@ -2316,20 +2394,13 @@ fn export_payload(root: &Root, output: &Path, hash: &str, length: u64) -> Result
     Ok(())
 }
 
-fn export_object(
-    root: &Root,
-    output: &Path,
-    kind: &str,
-    hash: &str,
-    limit: u64,
-    length: Option<u64>,
-) -> Result<()> {
-    let name = format!("{kind}/{hash}");
-    let destination = output.join(format!("{kind}-{hash}"));
+fn export_object(root: &Root, output: &Path, object: &Reachable) -> Result<()> {
+    let name = object.name();
+    let destination = output.join(format!("{}-{}", object.kind, object.hash));
     if path_present(&destination)? {
         let size = std::fs::metadata(destination)?.len();
         ensure!(
-            size <= limit && length.is_none_or(|length| size == length),
+            size <= object.limit && object.length.is_none_or(|length| size == length),
             "conflicting object length for {name}"
         );
         return Ok(());
@@ -2340,16 +2411,73 @@ fn export_object(
         .write(true)
         .read(true)
         .open(destination)?;
-    let copied = std::io::copy(&mut source.take(limit.saturating_add(1)), &mut dest)?;
+    let copied = std::io::copy(&mut source.take(object.limit.saturating_add(1)), &mut dest)?;
     dest.rewind()?;
     ensure!(
-        copied <= limit
-            && length.is_none_or(|length| copied == length)
-            && digest_reader(&mut dest)? == hash,
+        copied <= object.limit
+            && object.length.is_none_or(|length| copied == length)
+            && digest_reader(&mut dest)? == object.hash,
         "corrupt object {name}"
     );
     dest.sync_all()?;
     Ok(())
+}
+
+/// What `verify_objects` checked.
+#[derive(Debug)]
+pub(crate) struct ObjectCheck {
+    pub(crate) catalog: String,
+    pub(crate) objects: usize,
+    pub(crate) rebuild_inputs: usize,
+}
+
+/// Check that every object the current catalog, or the pinned one, reaches is
+/// present and intact, including payloads and archived sources, and that each
+/// archived set of rebuild inputs authenticates against its attestation.
+pub(crate) fn verify_objects(
+    repo: &Path,
+    publisher: &str,
+    trust_key: &Path,
+    pin: Option<&str>,
+) -> Result<ObjectCheck> {
+    let key = read_trust_root(trust_key)?;
+    let (catalog, hash) = match pin {
+        Some(pin) => (read_catalog(repo, pin, publisher, &key)?, pin.to_owned()),
+        None => read_current_catalog(repo, publisher, &key)?,
+    };
+    for id in catalog.build_inputs.keys() {
+        rebuild::read_archived(repo, &catalog, id)
+            .with_context(|| format!("checking the archived rebuild inputs of {id}"))?;
+    }
+    let rebuild_inputs = catalog.build_inputs.len();
+    let release = catalog_snapshot(repo, catalog, hash.clone())?;
+    let mut blobs = BTreeMap::new();
+    let mut objects = catalog_objects(&release, &mut blobs)?;
+    objects.extend(
+        blobs
+            .iter()
+            .map(|(hash, length)| Reachable::exact("blobs", hash, *length)),
+    );
+    objects.extend(source_objects(repo, &release)?);
+    let root = Root::open(repo)?;
+    for object in &objects {
+        let name = object.name();
+        let file = root
+            .file(&name)
+            .with_context(|| format!("missing object {name}"))?;
+        let size = file.metadata()?.len();
+        ensure!(
+            size <= object.limit
+                && object.length.is_none_or(|length| size == length)
+                && digest_reader(&mut file.take(object.limit))? == object.hash,
+            "corrupt object {name}"
+        );
+    }
+    Ok(ObjectCheck {
+        catalog: hash,
+        objects: objects.len(),
+        rebuild_inputs,
+    })
 }
 
 #[cfg(test)]
@@ -2367,6 +2495,16 @@ mod tests {
             .block_on(async { transport.fetch(url).await?.into_vec().await })
             .unwrap_err();
         classify_refresh_failure(&anyhow::Error::new(error).context("refreshing publisher extras"))
+    }
+
+    #[test]
+    fn a_clock_moved_back_neither_freshens_a_cache_nor_revives_a_trust_root() -> Result<()> {
+        assert_eq!(refresh_age(1_000, 400), Some(600));
+        assert_eq!(refresh_age(400, 1_000), None);
+        assert_eq!(known_time(400, Some(1_000))?.as_second(), 1_000);
+        assert_eq!(known_time(1_000, Some(400))?.as_second(), 1_000);
+        assert_eq!(known_time(1_000, None)?.as_second(), 1_000);
+        Ok(())
     }
 
     #[test]

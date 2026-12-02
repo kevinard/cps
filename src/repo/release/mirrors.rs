@@ -713,9 +713,7 @@ fn rank(state: &Root, sources: &MirrorSources) -> Result<MirrorRanking> {
         .any(|candidate| candidate.endpoint.metadata.scheme() == "https")
         .then(|| https_client().timeout(PROBE_TIMEOUT).build())
         .transpose()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::transport::runtime()?;
     let mut probes = runtime.block_on(
         stream::iter(&candidates)
             .map(|candidate| probe(client.as_ref(), &candidate.endpoint, &root))
@@ -795,7 +793,7 @@ async fn probe(
         Ok(timestamp) => {
             result.version = Some(timestamp.signed.version.get());
             result.expires = Some(timestamp.signed.expires.to_string());
-            result.status = if timestamp.signed.expires > jiff::Timestamp::now() {
+            result.status = if timestamp.signed.expires > crate::clock::now() {
                 MirrorStatus::Current
             } else {
                 MirrorStatus::Expired

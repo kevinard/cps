@@ -39,15 +39,14 @@ impl PublisherBootstrap {
         let mirror = Endpoint::from_base(&url)?;
         let tuf_root = read_tuf_root(trusted_root)?;
         let scratch = tempfile::tempdir()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = crate::transport::runtime()?;
         let (name, trust_root) = runtime.block_on(async {
             let timeout = Duration::from_secs(30);
             let client = https_client().timeout(timeout).build()?;
             let transport = MirrorTransport::with_deadline(Some(client), timeout)?;
             let verified = RepositoryLoader::new(&tuf_root, mirror.metadata, mirror.targets)
                 .transport(transport)
+                .limits(super::TUF_LIMITS)
                 .datastore(scratch.path())
                 .load()
                 .await
@@ -164,9 +163,7 @@ mod tests {
         let url = Url::from_directory_path(&mirror).expect("local mirror URL");
         let endpoints = Endpoint::from_base(&url)?;
         let scratch = tempfile::tempdir()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = crate::transport::runtime()?;
         let load = || {
             runtime
                 .block_on(

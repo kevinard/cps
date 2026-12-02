@@ -79,9 +79,9 @@ For `ci/deploy-mirror.sh` mirror variables, see
 
    Runs `cps publish release --prepare` from `REQUEST/release.kdl` (leaving
    `repo/current` and the live mirror untouched) and writes a snapshot containing
-   catalogs, shards, manifests, blobs, attestations, file indexes, `candidate`,
-   and `base` (omitting `build-inputs` and `source-archives`). Record both
-   printed digests.
+   catalogs, shards, manifests, blobs, attestations, file indexes, rebuild
+   inputs, archived sources, the publisher's `trust-root.json`, `candidate`,
+   and `base`. Record both printed digests.
 
 2. **Transfer the snapshot one-way to the rehearsal host:** Place the snapshot,
    case directories, VM gate adapter, companion repos, and public keys inside
@@ -114,6 +114,11 @@ file (extra historical catalog digests, one per line), and an optional
 > **Warning:** Rehearsal cases must cover every release profile signed in the
 > candidate catalog. `ci/rehearse-release.sh` fails if any signed profile has
 > no matching case.
+
+Before any case runs, `cps repo verify` checks that every object the candidate
+reaches is in the snapshot with the signed digest, including payloads, rebuild
+inputs, and archived sources, and that each archived recipe authenticates
+against its attestation.
 
 For each case, the runner tests fresh install plus upgrades from the current
 signed profile and every `baselines` digest, invokes `before-upgrade` (args:

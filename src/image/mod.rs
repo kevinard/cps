@@ -714,7 +714,42 @@ pub(crate) struct Image {
     /// recorded ones in its settings. `None` while root adopts the image.
     owner: Option<(u32, u32)>,
 
-    _lock: File,
+    _lock: crate::lock_order::Held,
+}
+
+/// Take the image lock, saying so when another CPS operation holds it.
+fn lock_state(lock: &File, exclusive: bool) -> Result<()> {
+    let (wait, try_now) = if exclusive {
+        (
+            FlockOperation::LockExclusive,
+            FlockOperation::NonBlockingLockExclusive,
+        )
+    } else {
+        (
+            FlockOperation::LockShared,
+            FlockOperation::NonBlockingLockShared,
+        )
+    };
+    match flock(lock, try_now) {
+        Err(Errno::WOULDBLOCK) => {
+            eprintln!("Waiting for another CPS operation on this image to finish...");
+            Ok(flock(lock, wait)?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Whether an interrupted commit left a rollback journal beside the database.
+fn hot_journal(state_dir: &Root) -> Result<bool> {
+    match statat(
+        state_dir.as_file(),
+        "state.sqlite-journal",
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(info) => Ok(info.st_size > 0),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn configure(db: &Connection) -> Result<()> {
@@ -1107,22 +1142,28 @@ impl Image {
         }
         let state_metadata = state_dir.as_file().metadata()?;
         let lock = state_dir.file("lock")?;
-        flock(
-            &lock,
-            if exclusive {
-                FlockOperation::LockExclusive
-            } else {
-                FlockOperation::LockShared
-            },
-        )?;
+        lock_state(&lock, exclusive)?;
         if package_write {
             crate::boot::check_package_write_root(&root)?;
         }
         state_dir.file("state.sqlite")?;
-        let db = Connection::open_with_flags(
-            Root::fd_path(state_dir.as_file()).join("state.sqlite"),
-            flags,
-        )?;
+        let database = Root::fd_path(state_dir.as_file()).join("state.sqlite");
+        if !exclusive && hot_journal(&state_dir)? {
+            // A crash during a commit leaves a journal that only a writer can
+            // roll back; a read-only connection fails with
+            // SQLITE_READONLY_ROLLBACK. Roll it back under the exclusive lock.
+            flock(&lock, FlockOperation::LockExclusive)?;
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .and_then(|db| {
+                    db.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
+                })
+                .context(
+                    "recovering the image database from an interrupted commit; run cps as the \
+                     image owner once to roll it back",
+                )?;
+            flock(&lock, FlockOperation::LockShared)?;
+        }
+        let db = Connection::open_with_flags(&database, flags)?;
         let application_id =
             db.pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))?;
         ensure!(
@@ -1145,7 +1186,7 @@ impl Image {
             owner: (owner == StateOwner::Caller)
                 .then(|| (state_metadata.uid(), state_metadata.gid())),
 
-            _lock: lock,
+            _lock: crate::lock_order::Held::new(crate::lock_order::Level::Image, lock),
         };
         let settings = image.settings()?;
         let adopting = image.adoption()?;

@@ -334,7 +334,40 @@ fn find_known_good<'a>(entries: &'a [BootEntry], id: &str) -> Result<&'a BootEnt
     Ok(entry)
 }
 
-fn lock_esp(esp: &Path, operation: FlockOperation) -> Result<File> {
+/// Rename a boot record within `directory` without replacing anything, and
+/// make the rename durable. On VFAT a renamed record's size is durable only
+/// with its inode, so the record is synced as well as the directory.
+fn rename_record_at(directory: &File, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
+    renameat_with(directory, from, directory, to, RenameFlags::NOREPLACE)?;
+    File::from(openat(
+        directory,
+        to,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .sync_all()?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+/// [`rename_record_at`] for two records named by path in `dir`.
+fn rename_record(dir: &Path, from: &Path, to: &Path) -> Result<()> {
+    rename_record_at(
+        &File::open(dir)?,
+        record_name(dir, from)?,
+        record_name(dir, to)?,
+    )
+}
+
+fn record_name<'a>(dir: &Path, path: &'a Path) -> Result<&'a std::ffi::OsStr> {
+    path.file_name()
+        .filter(|_| path.parent() == Some(dir))
+        .with_context(|| format!("{} is not a record in {}", path.display(), dir.display()))
+}
+
+/// Take the ESP lock. See [`crate::lock_order`].
+fn lock_esp(esp: &Path, operation: FlockOperation) -> Result<crate::lock_order::Held> {
     ensure!(
         esp != Path::new("/"),
         "specify a dedicated EFI system partition"
@@ -345,6 +378,7 @@ fn lock_esp(esp: &Path, operation: FlockOperation) -> Result<File> {
         "expected an EFI system partition directory"
     );
     flock(&file, operation)?;
+    let file = crate::lock_order::Held::new(crate::lock_order::Level::Esp, file);
     if operation == FlockOperation::LockExclusive {
         reconcile(esp)?;
     }
@@ -698,7 +732,7 @@ fn activate_as(
             && !root.starts_with(&esp),
         "use separate, inactive image and EFI directories"
     );
-    // Rollback and live writes acquire the ESP lock before any image lock.
+    // The ESP lock comes before the image lock (see crate::lock_order).
     let _lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
     let image = Image::open_query(&root)?;
     if !activation.known_good {

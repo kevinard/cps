@@ -182,7 +182,12 @@ impl TrustRoot {
 
     /// Reject a trust root that has expired.
     pub(crate) fn check_unexpired(&self) -> Result<()> {
-        if self.expires() <= Timestamp::now() {
+        self.check_unexpired_at(crate::clock::now())
+    }
+
+    /// Reject a trust root that had expired by `now`.
+    pub(crate) fn check_unexpired_at(&self, now: Timestamp) -> Result<()> {
+        if self.expires() <= now {
             return Err(TrustRootExpired {
                 version: self.version,
                 publisher: self.publisher.clone(),
@@ -708,12 +713,12 @@ fn read_keys(paths: &[PathBuf]) -> Result<Option<BTreeSet<Key>>> {
 fn new_expiry(expires: Option<&str>) -> Result<String> {
     let expires = match expires {
         Some(text) => parse_expiry(text)?,
-        None => Timestamp::now()
+        None => crate::clock::now()
             .checked_add(Span::new().hours(24 * DEFAULT_LIFETIME_DAYS))?
             .round(jiff::Unit::Second)?,
     };
     ensure!(
-        expires > Timestamp::now(),
+        expires > crate::clock::now(),
         "trust root expiry {expires} is in the past"
     );
     Ok(expires.to_string())
@@ -925,7 +930,7 @@ pub(crate) fn describe(path: &Path) -> Result<String> {
         pinned_root(&read_pinned(path)?)?
     };
     let mut text = root.to_string();
-    if root.expires() <= Timestamp::now() {
+    if root.expires() <= crate::clock::now() {
         text.push_str("Status: expired\n");
     }
     Ok(text)

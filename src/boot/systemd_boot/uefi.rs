@@ -8,6 +8,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{FlockOperation, flock, fstatfs};
 
+use super::rename_record;
+use crate::lock_order::{Held, Level};
+
 use super::policy::{self, BootEntry, LoaderOverrides, LoaderPolicy, field};
 use crate::boot::{
     device::{EspDevicePath, esp_device_path},
@@ -30,7 +33,7 @@ pub(super) fn present(esp: &Path) -> Result<bool> {
 }
 
 pub(super) struct Firmware {
-    _lock: File,
+    _lock: Held,
     device: EspDevicePath,
     order: Vec<u16>,
     next: Option<u16>,
@@ -73,7 +76,7 @@ impl Firmware {
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let boot_id = super::canonical_partuuid(boot_id.trim())?;
         Ok(Self {
-            _lock: lock,
+            _lock: Held::new(Level::Efivars, lock),
             device: esp_device_path(esp, locked_esp)?,
             order: boot_order()?,
             next: boot_number("BootNext")?,
@@ -514,15 +517,6 @@ impl Firmware {
     }
 }
 
-pub(super) fn rename_record(dir: &Path, from: &Path, to: &Path) -> Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
-    // On VFAT the renamed record's size is durable only with its inode.
-    File::open(to)?.sync_all()?;
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
 fn is_trial(entry: &BootEntry) -> bool {
     entry
         .path
@@ -928,7 +922,7 @@ mod tests {
                 stored.insert(*number, option);
             }
             Ok(Firmware {
-                _lock: tempfile::tempfile()?,
+                _lock: Held::new(Level::Efivars, tempfile::tempfile()?),
                 device: device(),
                 order: order.to_vec(),
                 next,
@@ -1374,7 +1368,7 @@ mod tests {
     #[test]
     fn one_shot_selection_and_promotion_require_distinct_states() -> Result<()> {
         let mut firmware = Firmware {
-            _lock: tempfile::tempfile()?,
+            _lock: Held::new(Level::Efivars, tempfile::tempfile()?),
             device: device(),
             order: vec![1, 42],
             next: Some(2),

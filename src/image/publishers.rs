@@ -3,7 +3,6 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     iter,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -13,9 +12,9 @@ use rustix::fs::{RenameFlags, renameat_with, syncfs};
 use super::{Image, Publisher, Publishers, Settings, State, builds, catalogs};
 use crate::{
     attestation::BuildTrust,
-    boot::{is_registered_btrfs, with_running_environment},
+    boot::is_registered_btrfs,
     git_install::GitSource,
-    kdl_format::{read_build_trust, read_image_definition},
+    kdl_format::read_build_trust,
     model::{Selection, validate_publisher},
     repo::{
         BuildAudit, BuildReceipt, CatalogCheckpoint, CatalogPin, Published, ReleaseProfile,
@@ -151,6 +150,48 @@ impl Publishers {
     }
 }
 
+/// The image a publisher edit applies to. A path names an offline image; the
+/// running system is edited through [`crate::system::RunningImage`].
+pub(crate) trait PublisherTarget {
+    /// The image root, whose `etc/cps` holds mirror configuration.
+    fn root(&self) -> &Path;
+
+    /// Run `edit` with the image locked and clean. Its flag is true for a
+    /// registered boot environment, whose revision each edit advances so that
+    /// snapshots taken before it fail the boot parent check.
+    fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()>;
+}
+
+impl PublisherTarget for Path {
+    fn root(&self) -> &Path {
+        self
+    }
+
+    fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()> {
+        let mut image = Image::open(self, true)?;
+        image
+            .root
+            .offline_path()
+            .context("omit --root to change the publishers of the running system")?;
+        ensure!(
+            !is_registered_btrfs(&image.root)?,
+            "boot this environment to change its publishers"
+        );
+        image.require_clean()?;
+        edit(&mut image, false)
+    }
+}
+
+impl PublisherTarget for PathBuf {
+    fn root(&self) -> &Path {
+        self
+    }
+
+    fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()> {
+        self.as_path().edit(edit)
+    }
+}
+
 pub(crate) fn list_publishers(root: &Path) -> Result<Vec<PublisherInfo>> {
     let image = Image::open_query(root)?;
     image.require_clean()?;
@@ -166,13 +207,18 @@ pub(crate) fn list_publishers(root: &Path) -> Result<Vec<PublisherInfo>> {
 }
 
 #[cfg(test)]
-pub(crate) fn add_publisher(root: &Path, name: &str, repo: &Path, key: &Path) -> Result<()> {
-    add_publisher_with_build_trust(root, name, repo, key, None)
+pub(crate) fn add_publisher(
+    target: &(impl PublisherTarget + ?Sized),
+    name: &str,
+    repo: &Path,
+    key: &Path,
+) -> Result<()> {
+    add_publisher_with_build_trust(target, name, repo, key, None)
 }
 
 /// Verify a URL mirror before admitting its publisher to the image.
 pub(crate) fn add_publisher_from_url(
-    root: &Path,
+    target: &(impl PublisherTarget + ?Sized),
     name: &str,
     url: &str,
     trusted_root: &Path,
@@ -181,6 +227,7 @@ pub(crate) fn add_publisher_from_url(
     policy: Option<&Path>,
 ) -> Result<PathBuf> {
     validate_publisher(name)?;
+    let root = target.root();
     let image = Image::open_query(root)?;
     image.require_clean()?;
     let configured = image.publishers()?;
@@ -235,18 +282,19 @@ pub(crate) fn add_publisher_from_url(
         }
         Err(error) => return Err(error.into()),
     }
-    add_publisher_with_build_trust(root, name, &cache, key, policy)?;
+    add_publisher_with_build_trust(target, name, &cache, key, policy)?;
     Ok(cache)
 }
 
 pub(crate) fn add_publisher_with_build_trust(
-    root: &Path,
+    target: &(impl PublisherTarget + ?Sized),
     name: &str,
     repo: &Path,
     key: &Path,
     policy: Option<&Path>,
 ) -> Result<()> {
-    edit_publisher_order(root, |image, configured, registered| {
+    target.edit(&mut |image, registered| {
+        let configured = image.publishers()?;
         check_new_publisher(image, &configured, name)?;
         let mut publisher = Publisher::from_config(name, repo, key)?;
         if let Some(path) = policy {
@@ -294,15 +342,21 @@ fn check_new_publisher(image: &Image, configured: &Publishers, name: &str) -> Re
 
 /// Move one or more configured publishers to authenticated replacement caches.
 pub(crate) fn set_publisher_repositories(
-    root: &Path,
+    target: &(impl PublisherTarget + ?Sized),
     replacements: &[(String, PathBuf)],
 ) -> Result<()> {
     ensure!(
         !replacements.is_empty(),
         "specify at least one repository to change"
     );
-    let mut image = Image::open(root, true)?;
-    image.require_clean()?;
+    target.edit(&mut |image, registered| replace_repositories(image, replacements, registered))
+}
+
+fn replace_repositories(
+    image: &mut Image,
+    replacements: &[(String, PathBuf)],
+    registered: bool,
+) -> Result<()> {
     let state = image.state()?;
     let mut publishers = state.publishers.as_slice().to_vec();
     let mut specified = BTreeSet::new();
@@ -366,19 +420,29 @@ pub(crate) fn set_publisher_repositories(
         };
         check().with_context(|| format!("checking replacement catalog for {}", publisher.name))?;
     }
-    save(&mut image, publishers, &[], false)
+    save(image, publishers, &[], registered)
 }
 
 /// Replace the locally provisioned builder policy. Audit installed packages
 /// first unless the administrator explicitly scopes the change to future plans.
 pub(crate) fn set_publisher_build_trust(
-    root: &Path,
+    target: &(impl PublisherTarget + ?Sized),
     name: &str,
     policy: &Path,
     future_only: bool,
 ) -> Result<()> {
-    let mut image = Image::open(root, true)?;
-    image.require_clean()?;
+    target.edit(&mut |image, registered| {
+        replace_build_trust(image, name, policy, future_only, registered)
+    })
+}
+
+fn replace_build_trust(
+    image: &mut Image,
+    name: &str,
+    policy: &Path,
+    future_only: bool,
+    registered: bool,
+) -> Result<()> {
     let state = image.state()?;
     let mut publishers = state.publishers.as_slice().to_vec();
     let publisher = &mut publishers[position(state.publishers.as_slice(), name)?];
@@ -387,7 +451,7 @@ pub(crate) fn set_publisher_build_trust(
         Vec::new()
     } else {
         let profile = catalogs::read_profile(&image.db, &state)?;
-        let audit = audit(&image, &state, publisher, profile.as_ref(), &trust, true)?;
+        let audit = audit(image, &state, publisher, profile.as_ref(), &trust, true)?;
         ensure!(
             audit.failures.is_empty(),
             "installed build audit failed for {name}\n{}",
@@ -398,10 +462,10 @@ pub(crate) fn set_publisher_build_trust(
     if publisher.build_trust.as_ref() != Some(&trust) {
         publisher.build_trust = Some(trust);
         save(
-            &mut image,
+            image,
             state.publishers.with_publishers(publishers)?,
             &receipts,
-            false,
+            registered,
         )?;
     } else if !receipts.is_empty() {
         let tx = image.db.transaction()?;
@@ -535,7 +599,7 @@ fn audit_archived<'a>(
                         if let Some((catalog, hash)) = &found
                             && hash != applied_hash
                         {
-                            applied.check_successor(catalog, applied_hash).context(
+                            applied.check_successor(catalog).context(
                                 "checking archived build admission against the applied catalog",
                             )?;
                         }
@@ -573,8 +637,9 @@ fn audit_archived<'a>(
     Ok((audit, missing))
 }
 
-pub(crate) fn prefer_publisher(root: &Path, name: &str) -> Result<()> {
-    edit_publisher_order(root, |image, configured, registered| {
+pub(crate) fn prefer_publisher(target: &(impl PublisherTarget + ?Sized), name: &str) -> Result<()> {
+    target.edit(&mut |image, registered| {
+        let configured = image.publishers()?;
         let mut publishers = configured.as_slice().to_vec();
         let position = position(&publishers, name)?;
         let first = configured.signed_publishers().len();
@@ -595,33 +660,37 @@ pub(crate) fn prefer_publisher(root: &Path, name: &str) -> Result<()> {
     })
 }
 
-pub(crate) fn remove_publisher(root: &Path, name: &str) -> Result<()> {
-    edit_publisher_order(root, |image, configured, registered| {
-        let mut publishers = configured.as_slice().to_vec();
-        let position = position(&publishers, name)?;
+pub(crate) fn remove_publisher(target: &(impl PublisherTarget + ?Sized), name: &str) -> Result<()> {
+    target.edit(&mut |image, registered| remove(image, name, registered))
+}
+
+/// Remove a publisher that no installed package comes from.
+fn remove(image: &mut Image, name: &str, registered: bool) -> Result<()> {
+    let configured = image.publishers()?;
+    let mut publishers = configured.as_slice().to_vec();
+    let position = position(&publishers, name)?;
+    ensure!(
+        position >= configured.signed_publishers().len(),
+        "the signed release profile fixes this image's publishers and their order"
+    );
+    ensure!(
+        publishers.len() > 1,
+        "cannot remove the image's last publisher"
+    );
+    for (package_name, package) in image.installed()? {
+        package.verify(&package_name, &configured)?;
         ensure!(
-            position >= configured.signed_publishers().len(),
-            "the signed release profile fixes this image's publishers and their order"
+            package.published.manifest.publisher != name,
+            "cannot remove publisher {name} while {package_name} is installed"
         );
-        ensure!(
-            publishers.len() > 1,
-            "cannot remove the image's last publisher"
-        );
-        for (package_name, package) in image.installed()? {
-            package.verify(&package_name, &configured)?;
-            ensure!(
-                package.published.manifest.publisher != name,
-                "cannot remove publisher {name} while {package_name} is installed"
-            );
-        }
-        publishers.remove(position);
-        save(
-            image,
-            configured.with_publishers(publishers)?,
-            &[],
-            registered,
-        )
-    })
+    }
+    publishers.remove(position);
+    save(
+        image,
+        configured.with_publishers(publishers)?,
+        &[],
+        registered,
+    )
 }
 
 fn position(publishers: &[Publisher], name: &str) -> Result<usize> {
@@ -630,41 +699,6 @@ fn position(publishers: &[Publisher], name: &str) -> Result<usize> {
         .iter()
         .position(|publisher| publisher.name == name)
         .with_context(|| format!("publisher {name} is not configured"))
-}
-
-fn edit_publisher_order(
-    path: &Path,
-    edit: impl FnOnce(&mut Image, Publishers, bool) -> Result<()>,
-) -> Result<()> {
-    let mut image = Image::open(path, true)?;
-    image.require_clean()?;
-    let publishers = image.publishers()?;
-    if publishers.release_profile().is_none() || !is_registered_btrfs(&image.root)? {
-        return edit(&mut image, publishers, false);
-    }
-
-    let target = image.root.as_file().metadata()?;
-    // Acquire the ESP before reopening the image, as activation does.
-    drop(image);
-    let boot = read_image_definition(Path::new(crate::system::CONFIG))?
-        .boot_btrfs
-        .context("configure boot-btrfs to edit publishers on the installed image")?;
-    with_running_environment(
-        &boot.volume,
-        &boot.esp,
-        boot.activation.root_partuuid.as_deref(),
-        |root, id, revision| {
-            let running = root.as_file().metadata()?;
-            ensure!(
-                (target.dev(), target.ino()) == (running.dev(), running.ino()),
-                "boot the selected image before changing its local publishers"
-            );
-            let mut image = Image::open_for_live_apply(root, id, revision)?;
-            image.require_clean()?;
-            let publishers = image.publishers()?;
-            edit(&mut image, publishers, true)
-        },
-    )
 }
 
 fn save(
