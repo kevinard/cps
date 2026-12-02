@@ -43,6 +43,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if 'Referer' in self.headers:
+            self.send_response(400)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         with lock:
             counts[self.path] = counts.get(self.path, 0) + 1
             hit = counts[self.path]

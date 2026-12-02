@@ -21,6 +21,7 @@ const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VE
 pub(crate) fn https_client() -> ClientBuilder {
     Client::builder()
         .user_agent(USER_AGENT)
+        .referer(false)
         .https_only(true)
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
