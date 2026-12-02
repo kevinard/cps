@@ -16,8 +16,8 @@ use rustix::{
     fs::{
         AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat, XattrFlags, chownat,
         fchmod, fchown, fgetxattr, flistxattr, fremovexattr, fsetxattr, fstat, ioctl_ficlone,
-        linkat, listxattr, mkdirat, open, openat2, readlinkat, renameat, renameat_with, statat,
-        symlinkat, unlinkat,
+        linkat, listxattr, listxattr_query, mkdirat, open, openat2, readlinkat, renameat,
+        renameat_with, statat, symlinkat, unlinkat,
     },
     io::Errno,
     process::{Gid, Uid, geteuid},
@@ -331,9 +331,8 @@ impl Root {
                 Err(error) => Err(error.into()),
             };
         }
-        // An empty buffer queries the size without allocating or reading values.
-        let empty: &mut [u8] = &mut [];
-        match listxattr(Self::fd_path(entry), empty) {
+        // Query the size of the name list without reading it.
+        match listxattr_query(Self::fd_path(entry)) {
             Ok(size) => Ok(size != 0),
             Err(Errno::NOTSUP) => Ok(false),
             Err(error) => Err(error.into()),

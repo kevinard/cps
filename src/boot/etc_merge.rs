@@ -25,8 +25,9 @@ use rustix::{
     fs::{
         AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat, Timespec, Timestamps,
         XattrFlags, chmodat, chownat, fchmod, fchown, fstat, fstatfs, futimens, ioctl_ficlone,
-        lgetxattr, linkat, llistxattr, lremovexattr, lsetxattr, mkdirat, mknodat, openat, openat2,
-        readlinkat, renameat_with, statat, symlinkat, syncfs, unlinkat, utimensat,
+        lgetxattr, lgetxattr_query, linkat, llistxattr, llistxattr_query, lremovexattr, lsetxattr,
+        mkdirat, mknodat, openat, openat2, readlinkat, renameat_with, statat, symlinkat, syncfs,
+        unlinkat, utimensat,
     },
     io::Errno,
     process::{Gid, Uid},
@@ -1289,8 +1290,7 @@ fn visit(
 
 /// Extended attribute names and values of an entry, without following a symlink.
 fn xattrs(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let empty: &mut [u8] = &mut [];
-    let size = match llistxattr(path, empty) {
+    let size = match llistxattr_query(path) {
         Ok(size) => size,
         Err(Errno::NOTSUP) => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("listing attributes of {path:?}")),
@@ -1308,8 +1308,7 @@ fn xattrs(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         let name = std::str::from_utf8(name)
             .context("non-UTF-8 extended attribute name")?
             .to_owned();
-        let empty: &mut [u8] = &mut [];
-        let length = match lgetxattr(path, name.as_str(), empty) {
+        let length = match lgetxattr_query(path, name.as_str()) {
             Ok(length) => length,
             Err(Errno::NODATA) => continue,
             Err(error) => return Err(error).with_context(|| format!("reading {name}")),
