@@ -37,3 +37,7 @@ zstd = { version = "0.13.3", default-features = false }
 [[example]]
 name = "tuf-fixture"
 path = "tests/support/tuf_fixture.rs"
+
+[lints.rust]
+# cargo-fuzz builds the crate with `--cfg fuzzing`; see fuzz/README.md.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

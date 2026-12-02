@@ -193,6 +193,8 @@ mod archive;
 mod bootstrap;
 mod cache;
 mod delta;
+#[cfg(fuzzing)]
+pub(crate) use delta::fuzz as fuzz_delta;
 mod deploy;
 mod mirrors;
 mod profile;

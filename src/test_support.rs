@@ -47,3 +47,51 @@ impl Mutator {
         output
     }
 }
+
+/// Check the seed inputs of the fuzz target `name` in `fuzz/seeds/<name>`.
+/// With `CPS_UPDATE_GOLDEN` set, `generate` first rewrites them. `target`
+/// must accept every seed and keep its own invariants for `mutations`
+/// mutated copies of each, so the fuzz targets also run under `cargo test`.
+pub(crate) fn fuzz_seeds(
+    name: &str,
+    target: fn(&[u8]) -> bool,
+    mutations: usize,
+    generate: impl FnOnce() -> anyhow::Result<Vec<Vec<u8>>>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fuzz/seeds")
+        .join(name);
+    if std::env::var_os("CPS_UPDATE_GOLDEN").is_some() {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        for (index, seed) in generate()?.iter().enumerate() {
+            std::fs::write(dir.join(format!("seed-{index}")), seed)?;
+        }
+    }
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .with_context(|| format!("reading {}; set CPS_UPDATE_GOLDEN=1", dir.display()))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<std::io::Result<_>>()?;
+    paths.sort();
+    anyhow::ensure!(!paths.is_empty(), "{} has no seeds", dir.display());
+    let mut mutator = Mutator::new(
+        name.bytes()
+            .fold(0, |seed: u64, byte| seed.wrapping_mul(31) ^ u64::from(byte)),
+    );
+    for path in paths {
+        let seed = std::fs::read(&path)?;
+        assert!(
+            target(&seed),
+            "the {name} fuzz target rejects {}; set CPS_UPDATE_GOLDEN=1 to regenerate its seeds",
+            path.display()
+        );
+        for _ in 0..mutations {
+            target(&mutator.mutate(&seed));
+        }
+    }
+    Ok(())
+}

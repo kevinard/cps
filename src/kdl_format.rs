@@ -636,6 +636,22 @@ fn schema_header(version: u32, kind: &str) -> KdlNode {
 }
 
 /// The canonical KDL text of a manifest, whose bytes are signed and digested.
+/// Fuzz entry point: whatever parses as a package manifest writes back to
+/// text that parses the same. Returns whether `data` parsed.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_manifest(data: &[u8]) -> bool {
+    let Some(manifest) = str::from_utf8(data)
+        .ok()
+        .and_then(|text| parse_manifest(text).ok())
+    else {
+        return false;
+    };
+    let _ = manifest.validate(false);
+    let written = manifest_text(&manifest);
+    assert_eq!(parse_manifest(&written).ok().as_ref(), Some(&manifest));
+    true
+}
+
 pub(crate) fn manifest_text(manifest: &Manifest) -> String {
     let mut doc = KdlDocument::new();
     doc.nodes_mut()
@@ -1496,21 +1512,13 @@ mod tests {
     }
 
     #[test]
-    fn mutated_manifests_parse_or_fail_without_panicking() {
-        let golden = include_bytes!("../tests/golden/package-manifest.kdl");
-        let mut mutator = crate::test_support::Mutator::new(0xcd1);
+    fn fuzz_seeds_parse_and_mutations_round_trip() -> Result<()> {
         // The KDL parser is slow in debug builds, so a few hundred cases.
-        for _ in 0..300 {
-            let mutated = mutator.mutate(golden);
-            if let Ok(text) = std::str::from_utf8(&mutated)
-                && let Ok(manifest) = parse_manifest(text)
-            {
-                let _ = manifest.validate(false);
-                // What parses writes back to text that parses the same.
-                let written = manifest_text(&manifest);
-                assert_eq!(parse_manifest(&written).ok().as_ref(), Some(&manifest));
-            }
-        }
+        crate::test_support::fuzz_seeds("manifest", fuzz_manifest, 300, || {
+            Ok(vec![
+                include_bytes!("../tests/golden/package-manifest.kdl").to_vec(),
+            ])
+        })
     }
 
     #[test]

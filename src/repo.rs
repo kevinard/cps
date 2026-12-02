@@ -48,6 +48,8 @@ pub(crate) mod profiles;
 mod rebuild;
 pub(crate) mod release;
 mod shards;
+#[cfg(any(fuzzing, test))]
+pub(crate) use shards::{fuzz_root as fuzz_catalog_root, fuzz_shard as fuzz_catalog_shard};
 mod source_archive;
 pub(crate) use git_snapshots::{assign_git_version, lock_snapshot_series};
 pub(crate) use rebuild::build_recipe;

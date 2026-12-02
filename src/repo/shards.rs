@@ -274,6 +274,12 @@ pub(super) fn decode_shard(bytes: &[u8], hash: &str) -> Result<Arc<Shard>> {
     if let Some(shard) = cached(hash) {
         return Ok(shard);
     }
+    let shard = Arc::new(decode_uncached(bytes, hash)?);
+    insert(hash, shard.clone(), bytes.len() as u64);
+    Ok(shard)
+}
+
+fn decode_uncached(bytes: &[u8], hash: &str) -> Result<Shard> {
     let shard: Shard =
         serde_json::from_slice(bytes).with_context(|| format!("invalid catalog shard {hash}"))?;
     ensure!(
@@ -283,9 +289,23 @@ pub(super) fn decode_shard(bytes: &[u8], hash: &str) -> Result<Arc<Shard>> {
     shard
         .validate()
         .with_context(|| format!("checking catalog shard {hash}"))?;
-    let shard = Arc::new(shard);
-    insert(hash, shard.clone(), bytes.len() as u64);
     Ok(shard)
+}
+
+/// Fuzz entry point: decodes `data` as a signed catalog root envelope and
+/// its payload, without checking signatures. Returns whether both decoded.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_root(data: &[u8]) -> bool {
+    open(data)
+        .and_then(|opened| Root::decode(&opened.payload))
+        .is_ok()
+}
+
+/// Fuzz entry point: decodes `data` as a catalog shard. Returns whether it
+/// decoded.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_shard(data: &[u8]) -> bool {
+    decode_uncached(data, "fuzz").is_ok()
 }
 
 /// Read a shard that `repo` must hold, checking its digest.

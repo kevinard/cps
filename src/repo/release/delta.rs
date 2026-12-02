@@ -237,6 +237,41 @@ impl<W: Write> PatchWriter<'_, W> {
     }
 }
 
+/// The length of the base file every fuzzed patch applies to.
+#[cfg(any(fuzzing, test))]
+const FUZZ_BASE: usize = BLOCK * 8;
+
+/// The base file every fuzzed patch applies to.
+#[cfg(any(fuzzing, test))]
+fn fuzz_base() -> Vec<u8> {
+    (0..FUZZ_BASE).map(|i| (i * 7 % 251) as u8).collect()
+}
+
+/// Fuzz entry point: `data` is a little-endian `u32` output size followed by
+/// a patch against [`fuzz_base`]. Reconstruction never writes past the size
+/// and writes all of it when it succeeds. Returns whether it succeeded.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz(data: &[u8]) -> bool {
+    static BASE: std::sync::LazyLock<File> = std::sync::LazyLock::new(|| {
+        let mut file = tempfile::tempfile().expect("creating the fuzz base");
+        file.write_all(&fuzz_base()).expect("writing the fuzz base");
+        file
+    });
+    let Some((size, patch)) = data.split_first_chunk::<4>() else {
+        return false;
+    };
+    let size = u64::from(u32::from_le_bytes(*size));
+    // Each copy instruction may repeat the whole base, so bound the output.
+    if size > 16 << 20 {
+        return false;
+    }
+    let mut output = Vec::new();
+    let accepted = reconstruct(&BASE, FUZZ_BASE as u64, patch, &mut output, size).is_ok();
+    assert!(output.len() as u64 <= size);
+    assert!(!accepted || output.len() as u64 == size);
+    accepted
+}
+
 /// Sample aligned blocks in the old file and scan at byte offsets in the new file.
 fn encode(
     base_file: &File,
@@ -414,37 +449,22 @@ mod tests {
     }
 
     #[test]
-    fn mutated_patches_fail_cleanly_and_never_overrun() -> Result<()> {
-        let base: Vec<_> = (0..BLOCK * 8).map(|i| (i * 7 % 251) as u8).collect();
-        let mut new = base.clone();
-        new.splice(BLOCK..BLOCK, b"inserted bytes".iter().copied());
-        let (base_file, new_file) = (input(&base)?, input(&new)?);
-        let mut patch = Vec::new();
-        let (base_length, new_length) = (base.len() as u64, new.len() as u64);
-        assert!(encode(
-            &base_file,
-            base_length,
-            &new_file,
-            new_length,
-            &mut patch
-        )?);
-        let mut mutator = crate::test_support::Mutator::new(0x5eed);
-        for _ in 0..2000 {
-            let mutated = mutator.mutate(&patch);
-            let mut output = Vec::new();
-            let result = reconstruct(
-                &base_file,
+    fn fuzz_seeds_reconstruct_and_mutations_never_overrun() -> Result<()> {
+        crate::test_support::fuzz_seeds("delta", fuzz, 2000, || {
+            let base = fuzz_base();
+            let mut new = base.clone();
+            new.splice(BLOCK..BLOCK, b"inserted bytes".iter().copied());
+            let mut seed = (new.len() as u32).to_le_bytes().to_vec();
+            let (base_length, new_length) = (base.len() as u64, new.len() as u64);
+            ensure!(encode(
+                &input(&base)?,
                 base_length,
-                mutated.as_slice(),
-                &mut output,
+                &input(&new)?,
                 new_length,
-            );
-            assert!(output.len() as u64 <= new_length);
-            if result.is_ok() {
-                assert_eq!(output.len() as u64, new_length);
-            }
-        }
-        Ok(())
+                &mut seed
+            )?);
+            Ok(vec![seed])
+        })
     }
 
     #[test]

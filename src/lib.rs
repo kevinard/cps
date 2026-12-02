@@ -10,6 +10,9 @@ pub mod cli;
 mod clock;
 mod debug;
 mod file_caps;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz;
 mod generate;
 mod git_install;
 mod image;

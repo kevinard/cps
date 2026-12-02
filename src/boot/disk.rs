@@ -430,6 +430,38 @@ fn read_partitions(
     Ok(partitions)
 }
 
+/// The bytes a fuzzed partition table covers: the protective MBR, the
+/// primary header, and 128 entries of 128 bytes, in 512-byte sectors.
+#[cfg(any(fuzzing, test))]
+const FUZZ_TABLE: usize = 34 * 512;
+
+/// Fuzz entry point: `data` is the start of a 16 MiB disk with 512-byte
+/// sectors. Every partition read from it lies within the disk. Returns
+/// whether the primary GPT was accepted.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz(data: &[u8]) -> bool {
+    const DISK: u64 = 16 << 20;
+    static FILE: std::sync::LazyLock<File> = std::sync::LazyLock::new(|| {
+        let file = tempfile::tempfile().expect("creating the fuzz disk");
+        file.set_len(DISK).expect("sizing the fuzz disk");
+        file
+    });
+    let mut table = data[..data.len().min(FUZZ_TABLE)].to_vec();
+    table.resize(FUZZ_TABLE, 0);
+    FILE.write_all_at(&table, 0).expect("writing the fuzz disk");
+    let Ok(partitions) = read_primary_gpt(&FILE, DISK, SECTOR_SIZE) else {
+        return false;
+    };
+    for part in partitions.values() {
+        assert!(
+            part.offset
+                .checked_add(part.bytes)
+                .is_some_and(|end| end <= DISK)
+        );
+    }
+    true
+}
+
 /// Parse the primary GPT header and entry array, checking their CRCs.
 fn read_primary_gpt(
     disk: &File,
@@ -628,6 +660,18 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_seeds_read_and_damage_never_escapes_the_disk() -> Result<()> {
+        // Damage anywhere in the primary header or entries reads as an error,
+        // never a panic or an out-of-range extent.
+        crate::test_support::fuzz_seeds("gpt", fuzz, 300, || {
+            let dir = tempfile::tempdir()?;
+            let mut table = vec![0; FUZZ_TABLE];
+            gpt_image(dir.path(), SECTOR_SIZE)?.read_exact_at(&mut table, 0)?;
+            Ok(vec![table])
+        })
+    }
+
+    #[test]
     fn gpt_offsets_follow_the_logical_sector_size() -> Result<()> {
         let dir = tempfile::tempdir()?;
         for sector in [512, 4096] {
@@ -682,29 +726,6 @@ mod tests {
             assert!(read_primary_gpt(&disk, grown, sector).is_err());
         }
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        // Damage anywhere in the primary header or entries reads as an error,
-        // never a panic or an out-of-range extent.
-        let disk = gpt_image(dir.path(), 512)?;
-        let bytes = disk.metadata()?.len();
-        let mut table = vec![0; 34 * 512];
-        disk.read_exact_at(&mut table, 0)?;
-        let mut mutator = crate::test_support::Mutator::new(0x6e7);
-        for _ in 0..300 {
-            let mut damaged = mutator.mutate(&table);
-            damaged.resize(table.len(), 0);
-            let copy = tempfile::tempfile()?;
-            copy.set_len(bytes)?;
-            std::os::unix::fs::FileExt::write_all_at(&copy, &damaged, 0)?;
-            if let Ok(partitions) = read_primary_gpt(&copy, bytes, 512) {
-                for part in partitions.values() {
-                    assert!(
-                        part.offset
-                            .checked_add(part.bytes)
-                            .is_some_and(|end| end <= bytes)
-                    );
-                }
-            }
-        }
         // An image file is read with 512-byte sectors unless it is a block device.
         let disk = gpt_image(dir.path(), 512)?;
         assert_eq!(logical_sector_size(&disk)?, SECTOR_SIZE);

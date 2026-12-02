@@ -17,6 +17,7 @@ see [Test boot and rollback in a VM](boot-tests.md) and
 - [Run the unit tests](#run-the-unit-tests)
   - [Optional host tools for unit tests](#optional-host-tools-for-unit-tests)
 - [Run the shell scenarios](#run-the-shell-scenarios)
+- [Fuzz the parsers](#fuzz-the-parsers)
 - [Measure performance](#measure-performance)
 
 ## Build CPS
@@ -68,7 +69,8 @@ so the HTML manual stays in sync.
 [`src/main.rs`](../../src/main.rs) delegates straight to
 [`src/cli.rs`](../../src/cli.rs). The crate builds as a library for tests, but
 nothing is a public API: internal items are `pub(crate)` and test-only helpers
-sit behind `cfg(test)` so dead-code checks stay strict.
+sit behind `cfg(test)` so dead-code checks stay strict. The one exception is
+`cps::fuzz`, which exists only under `--cfg fuzzing` for the fuzz targets.
 
 - **Core types and KDL:** [`src/model.rs`](../../src/model.rs), [`src/kdl_format.rs`](../../src/kdl_format.rs), [`src/generate.rs`](../../src/generate.rs)
 - **Planning, applying, and verifying:** [`src/plan/`](../../src/plan), [`src/apply.rs`](../../src/apply.rs), [`src/triggers.rs`](../../src/triggers.rs), [`src/verify.rs`](../../src/verify.rs), [`src/image/`](../../src/image)
@@ -236,6 +238,45 @@ are internal helpers.
 | [`boot-image.sh`](../../tests/boot-image.sh) | Offline Btrfs disk images, reproducibility, cleanup | `btrfs-progs`, `dosfstools`, `mtools`, `sfdisk`, `setfattr` |
 
 </details>
+
+## Fuzz the parsers
+
+[`fuzz/`](../../fuzz) holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+targets for the parsers that read untrusted bytes:
+
+| Target | Input |
+| --- | --- |
+| `delta` | A binary delta, applied to a fixed base file |
+| `manifest` | KDL package manifest text |
+| `gpt` | The first 34 sectors of a disk's GPT |
+| `catalog_root` | A signed catalog root envelope |
+| `catalog_shard` | A catalog shard |
+
+Each target calls an entry point beside its parser that panics only when the
+parser breaks one of its own invariants, such as a delta writing past its
+declared size or a parsed manifest not reading back the same. The fuzzer
+reports any other panic, a hang, or excessive memory use as a crash.
+
+Install cargo-fuzz once (`cargo install --locked cargo-fuzz`). It builds with
+the pinned toolchain when the address sanitizer is off (`-s none`); the
+parsers are safe Rust, so the sanitizer adds little. Run one target until
+stopped, or for a fixed time:
+
+```sh
+cargo fuzz run -s none --target-dir target delta \
+    fuzz/corpus/delta fuzz/seeds/delta -- -max_total_time=600
+```
+
+The first directory collects inputs that reach new code and is ignored by
+Git. [`fuzz/seeds`](../../fuzz/seeds) holds valid starting inputs for each
+target. The unit tests check that every seed still parses and run a few
+hundred mutations of each through the same entry point, so the targets stay
+working under `cargo test`. After a format change, regenerate the seeds with
+`CPS_UPDATE_GOLDEN=1 cargo test --locked fuzz_seeds`.
+
+A crash is saved under `fuzz/artifacts/TARGET/`. Replay it with
+`cargo fuzz run -s none --target-dir target TARGET fuzz/artifacts/TARGET/FILE`,
+fix the parser, and add the input as a unit test.
 
 ## Measure performance
 

@@ -2545,6 +2545,40 @@ fn conditional_dependency_tracks_the_selected_runtime_version() -> Result<()> {
     Ok(())
 }
 
+/// The stored objects of `kind` in a repository with two published
+/// packages, one depending on the other.
+fn published_objects(kind: &str) -> Result<Vec<Vec<u8>>> {
+    let f = Fixture::new()?;
+    f.package(
+        "library/libdisplay",
+        "1.0.0-0",
+        f.file(LIBRARY, "ABI 1", "0644", "")?,
+    )?;
+    f.package(
+        "desktop/compositor",
+        "1.0.0-0",
+        dependency("require", "library/libdisplay", "1.0.0-0")
+            + &f.file(COMPOSITOR, "installed", "0755", "")?,
+    )?;
+    let mut paths: Vec<_> = fs::read_dir(f.repo.join(kind))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<std::io::Result<_>>()?;
+    paths.sort();
+    paths.iter().map(|object| Ok(fs::read(object)?)).collect()
+}
+
+#[test]
+fn catalog_fuzz_seeds_decode() -> Result<()> {
+    use crate::{repo, test_support::fuzz_seeds};
+
+    fuzz_seeds("catalog_root", repo::fuzz_catalog_root, 300, || {
+        published_objects("catalogs")
+    })?;
+    fuzz_seeds("catalog_shard", repo::fuzz_catalog_shard, 300, || {
+        published_objects(repo::SHARD_OBJECTS)
+    })
+}
+
 #[test]
 fn queries_signed_catalog_and_committed_installs_independently() -> Result<()> {
     use crate::query::{Scope, Status, list_packages, package_manifest};
