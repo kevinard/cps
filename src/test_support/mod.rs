@@ -1,5 +1,9 @@
 //! Code that tests across the crate share.
 
+mod fixture;
+
+pub(crate) use fixture::*;
+
 /// A small deterministic generator for mutation tests. Seeded runs repeat
 /// exactly, so a failure reproduces without a saved corpus.
 pub(crate) struct Mutator(u64);

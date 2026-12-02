@@ -51,7 +51,7 @@ fn prepare(copies: usize) -> Result<(Fixture, Vec<PathBuf>)> {
     let update = plan(&f.root, Request::Update)?;
     let mut trials = Vec::new();
     for copy in 0..copies {
-        let trial = f._dir.path().join(format!("trial-{copy}"));
+        let trial = f.dir.path().join(format!("trial-{copy}"));
         crate::boot::stage_directory_copy(&f.root, &trial, &update)?;
         // Changes besides the package files, as a trigger would make them.
         fs::write(

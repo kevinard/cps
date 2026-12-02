@@ -27,7 +27,7 @@ fn position(plan: &Plan, path: &str) -> usize {
 /// Interrupt a worker applying `plan`, or aborting with `abort`, at a
 /// transition step, optionally without RENAME_EXCHANGE.
 fn interrupt_step(f: &Fixture, plan: &Plan, step: &str, fallback: bool, abort: bool) -> Result<()> {
-    let saved = f._dir.path().join("transition.json");
+    let saved = f.dir.path().join("transition.json");
     fs::write(&saved, serde_json::to_vec(plan)?)?;
     let mut env = vec![("CPS_TEST_INTERRUPT_STEP", step)];
     if fallback {
@@ -562,7 +562,7 @@ fn abort_restores_the_committed_revision_from_any_interruption() -> Result<()> {
         .map(|write| write.path.as_str())
         .collect();
     let last = *paths.last().expect("changed paths");
-    let saved = f._dir.path().join("update.json");
+    let saved = f.dir.path().join("update.json");
     for path in &paths {
         interrupt_apply_at(&f.root, &saved, &update, path)?;
         assert_eq!(abort_transaction(&f.root, false)?, Some(1), "{path}");
@@ -571,7 +571,7 @@ fn abort_restores_the_committed_revision_from_any_interruption() -> Result<()> {
     // Interrupt the abort itself after each path it restores.
     for path in &paths {
         interrupt_apply_at(&f.root, &saved, &update, last)?;
-        let saved = f._dir.path().join("abort.json");
+        let saved = f.dir.path().join("abort.json");
         fs::write(&saved, serde_json::to_vec(&update)?)?;
         let worker = crash_worker_command()?
             .env("CPS_TEST_IMAGE", &f.root)
@@ -616,7 +616,7 @@ fn drop_retained(f: &Fixture, contents: &[&[u8]]) -> Result<()> {
 #[test]
 fn abort_restores_replaced_contents_without_the_repository() -> Result<()> {
     let (f, update) = upgrade_fixture()?;
-    let saved = f._dir.path().join("update.json");
+    let saved = f.dir.path().join("update.json");
     interrupt_apply_at(&f.root, &saved, &update, COMPOSITOR)?;
     let offline = f.repo.with_extension("offline");
     fs::rename(&f.repo, &offline)?;
@@ -643,7 +643,7 @@ fn abort_restores_replaced_contents_without_the_repository() -> Result<()> {
 #[test]
 fn abort_lists_missing_payloads_and_local_contents_before_changing_anything() -> Result<()> {
     let (f, update) = upgrade_fixture()?;
-    let saved = f._dir.path().join("update.json");
+    let saved = f.dir.path().join("update.json");
     interrupt_apply_at(&f.root, &saved, &update, COMPOSITOR)?;
     drop_retained(&f, &[b"display ABI 1", b"compositor 1"])?;
     let offline = f.repo.with_extension("offline");

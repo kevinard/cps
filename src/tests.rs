@@ -6,120 +6,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use aws_lc_rs::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair},
-};
 
 use crate::{
-    Plan, Request, apply, apply::apply_with, create_image, model::digest, plan, publish, verify,
+    Plan, Request, apply, apply::apply_with, create_image, model::digest, plan, publish,
+    test_support::*, verify,
 };
 
-const CONFIG: &str = "etc/canopa/compositor.conf";
-const COMPOSITOR: &str = "usr/bin/canopa-compositor";
-const PLUGIN: &str = "usr/lib/canopa/plugin.so";
-const LIBRARY: &str = "usr/lib/libdisplay.so";
-const MANPAGE: &str = "usr/share/man/man1/canopa-compositor.1";
 pub(crate) const INTERRUPTED: i32 = 86;
-
-struct Fixture {
-    _dir: tempfile::TempDir,
-    repo: PathBuf,
-    root: PathBuf,
-    proto: PathBuf,
-    recipe: PathBuf,
-    private: PathBuf,
-    public: PathBuf,
-    /// A client's copy of the repository's version 1 trust root, created for
-    /// "canopa" and recreated for another publisher before its first
-    /// publication.
-    trust: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path();
-        let proto = path.join("proto");
-        fs::create_dir(&proto)?;
-        let private = path.join("private.der");
-        let public = path.join("public.der");
-        let random = SystemRandom::new();
-        let key = Ed25519KeyPair::generate_pkcs8(&random).expect("generate key");
-        fs::write(&private, key.as_ref())?;
-        let key = Ed25519KeyPair::from_pkcs8(key.as_ref()).expect("read generated key");
-        let mut spki = hex::decode("302a300506032b6570032100")?;
-        spki.extend_from_slice(key.public_key().as_ref());
-        fs::write(&public, spki)?;
-        let repo = path.join("repo");
-        let trust = path.join("trust.json");
-        fs::copy(crate::init_trust(&repo, "canopa", &private, None)?, &trust)?;
-        Ok(Self {
-            trust,
-            repo,
-            root: path.join("image"),
-            recipe: path.join("manifest.kdl"),
-            proto,
-            private,
-            public,
-            _dir: dir,
-        })
-    }
-
-    /// Make the repository's trust root name `publisher` while it has no catalog.
-    fn trust_publisher(&self, publisher: &str) -> Result<()> {
-        if self.repo.join("current").exists()
-            || crate::show_trust(&self.trust)?.contains(&format!("Publisher: {publisher}\n"))
-        {
-            return Ok(());
-        }
-        fs::remove_dir_all(self.repo.join("trust"))?;
-        fs::copy(
-            crate::init_trust(&self.repo, publisher, &self.private, None)?,
-            &self.trust,
-        )?;
-        Ok(())
-    }
-
-    fn package(&self, name: &str, version: &str, actions: String) -> Result<()> {
-        self.package_as("canopa", name, version, actions)
-    }
-
-    fn package_as(
-        &self,
-        publisher: &str,
-        name: &str,
-        version: &str,
-        actions: String,
-    ) -> Result<()> {
-        let manifest = format!(
-            "schema-version 1 kind=\"package-manifest\"\npackage {name:?} publisher={publisher:?} version={version:?} {{\n{actions}}}\n"
-        );
-        fs::write(&self.recipe, manifest)?;
-        self.trust_publisher(publisher)?;
-        publish(&self.repo, &self.proto, &self.recipe, &self.private)?;
-        Ok(())
-    }
-
-    fn file(&self, path: &str, bytes: &str, mode: &str, extra: &str) -> Result<String> {
-        let output = self.proto.join(path);
-        fs::create_dir_all(output.parent().unwrap())?;
-        fs::write(output, bytes)?;
-        Ok(format!("    file {path:?} mode={mode:?} {extra}\n"))
-    }
-
-    fn create(&self) -> Result<()> {
-        create_image(
-            &self.root,
-            &self.repo,
-            "canopa",
-            &self.trust,
-            "x86_64",
-            BTreeMap::from([("doc.man".to_owned(), false)]),
-        )?;
-        Ok(())
-    }
-}
 
 /// Image-wide and per-package facet rules configured on an image, without defaults.
 fn local_facets(root: &Path) -> Result<BTreeMap<String, bool>> {
@@ -130,16 +23,12 @@ fn local_facets(root: &Path) -> Result<BTreeMap<String, bool>> {
         .collect())
 }
 
-fn dependency(kind: &str, name: &str, version: &str) -> String {
-    format!("    {kind} {name:?} version=\"={version}\"\n")
-}
-
 #[test]
 fn read_only_opens_recover_a_commit_interrupted_by_a_crash() -> Result<()> {
     let f = Fixture::new()?;
     f.create()?;
     let state = crate::image::STATE_DIRECTORY;
-    let crashed = f._dir.path().join("crashed");
+    let crashed = f.dir.path().join("crashed");
     {
         // Spill a transaction's pages into the database file, then copy the
         // image while the transaction is open: the copy looks like a crash
@@ -676,12 +565,7 @@ fn hardlinks_follow_target_updates_and_resume_offline() -> Result<()> {
 
     package("2.0.0-0", "version two")?;
     let upgrade = plan_for(Request::Update)?;
-    interrupt_apply_at(
-        &f.root,
-        &f._dir.path().join("upgrade.json"),
-        &upgrade,
-        ALIAS,
-    )?;
+    interrupt_apply_at(&f.root, &f.dir.path().join("upgrade.json"), &upgrade, ALIAS)?;
     assert_eq!(fs::read_to_string(f.root.join(ALIAS))?, "version two");
     assert_eq!(fs::read_to_string(f.root.join(OTHER))?, "version one");
     assert!(verify(&f.root).is_err());
@@ -726,7 +610,7 @@ fn hardlinks_follow_target_updates_and_resume_offline() -> Result<()> {
     )?;
     let split = plan_for(Request::Update)?;
     assert!(split.summary().contains(&format!("Detach {ALIAS}")));
-    interrupt_apply_at(&f.root, &f._dir.path().join("split.json"), &split, NEW)?;
+    interrupt_apply_at(&f.root, &f.dir.path().join("split.json"), &split, NEW)?;
     let after = fs::metadata(f.root.join(ALIAS))?.ino();
     assert_eq!(apply(&f.root, &split)?, 5);
     assert_eq!(after, fs::metadata(f.root.join(ALIAS))?.ino());
@@ -1018,7 +902,7 @@ fn plans_pin_ordered_publishers_and_keep_installed_sources() -> Result<()> {
         "1.0.0-0",
         dependency("require", "desktop/compositor", "9.0.0-0"),
     )?;
-    let config = primary._dir.path().join("image.kdl");
+    let config = primary.dir.path().join("image.kdl");
     let definition = |extra_key: &Path| {
         format!(
             "schema-version 1 kind=\"image-config\"\npublisher \"canopa\" {{\n    repository \"repo\"\n    trust-root \"trust.json\"\n}}\n\
@@ -1169,7 +1053,7 @@ fn plans_pin_ordered_publishers_and_keep_installed_sources() -> Result<()> {
     let update = plan_for(Request::Update)?;
     interrupt_apply(
         &primary.root,
-        &primary._dir.path().join("update.json"),
+        &primary.dir.path().join("update.json"),
         &update,
     )?;
     assert!(
@@ -1489,7 +1373,7 @@ fn builder_policy_changes_are_atomic_and_wait_for_transaction_recovery() -> Resu
 
     let f = Fixture::new()?;
     let worker = Fixture::new()?;
-    let policy = f._dir.path().join("trust.kdl");
+    let policy = f.dir.path().join("trust.kdl");
     fs::write(
         &policy,
         format!(
@@ -1511,7 +1395,7 @@ fn builder_policy_changes_are_atomic_and_wait_for_transaction_recovery() -> Resu
     )?;
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("install.json"),
+        &f.dir.path().join("install.json"),
         &install,
         COMPOSITOR,
     )?;
@@ -1579,7 +1463,7 @@ fn build_receipts_survive_offline_transaction_recovery_and_follow_installed_pack
 
     let f = Fixture::new()?;
     let worker = Fixture::new()?;
-    let bundle = f._dir.path();
+    let bundle = f.dir.path();
     let bytes = "guarded executable";
     let action = f.file(COMPOSITOR, bytes, "0755", "")?;
     let manifest = format!(
@@ -1977,13 +1861,13 @@ fn autoremove_preserves_installed_roots_and_resumes_offline() -> Result<()> {
         cleanup.boot_reason(&stage_packages).as_deref(),
         Some("library/left is configured for staged changes")
     );
-    let staged = f._dir.path().join("staged-cleanup");
+    let staged = f.dir.path().join("staged-cleanup");
     crate::boot::stage_directory_copy(&f.root, &staged, &cleanup)?;
     assert!(!staged.join(LIBRARY).exists());
     assert!(f.root.join(LIBRARY).exists());
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("cleanup.json"),
+        &f.dir.path().join("cleanup.json"),
         &cleanup,
         LIBRARY,
     )?;
@@ -2071,7 +1955,7 @@ fn requires_one_compatible_backend_and_checks_removal_offline() -> Result<()> {
         "an installed backend already satisfies the dependency"
     );
 
-    let fresh = f._dir.path().join("fresh");
+    let fresh = f.dir.path().join("fresh");
     create_image(
         &fresh,
         &f.repo,
@@ -2087,7 +1971,7 @@ fn requires_one_compatible_backend_and_checks_removal_offline() -> Result<()> {
     assert!(fresh.join(ZETA).is_file());
     assert!(!fresh.join(ALPHA).exists());
 
-    let offline = f._dir.path().join("offline-repo");
+    let offline = f.dir.path().join("offline-repo");
     fs::rename(&f.repo, &offline)?;
     let error = format!("{:#}", plan(&f.root, remove_zeta()).unwrap_err());
     assert!(
@@ -2154,7 +2038,7 @@ fn virtual_packages_resolve_real_providers_and_preserve_dependencies_offline() -
         ["cps://canopa/backend/unversioned@9.0.0-0"]
     );
 
-    let fresh = f._dir.path().join("fresh");
+    let fresh = f.dir.path().join("fresh");
     create_image(
         &fresh,
         &f.repo,
@@ -2525,7 +2409,7 @@ fn conditional_dependency_tracks_the_selected_runtime_version() -> Result<()> {
     assert_eq!(fs::read_to_string(f.root.join(RUNTIME))?, "runtime v2");
     assert_eq!(fs::read_to_string(f.root.join(PLUGIN))?, "plugin v2");
 
-    fs::rename(&f.repo, f._dir.path().join("offline-repo"))?;
+    fs::rename(&f.repo, f.dir.path().join("offline-repo"))?;
     let remove = |names: &[&str]| Request::Remove {
         packages: names.iter().map(|name| name.to_string()).collect(),
     };
@@ -2647,7 +2531,7 @@ fn queries_signed_catalog_and_committed_installs_independently() -> Result<()> {
     let catalog = fs::read_to_string(f.repo.join("current"))?;
     fs::write(f.repo.join("catalogs").join(catalog.trim()), b"{}")?;
     assert!(list_packages(&f.root, Scope::Available).is_err());
-    fs::rename(&f.repo, f._dir.path().join("offline-repo"))?;
+    fs::rename(&f.repo, f.dir.path().join("offline-repo"))?;
     assert_eq!(list_packages(&f.root, Scope::Installed)?.len(), 2);
     let found = package_manifest(&f.root, "desktop/compositor", false)?;
     assert!(found.contains("version=\"1.0.0-0\"") && found.contains(COMPOSITOR));
@@ -3185,14 +3069,14 @@ fn changes_facets_without_resolving_new_packages_and_recovers_offline() -> Resul
     );
     assert!(enable.summary().contains(&format!("Add {MANPAGE}")));
     assert!(enable.catalogs.is_empty());
-    let staged = f._dir.path().join("staged");
+    let staged = f.dir.path().join("staged");
     crate::boot::stage_directory_copy(&f.root, &staged, &enable)?;
     assert!(!f.root.join(MANPAGE).exists());
     assert_eq!(fs::read_to_string(staged.join(MANPAGE))?, "manpage 1");
     assert!(local_facets(&staged)?.is_empty());
     assert!(crate::verify_pristine(&staged)?.is_empty());
 
-    interrupt_apply_at(&f.root, &f._dir.path().join("facet.json"), &enable, MANPAGE)?;
+    interrupt_apply_at(&f.root, &f.dir.path().join("facet.json"), &enable, MANPAGE)?;
     assert!(!f.root.join(ALIAS).exists());
     assert!(crate::query::list_facets(&f.root).is_err());
     fs::rename(&f.repo, f.repo.with_extension("offline"))?;
@@ -3373,7 +3257,7 @@ fn restores_disabled_config_proposals_and_moves_local_edits_after_upgrade() -> R
     );
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("resume-config.json"),
+        &f.dir.path().join("resume-config.json"),
         &enable,
         NEW_PATH,
     )?;
@@ -3432,7 +3316,7 @@ fn rejects_development_journals_and_verifies_completed_transactions() -> Result<
     )?;
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("plan.json"),
+        &f.dir.path().join("plan.json"),
         &install,
         COMPOSITOR,
     )?;
@@ -3622,7 +3506,7 @@ fn install_upgrade_and_resume_offline() -> Result<()> {
         "3.0.0-0",
         f.file(COMPOSITOR, "later publication", "0755", "")?,
     )?;
-    let saved = f._dir.path().join("upgrade.json");
+    let saved = f.dir.path().join("upgrade.json");
     let other = plan(&f.root, Request::Repair { packages: vec![] })?;
     interrupt_apply(&f.root, &saved, &upgrade)?;
     let interrupted = crate::transaction_progress(&f.root, &upgrade, false)?;
@@ -3715,7 +3599,7 @@ fn reconciles_preserved_config_metadata_atomically() -> Result<()> {
         b"local annotation",
         rustix::fs::XattrFlags::empty(),
     )?;
-    let alias = f._dir.path().join("outside-image");
+    let alias = f.dir.path().join("outside-image");
     fs::hard_link(&config, &alias)?;
     let mode =
         |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
@@ -3747,7 +3631,7 @@ fn reconciles_preserved_config_metadata_atomically() -> Result<()> {
     fs::write(&config, LOCAL)?;
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("upgrade.json"),
+        &f.dir.path().join("upgrade.json"),
         &upgrade,
         CONFIG,
     )?;
@@ -3820,7 +3704,7 @@ fn reviews_configuration_offline_in_a_staged_environment() -> Result<()> {
     fs::remove_file(f.root.join(OPTIONAL))?;
     fs::remove_file(f.root.join(RESTORE))?;
     package("2.0.0-0", "vendor version two")?;
-    let staged = f._dir.path().join("staged");
+    let staged = f.dir.path().join("staged");
     let upgrade = plan(&f.root, Request::Update)?;
     crate::boot::stage_directory_copy(&f.root, &staged, &upgrade)?;
     let proposals = list_config_updates(&staged)?;
@@ -3838,8 +3722,8 @@ fn reviews_configuration_offline_in_a_staged_environment() -> Result<()> {
     let accept = plan(&staged, review(CONFIG, ConfigChoice::Vendor))?;
     fs::write(&vendor_copy, "tampered")?;
     assert!(!list_config_updates(&staged)?[0].vendor_available);
-    let local_input = f._dir.path().join("local-input");
-    let vendor_input = f._dir.path().join("vendor-input");
+    let local_input = f.dir.path().join("local-input");
+    let vendor_input = f.dir.path().join("vendor-input");
     let diff_inputs = || {
         crate::config_diff_inputs(
             &staged,
@@ -3876,7 +3760,7 @@ fn reviews_configuration_offline_in_a_staged_environment() -> Result<()> {
     let offline = f.repo.with_extension("offline");
     fs::rename(&f.repo, &offline)?;
     assert_eq!(fetch_plan(&staged, &accept)?, 0);
-    let saved = f._dir.path().join("accept.json");
+    let saved = f.dir.path().join("accept.json");
     interrupt_apply_at(&staged, &saved, &accept, CONFIG)?;
     assert!(
         list_config_updates(&staged)
@@ -4022,7 +3906,7 @@ fn relocates_preserved_configuration_across_releases_and_resumes_offline() -> Re
     apply(&f.root, &plan(&f.root, Request::Update)?)?;
     assert_eq!(list_config_updates(&f.root)?.len(), 2);
     package("desktop/settings", "3.0.0-0", &MIDDLE, "v3", "0644", true)?;
-    let intermediate = f._dir.path().join("intermediate");
+    let intermediate = f.dir.path().join("intermediate");
     crate::boot::stage_directory_copy(&f.root, &intermediate, &plan(&f.root, Request::Update)?)?;
 
     package("desktop/preferences", "4.0.0-0", &NEW, "v4", "0600", true)?;
@@ -4064,7 +3948,7 @@ fn relocates_preserved_configuration_across_releases_and_resumes_offline() -> Re
         Ok(())
     };
 
-    let moved_twice = f._dir.path().join("moved-twice");
+    let moved_twice = f.dir.path().join("moved-twice");
     crate::boot::stage_directory_copy(
         &intermediate,
         &moved_twice,
@@ -4091,7 +3975,7 @@ fn relocates_preserved_configuration_across_releases_and_resumes_offline() -> Re
             .summary()
             .contains(&format!("Move config {} to {}", OLD[0], NEW[0]))
     );
-    let staged = f._dir.path().join("skipped-version");
+    let staged = f.dir.path().join("skipped-version");
     crate::boot::stage_directory_copy(&f.root, &staged, &direct)?;
     check_result(&staged)?;
     assert_eq!(
@@ -4101,7 +3985,7 @@ fn relocates_preserved_configuration_across_releases_and_resumes_offline() -> Re
     assert_eq!(fs::read_to_string(f.root.join(OLD[2]))?, "v2");
     assert_eq!(list_config_updates(&f.root)?[0].path, OLD[0]);
 
-    interrupt_apply_at(&f.root, &f._dir.path().join("move.json"), &direct, NEW[0])?;
+    interrupt_apply_at(&f.root, &f.dir.path().join("move.json"), &direct, NEW[0])?;
     assert_eq!(
         fs::read_to_string(f.root.join(OLD[0]))?,
         "administrator settings"
@@ -4137,7 +4021,7 @@ fn configuration_move_identities_are_unique_within_a_publisher() -> Result<()> {
         "1.0.0-0",
         extra.file(OTHER, "foreign defaults", "0644", MOVE)?,
     )?;
-    let config = primary._dir.path().join("image.kdl");
+    let config = primary.dir.path().join("image.kdl");
     fs::write(
         &config,
         format!(
@@ -4183,7 +4067,7 @@ fn configuration_move_identities_are_unique_within_a_publisher() -> Result<()> {
 #[test]
 fn rejects_the_old_image_state_layout_and_format() -> Result<()> {
     let f = Fixture::new()?;
-    let config = f._dir.path().join("image.kdl");
+    let config = f.dir.path().join("image.kdl");
     fs::write(
         &config,
         "schema-version 1 kind=\"image-config\"\nimage-state \"legacy\"\npublisher \"canopa\" {\n repository \"repo\"\n trust-root \"trust.json\"\n}\n",
@@ -4321,7 +4205,7 @@ fn prunes_only_empty_created_directories_and_recovers_after_parent_removal() -> 
     assert!(!removal.summary().contains("Prune if empty opt/shared"));
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("remove.json"),
+        &f.dir.path().join("remove.json"),
         &removal,
         "opt/example",
     )?;
@@ -4417,7 +4301,7 @@ fn repair_installed_files_and_resume_offline() -> Result<()> {
     assert!(!f.root.join("usr/lib/canopa").exists());
     assert_eq!(fs::metadata(&dir)?.mode() & 0o777, 0o770);
     fs::write(&blob, "plugin 1")?;
-    interrupt_apply(&f.root, &f._dir.path().join("repair.json"), &repair)?;
+    interrupt_apply(&f.root, &f.dir.path().join("repair.json"), &repair)?;
     assert_eq!(fs::read_to_string(f.root.join(COMPOSITOR))?, "compositor 1");
     // Libraries go before executables, and the link sorts after COMPOSITOR.
     assert_eq!(fs::read_to_string(f.root.join(PLUGIN))?, "plugin 1");
@@ -4788,7 +4672,7 @@ fn builder_keys_must_differ_from_every_key_of_the_pinned_trust_root() -> Result<
     f.package("demo/base", "1.0.0-0", String::new())?;
     extra.package_as("extras", "demo/extra", "1.0.0-0", String::new())?;
     f.create()?;
-    let policy = f._dir.path().join("build-trust.kdl");
+    let policy = f.dir.path().join("build-trust.kdl");
     for (builder, rejected) in [(&extra.public, true), (&f.public, false)] {
         fs::write(
             &policy,
@@ -4931,7 +4815,7 @@ fn transactions_record_fingerprints_that_quick_verification_trusts() -> Result<(
 #[test]
 fn copied_roots_do_not_trust_the_source_fingerprints() -> Result<()> {
     let f = fingerprint_fixture()?;
-    let copy = f._dir.path().join("copy");
+    let copy = f.dir.path().join("copy");
     let status = Command::new("cp")
         .arg("-a")
         .arg(&f.root)
@@ -4984,7 +4868,7 @@ fn journal_records_only_changes_to_the_committed_state() -> Result<()> {
     )?;
     interrupt_apply_at(
         &f.root,
-        &f._dir.path().join("plan.json"),
+        &f.dir.path().join("plan.json"),
         &saved,
         "usr/share/two",
     )?;
