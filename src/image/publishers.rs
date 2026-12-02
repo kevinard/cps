@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{RenameFlags, renameat_with, syncfs};
 
 use super::{Image, Publisher, Publishers, Settings, State, builds, catalogs};
@@ -167,16 +167,18 @@ impl PublisherTarget for Path {
         self
     }
 
+    /// A boot environment changes its publishers only while it runs, under
+    /// the environments lock. A root that no boot environment holds yet, such
+    /// as a running system before its first capture, is edited directly.
     fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()> {
         let mut image = Image::open(self, true)?;
-        image
-            .root
-            .offline_path()
-            .context("omit --root to change the publishers of the running system")?;
-        ensure!(
-            !is_registered_btrfs(&image.root)?,
-            "boot this environment to change its publishers"
-        );
+        if is_registered_btrfs(&image.root)? {
+            bail!(if image.root.offline_path().is_ok() {
+                "boot this environment to change its publishers"
+            } else {
+                "omit --root to change the publishers of the running system"
+            });
+        }
         image.require_clean()?;
         edit(&mut image, false)
     }
