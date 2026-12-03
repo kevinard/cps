@@ -1162,7 +1162,7 @@ fn keep_displaced(
 /// Keep the file `node` at `path` beneath `from` as the staging entry named
 /// by its digest.
 fn keep_file(from: &Root, path: &str, node: &Node, stage: &Root, how: Keep) -> Result<()> {
-    let Node::File { sha256, .. } = node else {
+    let Node::File { sha256, size, .. } = node else {
         unreachable!("only files are kept");
     };
     match how {
@@ -1170,9 +1170,20 @@ fn keep_file(from: &Root, path: &str, node: &Node, stage: &Root, how: Keep) -> R
         Keep::Copy if stage.exists(sha256)? => Ok(()),
         Keep::Copy => {
             let dir = Root::fd_path(stage.as_file());
+            let source = from.file(path)?;
             let mut file = NamedTempFile::new_in(&dir)?;
-            copy_payload(&from.file(path)?, node, file.as_file_mut())
-                .with_context(|| format!("keeping the displaced contents of {path}"))?;
+            // A reflink shares the displaced file's blocks, so keeping a
+            // large tree on Btrfs takes no space. Either copy is checked.
+            if rustix::fs::ioctl_ficlone(file.as_file(), &source).is_ok() {
+                ensure!(
+                    file.as_file().metadata()?.len() == *size
+                        && digest_reader(file.as_file_mut())? == *sha256,
+                    "the displaced contents of {path} changed"
+                );
+            } else {
+                copy_payload(&source, node, file.as_file_mut())
+                    .with_context(|| format!("keeping the displaced contents of {path}"))?;
+            }
             file.as_file().sync_all()?;
             file.persist_noclobber(dir.join(sha256))?;
             Ok(())
