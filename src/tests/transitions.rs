@@ -637,6 +637,18 @@ fn abort_restores_replaced_contents_without_the_repository() -> Result<()> {
         fs::read_to_string(f.root.join(CONFIG))?,
         "administrator edit"
     );
+    // So does one that the interruption left under a staging name, before
+    // the transaction kept it under its digest.
+    let stage = f.root.join("usr/lib/sysimage/cps/stage");
+    for name in [crate::image::root::WRITING, crate::image::root::RETIRED] {
+        interrupt_apply_at(&f.root, &saved, &revert, CONFIG)?;
+        fs::rename(stage.join(digest(b"administrator edit")), stage.join(name))?;
+        assert_eq!(abort_transaction(&f.root, false)?, Some(1), "{name}");
+        assert_eq!(
+            fs::read_to_string(f.root.join(CONFIG))?,
+            "administrator edit"
+        );
+    }
     Ok(())
 }
 

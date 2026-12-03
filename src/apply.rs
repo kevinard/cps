@@ -871,6 +871,7 @@ fn resume_pending(
         image.update_pending(&pending.progress)?;
     }
     let stage = image.stage()?;
+    keep_interrupted_replacement(&stage)?;
     let transaction = Transaction {
         base: state,
         next: &next,
@@ -953,6 +954,7 @@ fn abort_pending(
         .context("rebuilding the pending state from the committed revision")?;
     let inverse = plan.inverse(base, &next)?;
     let stage = image.stage()?;
+    keep_interrupted_replacement(&stage)?;
     let mut payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
     if fetch && !payloads.missing.is_empty() {
         fetch_abort_payloads(&image.root, &payloads.missing)?;
@@ -1101,6 +1103,19 @@ struct MissingPayload<'a> {
     node: &'a Node,
     /// The committed package that declares these contents, if any.
     owner: Option<(&'a Publisher, String)>,
+}
+
+/// Keep a file that an interrupted write left under a staging name under
+/// its digest instead. Between exchanging a path and keeping what it
+/// replaced, the only copy of a replaced local edit is there, and the next
+/// write would reuse the name. Recovery runs this before any write.
+fn keep_interrupted_replacement(stage: &Root) -> Result<()> {
+    for name in [root::WRITING, root::RETIRED] {
+        if let Some(Node::File { sha256, .. }) = stage.inspect(name)? {
+            stage.keep_staged(name, Some(&sha256))?;
+        }
+    }
+    Ok(())
 }
 
 struct AbortPayloads<'a> {

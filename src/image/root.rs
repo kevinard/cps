@@ -232,6 +232,10 @@ pub(crate) struct Inspected {
 /// The staging entry that holds the object a write replaced or removed.
 pub(crate) const RETIRED: &str = "retired";
 
+/// The staging entry where a write builds its new object. Once exchanged
+/// into place, it briefly holds the replaced object before [`RETIRED`] does.
+pub(crate) const WRITING: &str = "write";
+
 /// What a concurrent writer to a path changes: which object it is, its
 /// type and permissions, its size, and its modification time. Renames and
 /// links change only the ctime, which this leaves out.
@@ -730,7 +734,7 @@ impl Root {
         let (parent, leaf) = self.parent(path)?;
         // A crash can leave an incomplete temporary object. The destination
         // is either untouched or has the complete object after rename.
-        const TEMP: &str = "write";
+        const TEMP: &str = WRITING;
         self.stage_object(staging, TEMP, path, node, payload)?;
         syncs.parent_of(path);
         syncs.staging = true;
@@ -781,7 +785,7 @@ impl Root {
     ) -> Result<()> {
         validate_path(path)?;
         let (parent, leaf) = self.parent(path)?;
-        const TEMP: &str = "write";
+        const TEMP: &str = WRITING;
         self.stage_object(staging, TEMP, path, node, payload)?;
         renameat(staging, TEMP, &parent, leaf)?;
         syncs.parent_of(path);
@@ -859,7 +863,7 @@ impl Root {
     ) -> Result<()> {
         validate_path(relative)?;
         let (parent, leaf) = tree.parent(relative)?;
-        const TEMP: &str = "write";
+        const TEMP: &str = WRITING;
         self.stage_object(staging, TEMP, relative, node, payload)?;
         renameat_with(staging, TEMP, &parent, leaf, RenameFlags::NOREPLACE)
             .with_context(|| format!("assembling {relative}"))?;
