@@ -25,12 +25,13 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
+    os::fd::AsRawFd,
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{AtFlags, FileType, Mode, OFlags, Stat, chownat, fstat, openat, statat},
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, chownat, fchmod, fstat, openat, statat},
     io::Errno,
     process::{Gid, Uid, geteuid},
 };
@@ -184,8 +185,8 @@ fn hand_over_entry(
 
 /// Give a package path the owner, group and mode its manifest names, and
 /// the set-ID bits and file capabilities it declares. Those privileges go
-/// only to a file whose open descriptor holds the package's contents, since
-/// the final check runs after this.
+/// only to a file that nobody else can change and that holds the package's
+/// contents, since the final check runs after this.
 fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
     match node {
         Node::File {
@@ -198,6 +199,9 @@ fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
         } if owner != ROOT || group != ROOT || mode & 0o6000 != 0 || capabilities.is_some() => {
             let mut file = root.file(path)?;
             if mode & 0o6000 != 0 || capabilities.is_some() {
+                ensure!(fstat(&file)?.st_uid == 0, "/{path} does not belong to root");
+                fchmod(&file, Mode::from_raw_mode(0o600))?;
+                require_no_writers(&file).with_context(|| format!("checking /{path}"))?;
                 ensure!(
                     crate::model::digest_reader(&mut file)? == *sha256,
                     "/{path} does not hold its package's contents"
@@ -214,5 +218,43 @@ fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
             root.set_link_owner(path, uid, gid)
         }
         _ => Ok(()),
+    }
+}
+
+/// Fail if any process holds `file` open for writing. A descriptor that the
+/// creator opened before the handover stays writable after root takes the
+/// file, and the kernel refuses a read lease while such a descriptor exists.
+fn require_no_writers(file: &File) -> Result<()> {
+    // SAFETY: F_SETLEASE takes an integer argument and accesses no memory.
+    let lease =
+        |kind: libc::c_int| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, kind) };
+    if lease(libc::F_RDLCK) == -1 {
+        let error = std::io::Error::last_os_error();
+        ensure!(
+            error.raw_os_error() != Some(libc::EAGAIN),
+            "a process has it open for writing"
+        );
+        return Err(error).context("taking a read lease");
+    }
+    if lease(libc::F_UNLCK) == -1 {
+        return Err(std::io::Error::last_os_error()).context("releasing a read lease");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_writers_are_detected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file");
+        let writer = File::create(&path)?;
+        let reader = File::open(&path)?;
+        let error = require_no_writers(&reader).unwrap_err();
+        assert!(error.to_string().contains("open for writing"), "{error:#}");
+        drop(writer);
+        require_no_writers(&reader)
     }
 }
