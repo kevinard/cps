@@ -183,17 +183,27 @@ fn hand_over_entry(
 }
 
 /// Give a package path the owner, group and mode its manifest names, and
-/// the set-ID bits and file capabilities it declares.
+/// the set-ID bits and file capabilities it declares. Those privileges go
+/// only to a file whose open descriptor holds the package's contents, since
+/// the final check runs after this.
 fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
     match node {
         Node::File {
+            sha256,
             mode,
             owner,
             group,
             capabilities,
             ..
         } if owner != ROOT || group != ROOT || mode & 0o6000 != 0 || capabilities.is_some() => {
-            root.set_file_metadata(&root.file(path)?, node)
+            let mut file = root.file(path)?;
+            if mode & 0o6000 != 0 || capabilities.is_some() {
+                ensure!(
+                    crate::model::digest_reader(&mut file)? == *sha256,
+                    "/{path} does not hold its package's contents"
+                );
+            }
+            root.set_file_metadata(&file, node)
         }
         Node::Dir { owner, group, .. } if owner != ROOT || group != ROOT => {
             let directory = root.dir(path)?;
