@@ -15,16 +15,16 @@ nothing matches.
 | `owner`, `contents`, `deps`, `rdeps` | An array of package IDs or paths |
 | `why` | The package's local request, signed profile role, dependents, recommenders, and the dependency path that keeps it installed |
 | `verify` | An array of findings, each with `is_error` and `message` |
-| `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision and pending transaction (plus `running`, `next_boot`, `trial`, `publishers`, and `publisher_error` on a live host); `status --plan PLAN` prints `TransactionProgress` |
+| `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision and pending transaction (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, `publishers`, and `publisher_error` on a live host); `status --plan PLAN` prints `TransactionProgress` |
 | `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
 | `publisher list` | An array of publishers: `name`, `repository` |
 | `publisher mirror list`, `publisher mirror rank` | Mirror candidates per publisher with source, status, timestamp, and latency |
-| `boot list` | An array of boot environments. `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |
+| `boot list` | An array of boot environments (`auto_staged` is `true` for unblessed auto-staged trials). `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |
 | `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff |
 | `kernel livepatch status` | The running kernel's `release`, `build_id` when available, `supported` flag, and `patches` with their `enabled` and `transition` flags |
 | `image diff` | Both images' metadata and their package and path changes |
-| `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, and `changes` |
+| `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, `changes`, and optional `staged_trial` when a pending auto-staged trial already matches the planned upgrade |
 | `recipe order` | An array of recipes, each with its packages and the recipes it follows |
 | `recipe rebuilds` | The changed packages, the packages to rebuild, and their recipes |
 | `repo withdrawals`, `repo obsoletions` | The current catalog's withdrawn package IDs with their manifest digests, or its obsoleted package IDs |

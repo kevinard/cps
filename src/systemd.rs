@@ -3,7 +3,7 @@ mod tmpfiles;
 
 pub(crate) use services::{
     LiveJobs, LiveServices, arm_staged_handover, request_staged_handover, require_boot_health,
-    require_luo_systemd, service_name,
+    require_luo_systemd, restart_restage_timer, service_name, stop_restage_timer,
 };
 pub(crate) use tmpfiles::validate_tmpfiles;
 use tmpfiles::{filter_tmpfiles, tmpfiles_locations};

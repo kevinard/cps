@@ -1,6 +1,7 @@
 use super::Action;
 use std::{
     collections::BTreeSet,
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -358,6 +359,32 @@ pub(crate) fn require_boot_health() -> Result<()> {
         ensure!(status.success(), "{unit} has not completed successfully");
     }
     Ok(())
+}
+
+/// Start or reset the debounced background re-stage timer if systemd is running
+/// and the unit is available. Returns whether the timer was armed.
+pub(crate) fn restart_restage_timer() -> bool {
+    if !Path::new("/run/systemd/system").is_dir() {
+        return false;
+    }
+    live_systemctl()
+        .args(["--no-block", "restart", "cps-restage.timer"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Stop the debounced background re-stage timer if systemd is running.
+pub(crate) fn stop_restage_timer() {
+    if !Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let _ = live_systemctl()
+        .args(["--no-block", "stop", "cps-restage.timer"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn run_live_job(command: &mut Command, action: &str) -> Result<()> {

@@ -73,7 +73,8 @@ Packaged units in [`packaging/cps.kdl`](../../packaging/cps.kdl):
   `cps-handover-bless.service` (staged kernel handover blessing).
 - Opt-in: `cps-uefi-bless.service` (enable for `uefi=#true`),
   `cps-mirror-rank.timer` / `.service` (weekly mirror ranking),
-  `cps-upgrade.timer` / `.service` (daily unattended live updates and staged payload pre-fetching).
+  `cps-upgrade.timer` / `.service` (daily unattended live updates and replaceable auto-staged upgrades),
+  `cps-restage.timer` / `.service` (debounced re-staging after a live change discards an auto-staged trial).
 
 </details>
 

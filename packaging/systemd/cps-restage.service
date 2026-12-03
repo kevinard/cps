@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-stage a discarded auto-staged CPS upgrade from cached catalogs
+Documentation=man:cps-upgrade(1)
+ConditionPathExists=/run/cps/restage-pending
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/cps upgrade --unattended --no-refresh

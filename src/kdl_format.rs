@@ -1190,6 +1190,7 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                             .try_into()
                             .context("boot tries must be between 1 and 99")?,
                         known_good: false,
+                        auto_staged: false,
                     },
                 });
             }

@@ -21,10 +21,10 @@ use crate::{
     ReleaseAdvisory, Request, TransactionPhase, TransactionProgress,
     apply::{PublisherFetchError, abort_live, apply_live, repair_pending_live, resume_live},
     boot::{
-        backup_running_btrfs, discard_btrfs_trial, entry_id, etc_merge, is_read_only,
-        make_writable, pending_trial, prune_btrfs_boot_environments,
-        rollback_btrfs_boot_environment, stage_running_btrfs, validate_environment_name,
-        with_running_environment,
+        TrialPolicy, backup_running_btrfs, discard_auto_staged_btrfs_trial, discard_btrfs_trial,
+        entry_id, etc_merge, is_read_only, make_writable, pending_trial,
+        prune_btrfs_boot_environments, rollback_btrfs_boot_environment, stage_running_btrfs,
+        validate_environment_name, with_running_environment,
     },
     fetch_plan,
     git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
@@ -53,6 +53,10 @@ pub(crate) const CONFIG: &str = "/etc/cps/image.kdl";
 /// Starts `cps-finalize-trial.service`, whose stop merges /etc into the
 /// pending trial at shutdown. It lives in /run, so it lasts for one boot.
 pub(crate) const FINALIZE_FLAG: &str = "/run/cps/finalize-trial";
+/// Records that an auto-staged trial was discarded for a live change so
+/// `cps-restage.service` can re-stage from cached catalogs after a debounce
+/// window. It lives in /run, so it lasts for one boot.
+pub(crate) const RESTAGE_FLAG: &str = "/run/cps/restage-pending";
 const HANDOVER_REQUEST: &str = "/run/cps/staged-handover";
 const ROOT: &str = "/";
 const GIT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.kdl";
@@ -89,17 +93,23 @@ impl PublisherTarget for RunningImage<'_> {
     }
 
     fn edit(&self, edit: &mut dyn FnMut(&mut Image, bool) -> Result<()>) -> Result<()> {
+        let discarded = self
+            .system
+            .discard_pending_auto_staged(self._held, "to update publishers")?;
         let boot = self.system.boot();
         with_running_environment(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
+            TrialPolicy::Strict,
             |root, id, revision| {
                 let mut image = Image::open_for_live_apply(root, id, revision)?;
                 image.require_clean()?;
                 edit(&mut image, true)
             },
-        )
+        )?;
+        note_live_restage(discarded.is_some());
+        Ok(())
     }
 }
 
@@ -159,6 +169,9 @@ pub(crate) struct UpdateReport {
     pub blockers: Vec<String>,
     pub reboot_required: Option<bool>,
     pub reboot_reason: Option<String>,
+    /// Pending auto-staged trial that already holds the planned upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_trial: Option<String>,
 }
 
 impl UpdateReport {
@@ -167,6 +180,7 @@ impl UpdateReport {
         held_back: Vec<HeldBackUpdate>,
         advisories: Vec<ReleaseAdvisory>,
         deferred_publishers: BTreeSet<String>,
+        staged_trial: Option<String>,
     ) -> Self {
         let phased_update = result
             .as_ref()
@@ -175,25 +189,34 @@ impl UpdateReport {
             .cloned();
         let (status, changes, blockers, reboot_reason) = match result {
             Ok(change) => {
-                let all_deferred_by_live_only =
-                    !held_back.is_empty() && held_back.iter().all(|update| update.live_only);
-                let status = if !change.is_empty() {
-                    UpdateStatus::UpdatesAvailable
-                } else if (!deferred_publishers.is_empty() && held_back.is_empty())
-                    || all_deferred_by_live_only
-                {
-                    UpdateStatus::Deferred
-                } else if held_back.is_empty() {
-                    UpdateStatus::UpToDate
+                if staged_trial.is_some() {
+                    (
+                        UpdateStatus::UpToDate,
+                        Vec::new(),
+                        Vec::new(),
+                        change.boot_reason,
+                    )
                 } else {
-                    UpdateStatus::Blocked
-                };
-                (
-                    status,
-                    change.packages().to_vec(),
-                    Vec::new(),
-                    change.boot_reason,
-                )
+                    let all_deferred_by_live_only =
+                        !held_back.is_empty() && held_back.iter().all(|update| update.live_only);
+                    let status = if !change.is_empty() {
+                        UpdateStatus::UpdatesAvailable
+                    } else if (!deferred_publishers.is_empty() && held_back.is_empty())
+                        || all_deferred_by_live_only
+                    {
+                        UpdateStatus::Deferred
+                    } else if held_back.is_empty() {
+                        UpdateStatus::UpToDate
+                    } else {
+                        UpdateStatus::Blocked
+                    };
+                    (
+                        status,
+                        change.packages().to_vec(),
+                        Vec::new(),
+                        change.boot_reason,
+                    )
+                }
             }
             Err(_) if phased_update.is_some() => {
                 (UpdateStatus::Deferred, Vec::new(), Vec::new(), None)
@@ -214,8 +237,10 @@ impl UpdateReport {
             advisories,
             phased_update,
             blockers,
-            reboot_required: (status != UpdateStatus::Blocked).then_some(reboot_reason.is_some()),
+            reboot_required: (status != UpdateStatus::Blocked)
+                .then_some(staged_trial.is_some() || reboot_reason.is_some()),
             reboot_reason,
+            staged_trial,
         }
     }
 }
@@ -466,7 +491,7 @@ impl System {
 
     pub(crate) fn publisher_cache(&self, publisher: &str) -> Result<PathBuf> {
         validate_publisher(publisher)?;
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         // This sibling subvolume is shared by the running root and its trials.
         Ok(self
             .boot()
@@ -511,12 +536,13 @@ impl System {
     /// Returns `None` when `approve` declines the build.
     pub(crate) fn prepare_git_install(
         &self,
+        held: &EnvironmentsLock,
         url: &str,
         reference: GitSnapshotRef<'_>,
         signatures: Option<GitSignatures>,
         approve: impl FnOnce(&GitChange) -> Result<bool>,
     ) -> Result<Option<GitInstall>> {
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         let source = GitSource::new(url, reference, signatures)?;
         let build =
             GitBuild::prepare(&source, None)?.context("Git install has no selected commit")?;
@@ -535,11 +561,13 @@ impl System {
         let store = GitStore::open(self.publisher_cache(&source.publisher())?)?;
         let package = build.publish(&source, &store, &config)?;
         let publisher = source.publisher();
+        let discarded = self.discard_pending_auto_staged(held, "to register a Git publisher")?;
         let boot = self.boot();
         let added = with_running_environment(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
+            TrialPolicy::Strict,
             |root, id, revision| {
                 let mut image = Image::open_for_live_apply(root, id, revision)?;
                 let added = image.publishers()?.get(&publisher).is_none();
@@ -553,6 +581,7 @@ impl System {
                 Ok(added)
             },
         )?;
+        note_live_restage(discarded.is_some());
         Ok(Some(GitInstall {
             package,
             added_publisher: added.then_some(publisher),
@@ -564,7 +593,7 @@ impl System {
         &self,
         mut approve: impl FnMut(&GitChange) -> Result<bool>,
     ) -> Result<Vec<String>> {
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         let state = Image::open_query(Path::new(ROOT))?.state()?;
         let mut updates = Vec::new();
         for (name, package) in &state.installed {
@@ -637,12 +666,13 @@ impl System {
         let mut advisories = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut freshness = Vec::new();
+        let mut staged_trial = None;
         let result = (|| {
             let system = Self::load(config)?
                 .with_base_only(base_only)
                 .with_live_only(live_only);
             let _lock = system.lock()?;
-            system.check_running()?;
+            system.check_running_allowing_auto_staged()?;
             let refreshed = system.refresh_for_request(&Request::Update, refresh);
             // Report freshness even when a refresh fails under the policy.
             freshness = system.publisher_freshness().unwrap_or_default();
@@ -662,9 +692,14 @@ impl System {
                     stage_packages: live_only.then_some(&system.definition.stage_packages),
                 },
             )?;
-            Ok(Change::from_plan(plan, &system.definition.stage_packages))
+            let change = Change::from_plan(plan, &system.definition.stage_packages);
+            if !change.is_empty() && change.boot_reason().is_some() {
+                staged_trial = system.matching_auto_staged_trial(change.saved_plan())?;
+            }
+            Ok(change)
         })();
-        let mut report = UpdateReport::from_plan(result, held_back, advisories, deferred);
+        let mut report =
+            UpdateReport::from_plan(result, held_back, advisories, deferred, staged_trial);
         report.publisher_freshness = freshness;
         report
     }
@@ -686,7 +721,7 @@ impl System {
             "{} provisions a new image; run it with --root on an empty image",
             request.operation()
         );
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         let deferred = self.refresh_for_request(&request, refresh)?;
         if let (
             Request::Install { packages } | Request::InstallBuildDeps { packages },
@@ -717,7 +752,7 @@ impl System {
         let mode = plan
             .system
             .context("the plan was saved for an image; apply it with --root naming that image")?;
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         let required = plan.boot_reason(&self.definition.stage_packages);
         let boot_reason = match mode {
             SystemMode::Live => {
@@ -753,14 +788,14 @@ impl System {
             plan.system.is_some(),
             "the plan was saved for an image; fetch it with --root naming that image"
         );
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         crate::fetch_plan_with_archives(Path::new(ROOT), plan, archives)
     }
 
     /// Download and verify payloads for a planned system change without
     /// applying or staging it.
     pub(crate) fn fetch(&self, _held: &EnvironmentsLock, change: &Change) -> Result<usize> {
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         self.fetch_change_payloads(change)
     }
 
@@ -784,15 +819,26 @@ impl System {
         }
     }
 
-    /// Return a human-readable reason if a pending trial or different boot
-    /// environment is waiting for reboot, so unattended runs can skip cleanly.
+    /// Return a human-readable reason if a non-replaceable trial or different
+    /// boot environment is waiting for reboot, so unattended runs can skip cleanly.
     pub(crate) fn pending_boot_switch(&self) -> Result<Option<String>> {
         let (running, entries) = self.boot_status()?;
+        if entries
+            .iter()
+            .any(|entry| entry.id == running && entry.tries_left.is_some())
+        {
+            return Ok(Some(format!(
+                "the running root ({running}) is an unblessed trial"
+            )));
+        }
         if let Some(next) = entries
             .iter()
             .find(|entry| entry.is_default && entry.id != running)
         {
             if next.tries_left.is_some() {
+                if next.auto_staged {
+                    return Ok(None);
+                }
                 return Ok(Some(format!(
                     "a trial is pending ({}); reboot or run `cps boot discard-trial`",
                     next.id
@@ -803,22 +849,74 @@ impl System {
                 next.id
             )));
         }
-        if entries
-            .iter()
-            .any(|entry| entry.id == running && entry.tries_left.is_some())
-        {
-            return Ok(Some(format!(
-                "the running root ({running}) is an unblessed trial"
-            )));
-        }
         Ok(None)
     }
 
+    /// The ID of a pending auto-staged trial whose fallback is the running root, if any.
+    pub(crate) fn pending_auto_staged_trial(&self) -> Result<Option<String>> {
+        let boot = self.boot();
+        Ok(pending_trial(
+            &boot.volume,
+            &boot.esp,
+            boot.activation.root_partuuid.as_deref(),
+        )?
+        .filter(|trial| trial.auto_staged)
+        .map(|trial| trial.id))
+    }
+
+    /// The ID of the pending auto-staged trial if its committed image already
+    /// holds the exact `plan`.
+    pub(crate) fn matching_auto_staged_trial(&self, plan: &Plan) -> Result<Option<String>> {
+        let boot = self.boot();
+        let Some(trial) = pending_trial(
+            &boot.volume,
+            &boot.esp,
+            boot.activation.root_partuuid.as_deref(),
+        )?
+        .filter(|trial| trial.auto_staged) else {
+            return Ok(None);
+        };
+        let image = Image::open_query_root(trial.root)?;
+        Ok(trial_matches_plan(&image, plan)?.then_some(trial.id))
+    }
+
+    /// Cancel and remove any pending auto-staged trial whose fallback is `/`,
+    /// printing a notice with `reason`. Returns the discarded trial ID.
+    pub(crate) fn discard_pending_auto_staged(
+        &self,
+        held: &EnvironmentsLock,
+        reason: &str,
+    ) -> Result<Option<String>> {
+        let boot = self.boot();
+        let Some(discard) = discard_auto_staged_btrfs_trial(&boot.esp, &boot.volume)? else {
+            return Ok(None);
+        };
+        clear_finalize_flag();
+        self.remove_empty_staging_directories(held);
+        for (id, error) in &discard.prune.failed {
+            eprintln!("Warning: could not remove discarded auto-staged trial {id}: {error}");
+        }
+        if let Some(id) = &discard.cancelled {
+            eprintln!("Discarded auto-staged trial {id} {reason}.");
+        }
+        Ok(discard.cancelled)
+    }
+
     pub(crate) fn apply(&self, held: &EnvironmentsLock, change: &Change) -> Result<Option<String>> {
-        self.check_running()?;
+        self.apply_with_options(held, change, ApplyOptions::default())
+    }
+
+    pub(crate) fn apply_with_options(
+        &self,
+        held: &EnvironmentsLock,
+        change: &Change,
+        options: ApplyOptions,
+    ) -> Result<Option<String>> {
+        self.check_running_allowing_auto_staged()?;
         self.fetch_change_payloads(change)?;
         let boot = self.boot();
         if change.boot_reason.is_none() {
+            let discarded = self.discard_pending_auto_staged(held, "to apply live changes")?;
             if let Err(error) = etc_merge::remove_leftovers(&Root::open(Path::new(ROOT))?) {
                 eprintln!("Warning: could not remove /etc merge leftovers: {error:#}");
             }
@@ -830,6 +928,7 @@ impl System {
                     &boot.volume,
                     &boot.esp,
                     boot.activation.root_partuuid.as_deref(),
+                    TrialPolicy::Strict,
                     |_, _, _| Ok(()),
                 )?;
                 let id = self.backup_running(held).context(
@@ -843,6 +942,7 @@ impl System {
                 &boot.volume,
                 &boot.esp,
                 boot.activation.root_partuuid.as_deref(),
+                TrialPolicy::Strict,
                 |root, id, revision| {
                     apply_live(
                         Image::open_for_live_apply(root, id, revision)?,
@@ -851,26 +951,30 @@ impl System {
                     )
                 },
             )?;
+            if options.restage_on_discard {
+                note_live_restage(discarded.is_some());
+            }
             self.prune_after_transaction(held);
             return Ok(None);
         }
 
+        let _ = self.discard_pending_auto_staged(held, "before staging the new trial")?;
         self.prune_before_staging(held, change)?;
         let root = self.stage_change(held, change)?;
         // The trial is selected below, but its /etc is merged at shutdown.
         etc_merge::require_merge(&Image::open_query(&root)?)?;
+        let mut activation = boot.activation.clone();
+        activation.auto_staged = options.auto_staged;
         let id = if boot.uefi {
-            boot.activation
-                .activate_btrfs_uefi(&root, &boot.volume, &boot.esp)
+            activation.activate_btrfs_uefi(&root, &boot.volume, &boot.esp)
         } else if boot.uki {
-            boot.activation
-                .activate_btrfs_uki(&root, &boot.volume, &boot.esp)
+            activation.activate_btrfs_uki(&root, &boot.volume, &boot.esp)
         } else {
-            boot.activation
-                .activate_btrfs(&root, &boot.volume, &boot.esp)
+            activation.activate_btrfs(&root, &boot.volume, &boot.esp)
         }
         .with_context(|| format!("activating the prepared environment at {}", root.display()))?;
         arm_finalize();
+        disarm_restage();
         self.prune_after_transaction(held);
         Ok(Some(id))
     }
@@ -1146,9 +1250,10 @@ impl System {
             change.plan.is_recovery(),
             "expected a repair or revert plan"
         );
-        self.check_running()?;
+        self.check_running_allowing_auto_staged()?;
         fetch_plan(Path::new(ROOT), &change.plan)
             .context("fetching the approved repair payloads")?;
+        let _ = self.discard_pending_auto_staged(held, "before preparing a recovery root")?;
         self.prune_before_staging(held, change)?;
         self.stage_change(held, change)
     }
@@ -1214,6 +1319,7 @@ impl System {
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
+            TrialPolicy::Strict,
             |root, id, revision| {
                 let image = Image::open_for_live_apply(root, id, revision)?;
                 if repair {
@@ -1235,6 +1341,7 @@ impl System {
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
+            TrialPolicy::Strict,
             |root, id, revision| abort_live(Image::open_for_live_apply(root, id, revision)?, fetch),
         )?;
         self.prune_after_transaction(held);
@@ -1297,6 +1404,10 @@ impl System {
     pub(crate) fn discard_trial(&self, held: &EnvironmentsLock) -> Result<TrialDiscard> {
         let boot = self.boot();
         let discard = discard_btrfs_trial(&boot.esp, &boot.volume)?;
+        if !discard.running {
+            clear_finalize_flag();
+        }
+        disarm_restage();
         self.remove_empty_staging_directories(held);
         Ok(discard)
     }
@@ -1423,11 +1534,20 @@ impl System {
     }
 
     fn check_running(&self) -> Result<()> {
+        self.check_running_with(TrialPolicy::Strict)
+    }
+
+    fn check_running_allowing_auto_staged(&self) -> Result<()> {
+        self.check_running_with(TrialPolicy::AllowAutoStaged)
+    }
+
+    fn check_running_with(&self, trial_policy: TrialPolicy) -> Result<()> {
         let boot = self.boot();
         with_running_environment(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
+            trial_policy,
             |root, id, revision| {
                 let image = Image::open_query_root(root)?;
                 let settings = image.settings()?;
@@ -1540,6 +1660,83 @@ impl System {
     }
 }
 
+/// Options controlling how `System::apply_with_options` stages trials and
+/// handles discarding a pending auto-staged trial.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApplyOptions {
+    /// Tag a newly staged trial as auto-staged so subsequent live changes or
+    /// newer upgrades may replace it.
+    pub auto_staged: bool,
+    /// Arm or debounce `cps-restage.timer` when a live change discards a
+    /// pending auto-staged trial or runs while re-staging is pending.
+    pub restage_on_discard: bool,
+}
+
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self {
+            auto_staged: false,
+            restage_on_discard: true,
+        }
+    }
+}
+
+/// Whether `image` is a staged root produced by applying `plan` to its base.
+fn trial_matches_plan(image: &Image, plan: &Plan) -> Result<bool> {
+    let plan_id = plan.id()?;
+    let settings = image.settings()?;
+    let revision = settings.boot_revision();
+    let from_plan = settings.boot_parent.as_ref().is_some_and(|parent| {
+        parent.id == plan.image && parent.image_revision() == plan.base_revision
+    }) && plan.base_revision.checked_add(1) == Some(revision);
+    Ok(from_plan && image.applied(&plan_id)? == Some(revision))
+}
+
+fn clear_finalize_flag() {
+    let _ = fs::remove_file(FINALIZE_FLAG);
+}
+
+/// Arm or debounce the background re-stage timer after a live change completes.
+fn note_live_restage(discarded: bool) {
+    if discarded {
+        if arm_restage() {
+            eprintln!("Scheduled background re-staging via cps-restage.timer.");
+        } else {
+            eprintln!("The next unattended upgrade will re-stage it.");
+        }
+    } else {
+        debounce_restage();
+    }
+}
+
+fn arm_restage() -> bool {
+    if fs::create_dir_all("/run/cps")
+        .and_then(|()| fs::write(RESTAGE_FLAG, b""))
+        .is_err()
+    {
+        return false;
+    }
+    if crate::systemd::restart_restage_timer() {
+        true
+    } else {
+        let _ = fs::remove_file(RESTAGE_FLAG);
+        false
+    }
+}
+
+fn debounce_restage() {
+    if Path::new(RESTAGE_FLAG).exists() {
+        let _ = crate::systemd::restart_restage_timer();
+    }
+}
+
+/// Clear any pending background re-stage request and stop its timer.
+pub(crate) fn disarm_restage() {
+    if fs::remove_file(RESTAGE_FLAG).is_ok() {
+        crate::systemd::stop_restage_timer();
+    }
+}
+
 /// Ask systemd to merge /etc into the activated trial at shutdown.
 ///
 /// The merge only runs for a trial whose fallback is the running root, so
@@ -1591,6 +1788,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             BTreeSet::new(),
+            None,
         );
         assert_eq!(report.status, UpdateStatus::Deferred);
         assert!(report.blockers.is_empty());
@@ -1647,6 +1845,7 @@ mod tests {
             vec![live_deferred],
             Vec::new(),
             BTreeSet::new(),
+            None,
         );
         assert_eq!(report.status, UpdateStatus::Deferred);
         assert_eq!(report.reboot_required, Some(false));
@@ -1676,8 +1875,91 @@ mod tests {
             ],
             Vec::new(),
             BTreeSet::new(),
+            None,
         );
         assert_eq!(mixed.status, UpdateStatus::Blocked);
+        Ok(())
+    }
+
+    #[test]
+    fn update_report_and_plan_comparison_detect_matching_auto_staged_trial() -> Result<()> {
+        let f = tempfile::tempdir()?;
+        let root = f.path().join("img");
+        let staged = f.path().join("staged");
+        let repo = f.path().join("repo");
+        let private = f.path().join("private.der");
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let key =
+            aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).expect("generate key");
+        fs::write(&private, key.as_ref())?;
+        let trust = crate::init_trust(&repo, "canopa", &private, None)?;
+        let proto = f.path().join("proto");
+        fs::create_dir_all(proto.join("usr/share/demo"))?;
+        let manifest = f.path().join("manifest.kdl");
+        let publish_ver = |ver: &str, body: &str| -> Result<()> {
+            fs::write(proto.join("usr/share/demo/ver"), body)?;
+            fs::write(
+                &manifest,
+                format!(
+                    "schema-version 1 kind=\"package-manifest\"\npackage \"core/demo\" publisher=\"canopa\" version={ver:?} requires-reboot=#true {{\n    file \"usr/share/demo/ver\" mode=\"0644\"\n}}\n"
+                ),
+            )?;
+            crate::publish(&repo, &proto, &manifest, &private)?;
+            Ok(())
+        };
+        publish_ver("1.0.0-0", "v1")?;
+        crate::create_image(
+            &root,
+            &repo,
+            "canopa",
+            &trust,
+            "x86_64",
+            crate::ImagePolicy::default(),
+        )?;
+        let install = crate::plan(
+            &root,
+            Request::Install {
+                packages: vec!["core/demo".into()],
+            },
+        )?;
+        crate::apply(&root, &install)?;
+
+        // Publish a reboot-requiring upgrade and stage it as a Change (recording SystemMode::Staged).
+        publish_ver("2.0.0-0", "v2")?;
+        let stage = BTreeSet::new();
+        let change_v2 = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
+        assert!(change_v2.boot_reason().is_some());
+        let trial_id = crate::boot::stage_directory_copy(&root, &staged, change_v2.saved_plan())?;
+        let staged_image = Image::open_query(&staged)?;
+
+        // Same plan matches the staged trial.
+        let replanned_v2 = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
+        assert!(trial_matches_plan(
+            &staged_image,
+            replanned_v2.saved_plan()
+        )?);
+
+        // UpdateReport with a matching staged trial reports UpToDate + reboot_required + staged_trial.
+        let report = UpdateReport::from_plan(
+            Ok(replanned_v2),
+            Vec::new(),
+            Vec::new(),
+            BTreeSet::new(),
+            Some(trial_id.clone()),
+        );
+        assert_eq!(report.status, UpdateStatus::UpToDate);
+        assert!(report.changes.is_empty());
+        assert_eq!(report.reboot_required, Some(true));
+        assert!(report.reboot_reason.is_some());
+        assert_eq!(report.staged_trial.as_deref(), Some(trial_id.as_str()));
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["status"], "up_to_date");
+        assert_eq!(json["staged_trial"], trial_id);
+
+        // Publishing a newer staged version produces a different plan ID that does NOT match.
+        publish_ver("3.0.0-0", "v3")?;
+        let change_v3 = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
+        assert!(!trial_matches_plan(&staged_image, change_v3.saved_plan())?);
         Ok(())
     }
 }

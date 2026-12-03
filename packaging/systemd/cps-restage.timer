@@ -1,0 +1,8 @@
+[Unit]
+Description=Re-stage a discarded auto-staged CPS upgrade after a quiet period
+Documentation=man:cps-upgrade(1)
+
+[Timer]
+OnActiveSec=5min
+AccuracySec=30s
+RemainAfterElapse=no

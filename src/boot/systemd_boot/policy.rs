@@ -19,6 +19,7 @@ const LOADER: &str = "loader/loader.conf";
 pub(super) const MAX_ENTRY_BYTES: usize = 64 * 1024;
 pub(super) const ENTRY_FORMAT_FIELD: &str = "# cps-boot-entry-version ";
 pub(super) const ENTRY_FORMAT: &str = "1";
+pub(super) const AUTO_STAGED_FIELD: &str = "# cps-auto-staged ";
 pub(super) const NAME_FIELD: &str = "# cps-name ";
 
 /// The boot selection CPS owns in loader.conf.
@@ -366,12 +367,21 @@ pub(super) struct BootEntry {
     pub name: Option<String>,
     pub revision: u64,
     pub tries: Option<u32>,
+    pub auto_staged: bool,
     pub description: String,
     pub title: String,
     pub root: BootRoot,
     pub parent: Option<String>,
     pub btrfs: BtrfsRecord,
     pub uki: Option<BootUki>,
+}
+
+impl BootEntry {
+    /// Whether this entry is an unblessed auto-staged trial that yields to live
+    /// changes or newer upgrades.
+    pub(super) fn is_auto_staged_trial(&self) -> bool {
+        self.tries.is_some() && self.auto_staged
+    }
 }
 
 #[derive(Debug)]
@@ -620,6 +630,17 @@ pub(super) fn read_entry(path: PathBuf, name: &str) -> Result<BootEntry> {
         check_parent(parent, id).with_context(|| format!("invalid parent for {id}"))?;
     }
     let parent = parent.map(str::to_owned);
+    let auto_staged = match field(&description, AUTO_STAGED_FIELD)? {
+        None => false,
+        Some("true") => {
+            ensure!(
+                parent.is_some(),
+                "auto-staged boot entry has no recorded parent"
+            );
+            true
+        }
+        Some(_) => anyhow::bail!("invalid auto-staged marker for {id}"),
+    };
     // A name is a label, not part of the entry's identity. An invalid one,
     // such as a hand edit, is ignored so that every boot command, `boot
     // rename` among them, still reads the inventory.
@@ -634,6 +655,7 @@ pub(super) fn read_entry(path: PathBuf, name: &str) -> Result<BootEntry> {
         name,
         revision,
         tries,
+        auto_staged,
         description,
         title,
         root,
@@ -1025,6 +1047,56 @@ mod tests {
             entry.replace(super::uki::HASH, "# unrelated "),
         ] {
             assert!(read(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_staged_marker_parses_for_trials_and_blessed_entries() -> anyhow::Result<()> {
+        let record = BtrfsRecord {
+            fsid: "ebcd29cb-f4ac-43ef-8f65-f7975a22d024".into(),
+            uuid: "82ec1cf9-8e6f-4b7a-afb5-d3b171a2b4a2".into(),
+            subvolid: 277,
+            path: "@environments/trial/root".into(),
+        };
+        let id = "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-2";
+        let parent = "# cps-parent cps-51c2d73c-f68f-4cc7-98b0-6efbbc03c785-1\n";
+        let base_entry = format!(
+            "title Canopa\nsort-key cps\nversion 2\n# cps-boot-entry-version 1\n{parent}{}true\nuki /EFI/cps/{id}/uki.efi\n{}{}\n{}root=UUID={} rootfstype=btrfs rootflags=subvolid=277 rw\n{}",
+            super::AUTO_STAGED_FIELD,
+            super::uki::HASH,
+            "a".repeat(64),
+            super::uki::CMDLINE,
+            record.fsid,
+            record.render(),
+        );
+        let file = tempfile::NamedTempFile::new()?;
+        let read = |text: &str, name: &str| {
+            std::fs::write(file.path(), text)?;
+            read_entry(file.path().to_owned(), name)
+        };
+        // Pending trial carries the auto-staged marker.
+        let trial = read(&base_entry, &format!("{id}+2"))?;
+        assert!(trial.auto_staged);
+        assert!(trial.is_auto_staged_trial());
+        // systemd-bless-boot only strips the counter suffix from the filename;
+        // the blessed entry still parses cleanly and is no longer a trial.
+        let blessed = read(&base_entry, id)?;
+        assert!(blessed.auto_staged);
+        assert!(!blessed.is_auto_staged_trial());
+        // Invalid values, duplicates, and parentless auto-staged entries are rejected.
+        for (invalid, name) in [
+            (
+                base_entry.replace("# cps-auto-staged true\n", "# cps-auto-staged false\n"),
+                format!("{id}+2"),
+            ),
+            (
+                format!("{base_entry}{}true\n", super::AUTO_STAGED_FIELD),
+                format!("{id}+2"),
+            ),
+            (base_entry.replace(parent, ""), id.to_owned()),
+        ] {
+            assert!(read(&invalid, &name).is_err(), "{invalid}");
         }
         Ok(())
     }

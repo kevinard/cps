@@ -153,6 +153,64 @@ pub(crate) fn discard_btrfs_trial(esp: &Path, volume_path: &Path) -> Result<Tria
     })
 }
 
+/// Cancel and remove a pending auto-staged trial whose fallback is the running
+/// root. Returns `None` when no replaceable auto-staged trial is pending (so
+/// manual trials, running trials, and unrelated selections stay untouched).
+pub(crate) fn discard_auto_staged_btrfs_trial(
+    esp: &Path,
+    volume_path: &Path,
+) -> Result<Option<TrialDiscard>> {
+    let volume = BtrfsVolume::open(volume_path)?;
+    let Some((running, _)) = volume.running()? else {
+        return Ok(None);
+    };
+    let pending = {
+        let esp = std::fs::canonicalize(esp).context("opening the EFI system partition")?;
+        let session = EspSession::lock(&esp, FlockOperation::LockShared)?;
+        let Inventory {
+            policy,
+            entries,
+            invalid,
+            ..
+        } = session.inventory(false)?;
+        let Some(trial) = replaceable_auto_staged_trial(policy.as_ref(), &entries, &running) else {
+            return Ok(None);
+        };
+        // The prune that follows needs every entry, so fail before cancelling.
+        require_readable(&invalid)?;
+        trial.id.clone()
+    };
+    rollback(esp, Some(&running), &volume)
+        .with_context(|| format!("selecting the fallback {running} instead of {pending}"))?;
+    let prune = prune_btrfs_boot_environments(esp, volume_path, None, false, None)?;
+    Ok(Some(TrialDiscard {
+        cancelled: Some(pending),
+        running: false,
+        prune,
+    }))
+}
+
+/// The pending auto-staged trial that may yield to a live mutation or newer
+/// staged upgrade on `running`, if any.
+fn replaceable_auto_staged_trial<'a>(
+    policy: Option<&LoaderPolicy>,
+    entries: &'a [BootEntry],
+    running: &str,
+) -> Option<&'a BootEntry> {
+    let policy = policy.filter(|policy| policy.default == running)?;
+    let selected = policy.selected(entries)?;
+    if selected.is_auto_staged_trial()
+        && selected.tries.is_some_and(|tries| tries > 0)
+        && selected.id != running
+        && selected.parent.as_deref() == Some(running)
+        && policy.preferred.as_deref() == Some(selected.id.as_str())
+    {
+        Some(selected)
+    } else {
+        None
+    }
+}
+
 /// The trial that discard-trial cancels: the one selected for the next boot,
 /// or else the running one.
 fn cancellable<'a>(
@@ -380,6 +438,7 @@ mod tests {
             name: None,
             revision,
             tries,
+            auto_staged: false,
             description: String::new(),
             title: String::new(),
             root: BootRoot::Partition("7adff456-af50-498f-b39a-dcf87cb4a7c1".into()),
@@ -689,5 +748,36 @@ mod tests {
             [(3, BootRemoval::FailedTrial), (4, BootRemoval::FailedTrial)]
         );
         Ok(())
+    }
+
+    #[test]
+    fn replaceable_auto_staged_trial_matches_only_pending_auto_trials_for_running_fallback() {
+        let base = entry(2, Some(1), None);
+        let mut auto = entry(3, Some(2), Some(2));
+        auto.auto_staged = true;
+        let manual = entry(4, Some(2), Some(2));
+        let entries = [base, auto, manual];
+
+        let auto_policy = LoaderPolicy::trial(&id(2), &id(3));
+        let manual_policy = LoaderPolicy::trial(&id(2), &id(4));
+        let pinned = LoaderPolicy::pinned(&id(2));
+
+        // Pending auto-staged trial whose fallback is the running root matches.
+        assert_eq!(
+            replaceable_auto_staged_trial(Some(&auto_policy), &entries, &id(2))
+                .map(|entry| entry.revision),
+            Some(3)
+        );
+        // Running the trial itself or another root never matches.
+        assert!(replaceable_auto_staged_trial(Some(&auto_policy), &entries, &id(3)).is_none());
+        assert!(replaceable_auto_staged_trial(Some(&auto_policy), &entries, &id(1)).is_none());
+        // Manual trial and pinned default never match.
+        assert!(replaceable_auto_staged_trial(Some(&manual_policy), &entries, &id(2)).is_none());
+        assert!(replaceable_auto_staged_trial(Some(&pinned), &entries, &id(2)).is_none());
+
+        // Exhausted auto-staged trial does not match.
+        let mut exhausted = entries;
+        exhausted[1].tries = Some(0);
+        assert!(replaceable_auto_staged_trial(Some(&auto_policy), &exhausted, &id(2)).is_none());
     }
 }

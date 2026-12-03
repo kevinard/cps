@@ -287,6 +287,7 @@ mod tests {
             id,
             revision,
             parent,
+            auto_staged: false,
             cmdline: "root=PARTUUID=3f93dbde-d29d-4c3f-9a3b-3d165490c830 rootfstype=btrfs rootflags=subvolid=256",
             btrfs: &BtrfsRecord {
                 fsid: "11111111-1111-4111-8111-111111111111".into(),
