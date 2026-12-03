@@ -300,7 +300,10 @@ filesystem to root (leaving nested mounts and `/var` untouched — `/var` is
 never part of an image and stays an empty mount point for
 [shared `/var`](../setups/btrfs.md#share-var-between-boot-environments)), runs
 `systemd-sysusers` for missing package accounts, applies manifest owners and
-capabilities, and records root as owner. Always adopt *before* staging changes
+capabilities, and records root as owner. Before a file gets set-ID bits or
+capabilities, adoption requires that no process has it open for writing, which
+it checks with a file lease, so the image's filesystem must support leases
+(not NFS). Always adopt *before* staging changes
 or capturing environments; if adoption is interrupted, re-run `cps image adopt`
 before any other CPS command.
 

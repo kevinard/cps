@@ -66,7 +66,8 @@ pub(crate) fn adopt_image(path: &Path) -> Result<u32> {
     let records = image.file_records(None)?;
 
     // Every step below can run again: an owner that is already root's or
-    // already the one a manifest names is left as it is.
+    // already the one a manifest names is left as it is, except on files
+    // with set-ID bits or capabilities, which are taken back and checked again.
     let info = fstat(image.root.as_file())?;
     hand_over_entry(image.root.as_file(), None, &info, creator)?;
     hand_over_tree(image.root.as_file(), creator, info.st_dev)?;
@@ -213,6 +214,12 @@ fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
                 ensure!(
                     crate::model::digest_reader(&mut file)? == *sha256,
                     "/{path} does not hold its package's contents"
+                );
+                // An access ACL that the creator set would apply again once
+                // the file has its mode.
+                ensure!(
+                    !Root::has_xattrs(&file, capabilities.is_some())?,
+                    "/{path} has unexpected extended attributes"
                 );
             }
             root.set_file_metadata(&file, node)
