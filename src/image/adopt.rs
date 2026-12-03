@@ -31,7 +31,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{AtFlags, FileType, Mode, OFlags, Stat, chownat, fchmod, fstat, openat, statat},
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, chownat, fchmod, fchown, fstat, openat, statat},
     io::Errno,
     process::{Gid, Uid, geteuid},
 };
@@ -199,7 +199,15 @@ fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
         } if owner != ROOT || group != ROOT || mode & 0o6000 != 0 || capabilities.is_some() => {
             let mut file = root.file(path)?;
             if mode & 0o6000 != 0 || capabilities.is_some() {
-                ensure!(fstat(&file)?.st_uid == 0, "/{path} does not belong to root");
+                // An adoption that runs again finds the owner it gave the
+                // file the first time.
+                let (uid, _) = root.accounts().ids(owner, group)?;
+                let current = fstat(&file)?.st_uid;
+                ensure!(
+                    current == 0 || current == uid,
+                    "/{path} belongs to neither root nor {owner}"
+                );
+                fchown(&file, Some(Uid::ROOT), None)?;
                 fchmod(&file, Mode::from_raw_mode(0o600))?;
                 require_no_writers(&file).with_context(|| format!("checking /{path}"))?;
                 ensure!(
@@ -255,6 +263,14 @@ mod tests {
         let error = require_no_writers(&reader).unwrap_err();
         assert!(error.to_string().contains("open for writing"), "{error:#}");
         drop(writer);
+        // A child that another test forks meanwhile holds a copy of the
+        // writer until it executes its program.
+        for _ in 0..100 {
+            if require_no_writers(&reader).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         require_no_writers(&reader)
     }
 }

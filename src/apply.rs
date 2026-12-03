@@ -1107,7 +1107,8 @@ struct MissingPayload<'a> {
 }
 
 /// The staging entries of the transition at `path`: where its new object is
-/// built, and where the fallback without RENAME_EXCHANGE moves the old one.
+/// built, which holds the old object once exchanged, and where the fallback
+/// without RENAME_EXCHANGE moves the old object.
 fn transition_names(path: &str) -> [String; 2] {
     let id = &crate::model::digest(path.as_bytes())[..32];
     [format!("swap-{id}"), format!("old-{id}")]
