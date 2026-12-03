@@ -1113,11 +1113,27 @@ fn transition_names(path: &str) -> [String; 2] {
     [format!("swap-{id}"), format!("old-{id}")]
 }
 
+/// How [`keep_displaced`] keeps a displaced file under its digest.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// Move it, once the transition is complete and the object goes anyway.
+    Move,
+    /// Copy it, leaving the object intact for an unfinished transition,
+    /// which can still publish it.
+    Copy,
+}
+
 /// If the staging entry `name` holds the object that the transition `write`
 /// displaced, keep the files it holds staged under their digests, so an
 /// abort restores them without a repository, even local edits. Returns
 /// whether it held that object.
-fn keep_displaced(stage: &Root, write: &Write, children: &[&Write], name: &str) -> Result<bool> {
+fn keep_displaced(
+    stage: &Root,
+    write: &Write,
+    children: &[&Write],
+    name: &str,
+    how: Keep,
+) -> Result<bool> {
     let Some(before) = &write.before else {
         return Ok(false);
     };
@@ -1125,21 +1141,42 @@ fn keep_displaced(stage: &Root, write: &Write, children: &[&Write], name: &str) 
         return Ok(false);
     }
     match before {
-        Node::File { sha256, .. } => stage.keep_staged(name, Some(sha256))?,
+        Node::File { .. } => keep_file(stage, name, before, stage, how)?,
         Node::Dir { .. } => {
             let tree = stage.subdir(name)?;
             for child in children {
                 let relative = &child.path[write.path.len() + 1..];
-                if let Some(node @ Node::File { sha256, .. }) = &child.before
+                if let Some(node @ Node::File { .. }) = &child.before
                     && tree.inspect(relative)?.as_ref() == Some(node)
                 {
-                    tree.keep_in(relative, stage, sha256)?;
+                    keep_file(&tree, relative, node, stage, how)?;
                 }
             }
         }
         _ => {}
     }
     Ok(true)
+}
+
+/// Keep the file `node` at `path` beneath `from` as the staging entry named
+/// by its digest.
+fn keep_file(from: &Root, path: &str, node: &Node, stage: &Root, how: Keep) -> Result<()> {
+    let Node::File { sha256, .. } = node else {
+        unreachable!("only files are kept");
+    };
+    match how {
+        Keep::Move => from.keep_in(path, stage, sha256),
+        Keep::Copy if stage.exists(sha256)? => Ok(()),
+        Keep::Copy => {
+            let dir = Root::fd_path(stage.as_file());
+            let mut file = NamedTempFile::new_in(&dir)?;
+            copy_payload(&from.file(path)?, node, file.as_file_mut())
+                .with_context(|| format!("keeping the displaced contents of {path}"))?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(dir.join(sha256))?;
+            Ok(())
+        }
+    }
 }
 
 /// Keep the files of objects that interrupted transitions displaced, which
@@ -1152,7 +1189,7 @@ fn keep_displaced_by(stage: &Root, writes: &[Write]) -> Result<()> {
             .filter(|child| child.beneath(&write.path))
             .collect();
         for name in transition_names(&write.path) {
-            kept |= keep_displaced(stage, write, &children, &name)?;
+            kept |= keep_displaced(stage, write, &children, &name, Keep::Copy)?;
         }
     }
     if kept {
@@ -1995,7 +2032,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             anyhow::bail!("unexpected state at {path}; pending transaction retained");
         }
         for name in [&swap, &old] {
-            let kept = keep_displaced(stage, write, &children, name)?;
+            let kept = keep_displaced(stage, write, &children, name, Keep::Move)?;
             if stage.remove_staged(name)? || kept {
                 self.syncs.mark_staging();
             }
