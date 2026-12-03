@@ -1902,6 +1902,53 @@ fn tuf_cache_remembers_a_newer_publisher_catalog_after_a_failed_download() -> Re
 }
 
 #[test]
+fn tuf_cache_survives_trust_root_rotation() -> Result<()> {
+    let f = Fixture::new()?;
+    let rotated_key = Fixture::new()?;
+    let work = f.dir.path();
+    let anchor = work.join("root.json");
+    let tuf_key = work.join("tuf-key.der");
+    sign_root(&anchor, &tuf_key, None)?;
+    let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
+    let cache = work.join("cache");
+    let refresh = |name: &str, trust: &Path| {
+        let mirror = work.join(name);
+        let metadata = Url::from_directory_path(mirror.join("metadata")).unwrap();
+        let targets = Url::from_directory_path(mirror.join("targets")).unwrap();
+        mirror_release::sync(
+            &cache,
+            &anchor,
+            metadata.as_str(),
+            targets.as_str(),
+            "canopa",
+            trust,
+        )
+    };
+
+    f.package(
+        "desktop/compositor",
+        "1.0.0-0",
+        f.file(COMPOSITOR, "old", "0755", "")?,
+    )?;
+    let first = fs::read_to_string(f.repo.join("current"))?;
+    f.sign_release(&work.join("first"), 1, fresh, &anchor, &tuf_key)?;
+    assert_eq!(refresh("first", &f.trust)?, first.trim());
+
+    let rotated = rotate_catalog_key(&f.repo, "canopa", first.trim(), &f.private, &rotated_key)?;
+    fs::write(f.repo.join("current"), format!("{rotated}\n"))?;
+    f.sign_release(&work.join("rotated"), 2, fresh, &anchor, &tuf_key)?;
+    assert_eq!(refresh("rotated", &f.trust)?, rotated);
+    // Applying that catalog advances an image's pin to the rotated trust
+    // root, and later refreshes present the advanced pin to the same cache.
+    assert_eq!(refresh("rotated", &f.repo.join("trust/2.json"))?, rotated);
+
+    let foreign = Fixture::new()?;
+    let error = refresh("rotated", &foreign.trust).unwrap_err();
+    assert!(format!("{error:#}").contains("different trust root or publisher"));
+    Ok(())
+}
+
+#[test]
 fn tuf_delta_fetch_reconstructs_from_installed_files_and_falls_back() -> Result<()> {
     let f = Fixture::new()?;
     let work = f.dir.path();
