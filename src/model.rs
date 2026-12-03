@@ -22,8 +22,8 @@ pub(crate) use recorded::Recorded;
 pub(crate) use selection::PackageFacet;
 pub(crate) use selection::{
     ARCH_VARIANT, DEFAULT_FACETS, Resolved, Selection, facet_pattern_covers,
-    package_pattern_matches, validate_facet, validate_facet_pattern, validate_policy,
-    validate_variant,
+    package_pattern_matches, validate_facet, validate_facet_pattern, validate_package_pattern,
+    validate_policy, validate_variant,
 };
 pub(crate) use selection::{FacetSource, ImagePolicy, PackageFacets};
 pub(crate) use version::Version;

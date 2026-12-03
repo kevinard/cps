@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::{
-    create_configured_image,
+    PlanOptions, create_configured_image,
     plan::{UpdateDiagnostics, UpdateSelection, inspect_update},
     publish_release,
 };
@@ -474,6 +474,319 @@ publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
     assert_eq!(
         fs::read_to_string(f.root.join("usr/share/base/core"))?,
         "core 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn exclude_patterns_hold_back_matching_packages_dependents_and_autoremove() -> Result<()> {
+    let f = Fixture::new()?;
+    f.package(
+        "database/postgres",
+        "1.0.0-0",
+        f.file("usr/bin/postgres", "pg 1", "0755", "")?,
+    )?;
+    f.package(
+        "database/client",
+        "1.0.0-0",
+        f.file("usr/bin/psql", "psql 1", "0755", "")?,
+    )?;
+    f.package(
+        "apps/unused-dep",
+        "1.0.0-0",
+        f.file("usr/bin/unused-dep", "dep 1", "0755", "")?,
+    )?;
+    f.package(
+        "apps/app",
+        "1.0.0-0",
+        "    require \"database/postgres\" version=\">=1.0.0-0\"\n    require \"database/client\"\n    require \"apps/unused-dep\"\n"
+            .to_owned()
+            + &f.file("usr/bin/app", "app 1", "0755", "")?,
+    )?;
+    f.package(
+        "apps/tool",
+        "1.0.0-0",
+        f.file("usr/bin/tool", "tool 1", "0755", "")?,
+    )?;
+    f.create()?;
+    apply(
+        &f.root,
+        &plan(
+            &f.root,
+            Request::Install {
+                packages: vec![
+                    "database/postgres".into(),
+                    "apps/app".into(),
+                    "apps/tool".into(),
+                ],
+            },
+        )?,
+    )?;
+
+    // Publish v2 for everything; apps/app v2 requires database/postgres >= 2.0.0-0.
+    f.package(
+        "database/postgres",
+        "2.0.0-0",
+        f.file("usr/bin/postgres", "pg 2", "0755", "")?,
+    )?;
+    f.package(
+        "database/client",
+        "2.0.0-0",
+        f.file("usr/bin/psql", "psql 2", "0755", "")?,
+    )?;
+    f.package(
+        "apps/app",
+        "2.0.0-0",
+        "    require \"database/postgres\" version=\">=2.0.0-0\"\n".to_owned()
+            + &f.file("usr/bin/app", "app 2", "0755", "")?,
+    )?;
+    f.package(
+        "apps/tool",
+        "2.0.0-0",
+        f.file("usr/bin/tool", "tool 2", "0755", "")?,
+    )?;
+
+    let excluded = BTreeSet::from(["database/*".to_owned()]);
+    let mut held_back = Vec::new();
+    let filtered = inspect_update(
+        &f.root,
+        UpdateDiagnostics {
+            held_back: &mut held_back,
+            explain: None,
+            advisories: None,
+        },
+        UpdateSelection {
+            exclude_packages: Some(&excluded),
+            ..UpdateSelection::default()
+        },
+    )?;
+
+    let changed: Vec<_> = filtered
+        .package_changes()
+        .iter()
+        .map(|change| (change.name.as_str(), change.to.as_deref()))
+        .collect();
+    assert_eq!(changed, vec![("apps/tool", Some("2.0.0-0"))]);
+    assert!(
+        held_back.iter().any(|u| u.name == "database/postgres"
+            && !u.live_only
+            && u.reason.contains("Excluded"))
+    );
+
+    // Saved plan serialization + replay verification via apply must succeed and
+    // preserve automatic mark on excluded automatic dependency database/client.
+    let saved = serde_json::to_string(&filtered)?;
+    let replayed: Plan = serde_json::from_str(&saved)?;
+    apply(&f.root, &replayed)?;
+    assert_eq!(fs::read_to_string(f.root.join("usr/bin/tool"))?, "tool 2");
+    assert_eq!(fs::read_to_string(f.root.join("usr/bin/postgres"))?, "pg 1");
+    assert_eq!(fs::read_to_string(f.root.join("usr/bin/app"))?, "app 1");
+    let state = crate::image::Image::open_query(&f.root)?.state()?;
+    assert!(!state.installed["database/client"].explicit);
+
+    // Remove apps/app so both database/client and apps/unused-dep become unused
+    // automatic dependencies. Autoremove with exclude="database/*" removes only
+    // apps/unused-dep and keeps database/client automatic.
+    apply(
+        &f.root,
+        &plan(
+            &f.root,
+            Request::Remove {
+                packages: vec!["apps/app".into()],
+            },
+        )?,
+    )?;
+    let (cleanup, _) = crate::plan::plan_system(
+        &f.root,
+        Request::Autoremove,
+        PlanOptions::default(),
+        UpdateSelection {
+            exclude_packages: Some(&excluded),
+            ..UpdateSelection::default()
+        },
+    )?;
+    let removed: Vec<_> = cleanup
+        .package_changes()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(removed, vec!["apps/unused-dep"]);
+    apply(&f.root, &cleanup)?;
+    let after_cleanup = crate::image::Image::open_query(&f.root)?.state()?;
+    assert!(after_cleanup.installed.contains_key("database/client"));
+    assert!(!after_cleanup.installed["database/client"].explicit);
+    assert!(!after_cleanup.installed.contains_key("apps/unused-dep"));
+    Ok(())
+}
+
+#[test]
+fn exclude_holds_signed_release_profile_atomically_and_advisories_detect_matches() -> Result<()> {
+    let f = Fixture::new()?;
+    let extras = Fixture::new()?;
+    extras.trust_publisher("extras")?;
+
+    for (ver, content) in [
+        ("1.0.0-0", "core 1"),
+        ("2.0.0-0", "core 2"),
+        ("3.0.0-0", "core 3"),
+    ] {
+        f.package(
+            "base/core",
+            ver,
+            f.file("usr/share/base/core", content, "0644", "")?,
+        )?;
+    }
+    for (ver, content) in [("1.0.0-0", "db 1"), ("2.0.0-0", "db 2")] {
+        f.package(
+            "database/server",
+            ver,
+            f.file("usr/bin/db-server", content, "0755", "")?,
+        )?;
+    }
+    extras.package_as(
+        "extras",
+        "apps/local",
+        "1.0.0-0",
+        extras.file("usr/bin/local", "local 1", "0755", "")?,
+    )?;
+
+    let publish_profile = |core_ver: &str, db_ver: &str, advisory: &str| -> Result<()> {
+        fs::write(
+            f.repo.join("publish-policy.kdl"),
+            format!(
+                r#"schema-version 1 kind="publish-policy"
+publisher "canopa" {{
+    builder-key "builder.der"
+    profile "server" architecture="x86_64" {{
+        package "base/core@{core_ver}"
+        package "database/server@{db_ver}"
+{advisory}    }}
+}}
+"#,
+            ),
+        )?;
+        let base = fs::read_to_string(f.repo.join("current"))?;
+        let release = f.dir.path().join("release.kdl");
+        fs::write(
+            &release,
+            format!(
+                "schema-version 1 kind=\"publish-release\"\nrelease \"canopa\" base-sha256={:?} refresh-profiles=#true\n",
+                base.trim()
+            ),
+        )?;
+        publish_release(&f.repo, &f.private, &release)?;
+        Ok(())
+    };
+    publish_profile("1.0.0-0", "1.0.0-0", "")?;
+
+    let config = f.dir.path().join("image.kdl");
+    fs::write(
+        &config,
+        format!(
+            r#"schema-version 1 kind="image-config"
+architecture "x86_64"
+release-profile "server"
+publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
+"#,
+            f.repo, f.trust,
+        ),
+    )?;
+    create_configured_image(&f.root, &config)?;
+    apply(&f.root, &plan(&f.root, Request::InstallProfile)?)?;
+    crate::image::publishers::add_publisher(&f.root, "extras", &extras.repo, &extras.trust)?;
+    apply(
+        &f.root,
+        &plan(
+            &f.root,
+            Request::Install {
+                packages: vec!["apps/local".into()],
+            },
+        )?,
+    )?;
+
+    // No advisories match initially.
+    assert!(crate::plan::matching_advisories(&f.root)?.is_empty());
+
+    // Release 2 updates base/core with a security advisory, leaving database/server
+    // untouched: matching_advisories reports the advisory AND exclude="database/*"
+    // still allows the signed profile to advance.
+    publish_profile(
+        "2.0.0-0",
+        "1.0.0-0",
+        "        advisory \"CPS-2026-1\" package=\"base/core\" affected=\"<2.0.0-0\" summary=\"Fix core issue\"\n",
+    )?;
+    let advisories = crate::plan::matching_advisories(&f.root)?;
+    assert_eq!(advisories.len(), 1);
+    assert_eq!(advisories[0].id, "CPS-2026-1");
+
+    let excluded = BTreeSet::from(["database/*".to_owned()]);
+    let (rel2, _) = crate::plan::plan_system(
+        &f.root,
+        Request::Update,
+        PlanOptions::default(),
+        UpdateSelection {
+            exclude_packages: Some(&excluded),
+            ..UpdateSelection::default()
+        },
+    )?;
+    assert_eq!(rel2.request, Request::UpdateProfile);
+    apply(&f.root, &rel2)?;
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/base/core"))?,
+        "core 2"
+    );
+    // Advisory is now resolved on the installed image.
+    assert!(crate::plan::matching_advisories(&f.root)?.is_empty());
+
+    // Release 3 updates BOTH base/core and database/server, while extras updates
+    // apps/local. Excluding "database/*" must hold the signed profile atomically
+    // at Release 2 while still upgrading apps/local.
+    publish_profile("3.0.0-0", "2.0.0-0", "")?;
+    extras.package_as(
+        "extras",
+        "apps/local",
+        "2.0.0-0",
+        extras.file("usr/bin/local", "local 2", "0755", "")?,
+    )?;
+
+    let (rel3_filtered, _) = crate::plan::plan_system(
+        &f.root,
+        Request::Update,
+        PlanOptions::default(),
+        UpdateSelection {
+            exclude_packages: Some(&excluded),
+            ..UpdateSelection::default()
+        },
+    )?;
+    assert_eq!(rel3_filtered.request, Request::Update);
+    let changed: Vec<_> = rel3_filtered
+        .package_changes()
+        .iter()
+        .map(|c| (c.name.as_str(), c.to.as_deref()))
+        .collect();
+    assert_eq!(changed, vec![("apps/local", Some("2.0.0-0"))]);
+    apply(&f.root, &rel3_filtered)?;
+    assert_eq!(fs::read_to_string(f.root.join("usr/bin/local"))?, "local 2");
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/base/core"))?,
+        "core 2"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/bin/db-server"))?,
+        "db 1"
+    );
+
+    // Without exclusions, the signed profile advances to Release 3.
+    let full = plan(&f.root, Request::Update)?;
+    assert_eq!(full.request, Request::UpdateProfile);
+    apply(&f.root, &full)?;
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/base/core"))?,
+        "core 3"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/bin/db-server"))?,
+        "db 2"
     );
     Ok(())
 }

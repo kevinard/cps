@@ -427,3 +427,55 @@ fn repo_sync_takes_a_base_url_or_both_directories() {
     parse(&["publisher", "mirror", "rank", "canopa"]).unwrap();
     parse(&["publisher", "mirror", "list", "--json"]).unwrap();
 }
+
+#[test]
+fn unattended_reboot_guards_enforce_window_and_active_user_checks() {
+    use crate::kdl_format::{RebootWindow, UnattendedUpgradeConfig};
+
+    let mut policy = UnattendedUpgradeConfig {
+        reboot_window: Some(RebootWindow::parse("02:00-05:00").unwrap()),
+        reboot_with_users: false,
+        ..UnattendedUpgradeConfig::default()
+    };
+
+    // Outside window defers before consulting active sessions.
+    let reason =
+        super::change::check_reboot_guards(&policy, jiff::civil::time(1, 59, 0, 0), || {
+            panic!("should not check sessions outside reboot-window")
+        });
+    assert!(reason.as_deref().is_some_and(|r| r.contains("02:00-05:00")));
+
+    // Inside window with active users defers.
+    let reason =
+        super::change::check_reboot_guards(&policy, jiff::civil::time(3, 0, 0, 0), || Ok(true));
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("reboot-with-users"))
+    );
+
+    // Inside window when session check fails defers safely.
+    let reason = super::change::check_reboot_guards(&policy, jiff::civil::time(3, 0, 0, 0), || {
+        Err(anyhow::anyhow!("logind unavailable"))
+    });
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("logind unavailable"))
+    );
+
+    // Inside window with no active users allows reboot.
+    assert!(
+        super::change::check_reboot_guards(&policy, jiff::civil::time(3, 0, 0, 0), || Ok(false))
+            .is_none()
+    );
+
+    // reboot-with-users #true skips the session check inside the window.
+    policy.reboot_with_users = true;
+    assert!(
+        super::change::check_reboot_guards(&policy, jiff::civil::time(4, 59, 0, 0), || panic!(
+            "should not check sessions when reboot-with-users is #true"
+        ),)
+        .is_none()
+    );
+}

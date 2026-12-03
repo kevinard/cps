@@ -24,6 +24,11 @@ pub(crate) fn unix_seconds() -> u64 {
     u64::try_from(now().as_second()).unwrap_or(0)
 }
 
+/// The current local wall-clock time of day.
+pub(crate) fn local_time() -> jiff::civil::Time {
+    now().to_zoned(jiff::tz::TimeZone::system()).time()
+}
+
 /// Move this test thread's clock forward.
 #[cfg(test)]
 pub(crate) fn advance(by: jiff::SignedDuration) {

@@ -13,8 +13,8 @@ use crate::{
     image::accounts,
     model::{
         ARCH_VARIANT, Action, Dependency, DependencyTarget, ImagePolicy, MANIFEST_FORMAT, Manifest,
-        NIL_UUID, OptionalDependency, is_uuid, validate_digest, validate_name, validate_publisher,
-        validate_variant,
+        NIL_UUID, OptionalDependency, is_uuid, validate_digest, validate_name,
+        validate_package_pattern, validate_publisher, validate_variant,
     },
     repo::read_limited,
     systemd::Action as SystemdAction,
@@ -970,6 +970,181 @@ pub(crate) struct ImageDefinition {
     /// Worker limits for Git package builds.
     pub git_worker_config: Option<PathBuf>,
     pub refresh_policies: BTreeMap<String, crate::repo::release::RefreshPolicy>,
+    pub unattended_upgrade: UnattendedUpgradeConfig,
+}
+
+/// How `cps upgrade --unattended` handles available updates.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum UnattendedMode {
+    /// Plan upgrades and download verified payloads without applying or staging.
+    FetchOnly,
+    /// Apply live-safe updates immediately without fetching or staging reboot upgrades.
+    LiveOnly,
+    /// Apply live-safe updates immediately and pre-fetch payloads for any remaining staged upgrade.
+    LiveAndFetch,
+    /// Apply live-safe updates immediately and auto-stage any remaining reboot-requiring upgrade.
+    #[default]
+    Stage,
+}
+
+/// Whether `cps upgrade --unattended` triggers a reboot or KHO handover for a staged trial.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum UnattendedReboot {
+    #[default]
+    Never,
+    Reboot,
+    Handover,
+}
+
+/// A daily local-time half-open interval `[start, end)` during which automatic
+/// reboots or handovers are permitted. When `start > end`, the window wraps
+/// past midnight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RebootWindow {
+    start_minute: u16,
+    end_minute: u16,
+}
+
+impl RebootWindow {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        let (start, end) = value
+            .split_once('-')
+            .with_context(|| format!("invalid reboot-window {value:?}; expected HH:MM-HH:MM"))?;
+        let start_minute = parse_hhmm(start)
+            .with_context(|| format!("invalid reboot-window start in {value:?}"))?;
+        let end_minute =
+            parse_hhmm(end).with_context(|| format!("invalid reboot-window end in {value:?}"))?;
+        ensure!(
+            start_minute != end_minute,
+            "reboot-window {value:?} start and end must differ"
+        );
+        Ok(Self {
+            start_minute,
+            end_minute,
+        })
+    }
+
+    pub(crate) fn contains(self, time: jiff::civil::Time) -> bool {
+        let minute = u16::from(time.hour() as u8) * 60 + u16::from(time.minute() as u8);
+        if self.start_minute < self.end_minute {
+            minute >= self.start_minute && minute < self.end_minute
+        } else {
+            minute >= self.start_minute || minute < self.end_minute
+        }
+    }
+}
+
+impl std::fmt::Display for RebootWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:02}:{:02}-{:02}:{:02}",
+            self.start_minute / 60,
+            self.start_minute % 60,
+            self.end_minute / 60,
+            self.end_minute % 60
+        )
+    }
+}
+
+fn parse_hhmm(value: &str) -> Result<u16> {
+    let bytes = value.as_bytes();
+    ensure!(
+        bytes.len() == 5
+            && bytes[2] == b':'
+            && bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[3].is_ascii_digit()
+            && bytes[4].is_ascii_digit(),
+        "expected HH:MM in 24-hour time"
+    );
+    let hour = u16::from(bytes[0] - b'0') * 10 + u16::from(bytes[1] - b'0');
+    let minute = u16::from(bytes[3] - b'0') * 10 + u16::from(bytes[4] - b'0');
+    ensure!(hour < 24 && minute < 60, "time {value:?} is out of range");
+    Ok(hour * 60 + minute)
+}
+
+/// Declarative policy for `cps upgrade --unattended`, configured by the
+/// optional `unattended-upgrade` block in `/etc/cps/image.kdl`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct UnattendedUpgradeConfig {
+    pub mode: UnattendedMode,
+    pub base_only: bool,
+    pub advisories_only: bool,
+    pub exclude: BTreeSet<String>,
+    pub autoremove: bool,
+    pub reboot: UnattendedReboot,
+    pub reboot_window: Option<RebootWindow>,
+    pub reboot_with_users: bool,
+    pub only_on_ac_power: bool,
+}
+
+fn parse_unattended_upgrade(node: &KdlNode) -> Result<UnattendedUpgradeConfig> {
+    Fields::read(node, 0, &[], true)?;
+    let mut config = UnattendedUpgradeConfig::default();
+    let mut seen = BTreeSet::new();
+    for child in node.children().map(|doc| doc.nodes()).unwrap_or_default() {
+        let name = child.name().value();
+        if name != "exclude" {
+            ensure!(
+                seen.insert(name),
+                "duplicate {name} node in unattended-upgrade"
+            );
+        }
+        let fields = Fields::read(child, 1, &[], false)?;
+        let read_bool = || {
+            fields.args[0]
+                .as_bool()
+                .with_context(|| format!("{name} must be #true or #false"))
+        };
+        match name {
+            "mode" => {
+                config.mode = match fields.string_arg(0)?.as_str() {
+                    "fetch-only" => UnattendedMode::FetchOnly,
+                    "live-only" => UnattendedMode::LiveOnly,
+                    "live-and-fetch" => UnattendedMode::LiveAndFetch,
+                    "stage" => UnattendedMode::Stage,
+                    other => bail!(
+                        "invalid unattended-upgrade mode {other:?}; expected \"fetch-only\", \
+                         \"live-only\", \"live-and-fetch\", or \"stage\""
+                    ),
+                };
+            }
+            "base-only" => config.base_only = read_bool()?,
+            "advisories-only" => config.advisories_only = read_bool()?,
+            "exclude" => {
+                let pattern = fields.string_arg(0)?;
+                validate_package_pattern(&pattern)?;
+                ensure!(
+                    config.exclude.insert(pattern.clone()),
+                    "duplicate exclude pattern {pattern:?} in unattended-upgrade"
+                );
+            }
+            "autoremove" => config.autoremove = read_bool()?,
+            "reboot" => {
+                config.reboot = match fields.string_arg(0)?.as_str() {
+                    "never" => UnattendedReboot::Never,
+                    "reboot" => UnattendedReboot::Reboot,
+                    "handover" => UnattendedReboot::Handover,
+                    other => bail!(
+                        "invalid unattended-upgrade reboot policy {other:?}; expected \"never\", \
+                         \"reboot\", or \"handover\""
+                    ),
+                };
+            }
+            "reboot-window" => {
+                config.reboot_window = Some(RebootWindow::parse(&fields.string_arg(0)?)?);
+            }
+            "reboot-with-users" => config.reboot_with_users = read_bool()?,
+            "only-on-ac-power" => config.only_on_ac_power = read_bool()?,
+            _ => bail!("unknown unattended-upgrade child {name}"),
+        }
+    }
+    ensure!(
+        config.reboot == UnattendedReboot::Never || config.mode == UnattendedMode::Stage,
+        "unattended-upgrade reboot policy other than \"never\" requires mode \"stage\""
+    );
+    Ok(config)
 }
 
 pub(crate) struct BtrfsConfig {
@@ -1028,8 +1203,10 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
         git_default_toolchain: None,
         git_worker_config: None,
         refresh_policies: BTreeMap::new(),
+        unattended_upgrade: UnattendedUpgradeConfig::default(),
     };
     let mut architecture = false;
+    let mut has_unattended_upgrade = false;
     let mut names = BTreeSet::new();
     for node in doc.nodes() {
         match node.name().value() {
@@ -1290,6 +1467,11 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                 config
                     .policy
                     .insert_facet(&key, enabled, with_dependencies)?;
+            }
+            "unattended-upgrade" => {
+                ensure!(!has_unattended_upgrade, "duplicate unattended-upgrade node");
+                has_unattended_upgrade = true;
+                config.unattended_upgrade = parse_unattended_upgrade(node)?;
             }
             "variant" => {
                 let fields = Fields::read(node, 2, &[], false)?;
@@ -1613,6 +1795,122 @@ mod tests {
                     .is_err(),
                 "{body}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unattended_upgrade_parses_defaults_options_and_rejects_invalid_configs() -> Result<()> {
+        let base = r#"
+            schema-version 1 kind="image-config"
+            publisher "canopa" {
+                repository "../repo"
+                trust-root "/etc/keys/canopa.trust.json"
+            }
+        "#;
+        let parse =
+            |extra: &str| parse_image_config(&format!("{base}{extra}\n"), Path::new("/tmp"));
+
+        // Omitting the block preserves post-#66 defaults (auto-stage, no auto-reboot).
+        let defaults = parse("")?.unattended_upgrade;
+        assert_eq!(defaults, UnattendedUpgradeConfig::default());
+        assert_eq!(defaults.mode, UnattendedMode::Stage);
+        assert_eq!(defaults.reboot, UnattendedReboot::Never);
+        assert!(!defaults.base_only);
+        assert!(!defaults.advisories_only);
+        assert!(defaults.exclude.is_empty());
+        assert!(!defaults.autoremove);
+        assert!(defaults.reboot_window.is_none());
+        assert!(!defaults.reboot_with_users);
+        assert!(!defaults.only_on_ac_power);
+
+        // Full configuration block.
+        let full = parse(
+            r#"
+            unattended-upgrade {
+                mode "stage"
+                base-only #true
+                advisories-only #true
+                exclude "database/*"
+                exclude "apps/critical"
+                autoremove #true
+                reboot "handover"
+                reboot-window "23:30-04:15"
+                reboot-with-users #true
+                only-on-ac-power #true
+            }
+            "#,
+        )?
+        .unattended_upgrade;
+        assert_eq!(full.mode, UnattendedMode::Stage);
+        assert!(full.base_only);
+        assert!(full.advisories_only);
+        assert_eq!(
+            full.exclude,
+            BTreeSet::from(["apps/critical".to_owned(), "database/*".to_owned()])
+        );
+        assert!(full.autoremove);
+        assert_eq!(full.reboot, UnattendedReboot::Handover);
+        let window = full.reboot_window.context("missing reboot-window")?;
+        assert_eq!(window.to_string(), "23:30-04:15");
+        assert!(window.contains(jiff::civil::time(23, 30, 0, 0)));
+        assert!(window.contains(jiff::civil::time(0, 0, 0, 0)));
+        assert!(window.contains(jiff::civil::time(4, 14, 59, 0)));
+        assert!(!window.contains(jiff::civil::time(4, 15, 0, 0)));
+        assert!(!window.contains(jiff::civil::time(12, 0, 0, 0)));
+        assert!(full.reboot_with_users);
+        assert!(full.only_on_ac_power);
+
+        // Same-day window and non-stage modes with reboot="never".
+        let daytime = parse(
+            r#"
+            unattended-upgrade {
+                mode "live-and-fetch"
+                reboot "never"
+                reboot-window "02:00-05:00"
+                reboot-with-users #false
+            }
+            "#,
+        )?
+        .unattended_upgrade;
+        assert_eq!(daytime.mode, UnattendedMode::LiveAndFetch);
+        let day_window = daytime.reboot_window.context("missing window")?;
+        assert!(day_window.contains(jiff::civil::time(2, 0, 0, 0)));
+        assert!(day_window.contains(jiff::civil::time(4, 59, 59, 0)));
+        assert!(!day_window.contains(jiff::civil::time(1, 59, 59, 0)));
+        assert!(!day_window.contains(jiff::civil::time(5, 0, 0, 0)));
+
+        for (mode, expected) in [
+            ("fetch-only", UnattendedMode::FetchOnly),
+            ("live-only", UnattendedMode::LiveOnly),
+            ("live-and-fetch", UnattendedMode::LiveAndFetch),
+            ("stage", UnattendedMode::Stage),
+        ] {
+            let parsed = parse(&format!("unattended-upgrade {{ mode {mode:?}; }}"))?;
+            assert_eq!(parsed.unattended_upgrade.mode, expected);
+        }
+
+        for invalid in [
+            r#"unattended-upgrade {}
+               unattended-upgrade {}"#,
+            r#"unattended-upgrade "extra" {}"#,
+            r#"unattended-upgrade { mode "auto"; }"#,
+            r#"unattended-upgrade { mode "stage"; mode "live-only"; }"#,
+            r#"unattended-upgrade { mode "live-and-fetch"; reboot "reboot"; }"#,
+            r#"unattended-upgrade { mode "fetch-only"; reboot "handover"; }"#,
+            r#"unattended-upgrade { reboot "kexec"; }"#,
+            r#"unattended-upgrade { reboot-window "02:00"; }"#,
+            r#"unattended-upgrade { reboot-window "2:00-05:00"; }"#,
+            r#"unattended-upgrade { reboot-window "24:00-05:00"; }"#,
+            r#"unattended-upgrade { reboot-window "02:60-05:00"; }"#,
+            r#"unattended-upgrade { reboot-window "02:00-02:00"; }"#,
+            r#"unattended-upgrade { exclude "*"; }"#,
+            r#"unattended-upgrade { exclude "Bad/Pkg"; }"#,
+            r#"unattended-upgrade { exclude "database/*"; exclude "database/*"; }"#,
+            r#"unattended-upgrade { base-only "true"; }"#,
+            r#"unattended-upgrade { unknown #true; }"#,
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid}");
         }
         Ok(())
     }

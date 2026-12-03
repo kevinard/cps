@@ -23,7 +23,7 @@ what is installed.
 
 - [Install, upgrade, and remove](client/system.md#search-install-and-upgrade) — Solve dependencies, preview every change before touching disk, and clean up unused packages.
 - [Update checks and held-package diagnostics](client/system.md#check-updates-and-diagnose-held-packages) — Check for updates without changing the system and see exactly why a package is held back.
-- [Live-only and unattended upgrades](client/system.md#live-only-and-unattended-upgrades) — Apply live-safe updates immediately and keep replaceable auto-staged trials ready without locking `/`.
+- [Live-only and unattended upgrades](client/system.md#live-only-and-unattended-upgrades) — Configure per-host unattended policies (mode, exclusions, advisory gating, autoremove, AC guard, scheduled reboot/handover) and replaceable auto-staged trials.
 - [Search by name or file path](client/queries.md#find-which-package-ships-a-file) — Find which package ships a command or file across trusted catalogs, even with index-only caches.
 - [Offline inspection and dependency tracing](client/queries.md#ownership-contents-and-dependencies) — Query file ownership, package contents, reverse dependencies, and why a package is installed.
 - [Install directly from Git](maintainer/git.md) — Build and track a Git branch, commit, or signed tag straight from a project's `cps.kdl`.

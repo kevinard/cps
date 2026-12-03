@@ -31,10 +31,13 @@ use crate::{
     image::Image,
     image::publishers::{PublisherTarget, register_git_publisher},
     image::root::Root,
-    kdl_format::{BtrfsConfig, ImageDefinition, read_image_definition},
+    kdl_format::{BtrfsConfig, ImageDefinition, UnattendedUpgradeConfig, read_image_definition},
     list_boot_environments,
     model::validate_publisher,
-    plan::{SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update, plan_system},
+    plan::{
+        SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update, matching_advisories,
+        plan_system,
+    },
     query::{InstallSource, SelectSource, select_install_sources},
     release::{
         Mirror, MirrorSources, PublisherFreshness, SyncRequest, SyncTarget, image_config_dir,
@@ -69,6 +72,8 @@ pub(crate) struct System {
     plan_options: PlanOptions,
     base_only: bool,
     live_only: bool,
+    excluded_packages: BTreeSet<String>,
+    deferred_publishers: BTreeSet<String>,
 }
 
 /// A Git commit built and ready to install.
@@ -351,7 +356,13 @@ impl System {
             plan_options: PlanOptions::default(),
             base_only: false,
             live_only: false,
+            excluded_packages: BTreeSet::new(),
+            deferred_publishers: BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn unattended_upgrade(&self) -> &UnattendedUpgradeConfig {
+        &self.definition.unattended_upgrade
     }
 
     pub(crate) fn with_install_recommends(mut self, enabled: bool) -> Self {
@@ -369,9 +380,38 @@ impl System {
         self
     }
 
+    pub(crate) fn set_base_only(&mut self, enabled: bool) {
+        self.base_only = enabled;
+    }
+
     pub(crate) fn with_live_only(mut self, enabled: bool) -> Self {
         self.live_only = enabled;
         self
+    }
+
+    pub(crate) fn set_live_only(&mut self, enabled: bool) {
+        self.live_only = enabled;
+    }
+
+    pub(crate) fn with_excluded_packages(mut self, patterns: BTreeSet<String>) -> Self {
+        self.excluded_packages = patterns;
+        self
+    }
+
+    /// Refresh catalogs once for an upgrade and remember any deferred optional
+    /// publishers across subsequent cached planning passes.
+    pub(crate) fn refresh_for_upgrade(&mut self, refresh: bool) -> Result<BTreeSet<String>> {
+        self.check_running_allowing_auto_staged()?;
+        let deferred = self.refresh_for_request(&Request::Update, refresh)?;
+        self.deferred_publishers.clone_from(&deferred);
+        Ok(deferred)
+    }
+
+    /// Signed release profile advisories that currently affect installed
+    /// packages on the running system, read from cached catalogs.
+    pub(crate) fn matching_advisories(&self) -> Result<Vec<ReleaseAdvisory>> {
+        self.check_running_allowing_auto_staged()?;
+        matching_advisories(Path::new(ROOT))
     }
 
     /// The configured EFI System Partition and Btrfs top-level volume.
@@ -690,6 +730,7 @@ impl System {
                     deferred_publishers: Some(&deferred),
                     live_only,
                     stage_packages: live_only.then_some(&system.definition.stage_packages),
+                    exclude_packages: None,
                 },
             )?;
             let change = Change::from_plan(plan, &system.definition.stage_packages);
@@ -722,7 +763,11 @@ impl System {
             request.operation()
         );
         self.check_running_allowing_auto_staged()?;
-        let deferred = self.refresh_for_request(&request, refresh)?;
+        let mut deferred = self.refresh_for_request(&request, refresh)?;
+        let updating = matches!(request, Request::Update | Request::UpdateProfile);
+        if updating {
+            deferred.extend(self.deferred_publishers.iter().cloned());
+        }
         if let (
             Request::Install { packages } | Request::InstallBuildDeps { packages },
             Some(choose),
@@ -730,6 +775,8 @@ impl System {
         {
             select_install_sources(Path::new(ROOT), packages, choose)?;
         }
+        let apply_exclusions = (updating || matches!(request, Request::Autoremove))
+            && !self.excluded_packages.is_empty();
         let (plan, services) = plan_system(
             Path::new(ROOT),
             request,
@@ -739,6 +786,7 @@ impl System {
                 deferred_publishers: Some(&deferred),
                 live_only: self.live_only,
                 stage_packages: self.live_only.then_some(&self.definition.stage_packages),
+                exclude_packages: apply_exclusions.then_some(&self.excluded_packages),
             },
         )?;
         let mut change = Change::from_plan(plan, &self.definition.stage_packages);
@@ -1112,6 +1160,22 @@ impl System {
             return Ok(id);
         }
         unreachable!()
+    }
+
+    /// Request an orderly system reboot into the pending staged trial,
+    /// synchronously arming the shutdown `/etc` finalizer first so there is no
+    /// race with `cps-finalize-trial.path`.
+    pub(crate) fn reboot(&self, _held: &EnvironmentsLock) -> Result<()> {
+        ensure!(
+            rustix::process::geteuid().is_root(),
+            "automatic reboot requires root"
+        );
+        fs::create_dir_all("/run/cps")?;
+        fs::write(FINALIZE_FLAG, b"")?;
+        crate::systemd::arm_finalize_service()?;
+        crate::systemd::request_reboot()?;
+        println!("Requested system reboot.");
+        Ok(())
     }
 
     /// Request an orderly shutdown into the pending staged environment.
@@ -1762,6 +1826,63 @@ pub(crate) fn removal_label(kind: BootRemoval) -> &'static str {
     }
 }
 
+const POWER_SUPPLY_SYSFS: &str = "/sys/class/power_supply";
+
+/// Whether the host is currently running on AC / external power.
+///
+/// Device-scoped supplies (such as wireless peripherals) are ignored, any
+/// online external supply means AC power, and systems without power supply
+/// class entries (desktops, servers, VMs) are treated as on AC power.
+pub(crate) fn on_ac_power() -> Result<bool> {
+    on_ac_power_in(Path::new(POWER_SUPPLY_SYSFS))
+}
+
+fn on_ac_power_in(dir: &Path) -> Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut found_offline_external = false;
+    let mut found_discharging_battery = false;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let path = entry.path();
+        if let Ok(scope) = fs::read_to_string(path.join("scope"))
+            && scope.trim() == "Device"
+        {
+            continue;
+        }
+        let Ok(kind) = fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        if kind.trim() == "Battery" {
+            if let Ok(status) = fs::read_to_string(path.join("status"))
+                && status.trim() == "Discharging"
+            {
+                found_discharging_battery = true;
+            }
+            continue;
+        }
+        if let Ok(online) = fs::read_to_string(path.join("online")) {
+            match online.trim() {
+                "1" => return Ok(true),
+                "0" => found_offline_external = true,
+                _ => {}
+            }
+        }
+    }
+    if found_offline_external {
+        return Ok(false);
+    }
+    Ok(!found_discharging_battery)
+}
+
+/// Whether systemd-logind currently reports active interactive user sessions.
+pub(crate) fn has_active_user_sessions() -> Result<bool> {
+    crate::systemd::has_active_user_sessions()
+}
+
 fn fresh(path: &Path) -> bool {
     fs::metadata(path)
         .and_then(|metadata| metadata.modified())
@@ -1960,6 +2081,51 @@ mod tests {
         publish_ver("3.0.0-0", "v3")?;
         let change_v3 = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
         assert!(!trial_matches_plan(&staged_image, change_v3.saved_plan())?);
+        Ok(())
+    }
+
+    #[test]
+    fn on_ac_power_handles_desktops_laptops_usb_c_and_peripheral_batteries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Missing directory (server / VM without power_supply) -> AC.
+        assert!(on_ac_power_in(&dir.path().join("missing"))?);
+        // Empty directory -> AC.
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty)?;
+        assert!(on_ac_power_in(&empty)?);
+
+        // Desktop with only a discharging wireless mouse battery (scope=Device) -> AC.
+        let mouse_only = dir.path().join("mouse-only");
+        fs::create_dir_all(mouse_only.join("hidpp_battery_0"))?;
+        fs::write(mouse_only.join("hidpp_battery_0/scope"), "Device\n")?;
+        fs::write(mouse_only.join("hidpp_battery_0/type"), "Battery\n")?;
+        fs::write(mouse_only.join("hidpp_battery_0/status"), "Discharging\n")?;
+        assert!(on_ac_power_in(&mouse_only)?);
+
+        // Laptop on battery -> not on AC.
+        let on_battery = dir.path().join("on-battery");
+        fs::create_dir_all(on_battery.join("AC"))?;
+        fs::write(on_battery.join("AC/type"), "Mains\n")?;
+        fs::write(on_battery.join("AC/online"), "0\n")?;
+        fs::create_dir_all(on_battery.join("BAT0"))?;
+        fs::write(on_battery.join("BAT0/type"), "Battery\n")?;
+        fs::write(on_battery.join("BAT0/status"), "Discharging\n")?;
+        assert!(!on_ac_power_in(&on_battery)?);
+
+        // Laptop plugged in via USB-C while barrel Mains is offline -> AC.
+        fs::create_dir_all(on_battery.join("ucsi-source-psy"))?;
+        fs::write(on_battery.join("ucsi-source-psy/type"), "USB\n")?;
+        fs::write(on_battery.join("ucsi-source-psy/online"), "1\n")?;
+        assert!(on_ac_power_in(&on_battery)?);
+
+        // Laptop exposing only a battery entry -> respects status.
+        let bat_only = dir.path().join("bat-only");
+        fs::create_dir_all(bat_only.join("BAT0"))?;
+        fs::write(bat_only.join("BAT0/type"), "Battery\n")?;
+        fs::write(bat_only.join("BAT0/status"), "Discharging\n")?;
+        assert!(!on_ac_power_in(&bat_only)?);
+        fs::write(bat_only.join("BAT0/status"), "Charging\n")?;
+        assert!(on_ac_power_in(&bat_only)?);
         Ok(())
     }
 }
