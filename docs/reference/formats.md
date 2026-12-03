@@ -15,6 +15,7 @@ fixtures is a format change.
 - [Canonical manifest text](#canonical-manifest-text)
 - [Signed envelopes](#signed-envelopes)
 - [EFI System Partition state](#efi-system-partition-state)
+- [Format versions](#format-versions)
 
 ## Canonical manifest text
 
@@ -160,3 +161,19 @@ that finishes it:
 | A direct UEFI record `ID+0-1.conf` | `cps boot bless`, which promotes the verified trial. |
 | A `preferred` line naming an exhausted trial | Nothing: systemd-boot ignores it and boots `default`. The next activation replaces it, and destroying the trial, as `cps boot discard-trial` and pruning do, removes it first. |
 | A capture, UKI, or kernel-install scratch directory | The next capture into the same directory, UKI build, or kernel preparation in the same image. Each scratch directory, named `.cps-capture-*`, `.cps-uki-*`, or `.kernel-install-*`, is locked with `flock` by the process using it, and only unlocked ones are removed. |
+
+## Format versions
+
+Catalog roots and transaction journals carry a format number, which CPS
+reads before the rest of the document. A catalog in a later format asks for
+a newer `cps`. Three rules keep upgrades and rollbacks working across
+versions:
+
+- A publisher moves its catalogs to a new format only after a CPS that reads
+  it has shipped in catalogs of the old format. Clients upgrade CPS through
+  those catalogs.
+- A transaction interrupted while CPS itself upgrades is finished by the new
+  CPS, so each release keeps reading the previous release's journal format.
+- Boot environments share repository caches and other state under
+  `/var/lib/cps`. After a rollback an older CPS reads them, so a format change
+  there must stay readable by the previous release.
