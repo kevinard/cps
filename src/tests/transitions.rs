@@ -431,6 +431,18 @@ fn replacing_a_directory_refuses_to_discard_unmanaged_or_local_content() -> Resu
         fs::read_to_string(f.root.join("etc/keep/vendor.txt"))?,
         "vendor"
     );
+    // A locally edited file that leaves with the old tree comes back on
+    // abort once the transition has finished, though no payload holds it.
+    fs::write(f.root.join("etc/keep/vendor.txt"), "local vendor edit")?;
+    let update = plan(&f.root, Request::Update)?;
+    let saved = f.dir.path().join("update.json");
+    interrupt_apply_at(&f.root, &saved, &update, "etc/keep")?;
+    assert_eq!(fs::read_to_string(f.root.join("etc/keep"))?, "single file");
+    assert_eq!(abort_transaction(&f.root, false)?, Some(1));
+    assert_eq!(
+        fs::read_to_string(f.root.join("etc/keep/vendor.txt"))?,
+        "local vendor edit"
+    );
     let update = plan(&f.root, Request::Update)?;
     assert_eq!(apply(&f.root, &update)?, 2);
     assert_eq!(fs::read_to_string(f.root.join("etc/keep"))?, "single file");

@@ -1939,6 +1939,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             anyhow::bail!("unexpected state at {path}; pending transaction retained");
         }
         for name in [&swap, &old] {
+            self.keep_displaced(write, &children, name)?;
             if stage.remove_staged(name)? {
                 self.syncs.mark_staging();
             }
@@ -1955,6 +1956,36 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             }
         }
         Ok(())
+    }
+
+    /// If the staging entry `name` holds the object that `write` displaced,
+    /// keep the files it held staged under their digests before it goes, so
+    /// an abort restores them without a repository, even local edits.
+    fn keep_displaced(&mut self, write: &Write, children: &[&Write], name: &str) -> Result<()> {
+        let stage = self.stage;
+        let Some(before) = &write.before else {
+            return Ok(());
+        };
+        if stage.inspect(name)?.as_ref() != Some(before) {
+            return Ok(());
+        }
+        self.syncs.mark_staging();
+        match before {
+            Node::File { sha256, .. } => stage.keep_staged(name, Some(sha256)),
+            Node::Dir { .. } => {
+                let tree = stage.subdir(name)?;
+                for child in children {
+                    let relative = &child.path[write.path.len() + 1..];
+                    if let Some(node @ Node::File { sha256, .. }) = &child.before
+                        && tree.inspect(relative)?.as_ref() == Some(node)
+                    {
+                        tree.keep_in(relative, stage, sha256)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Build the replacement object for a transition as the staging entry `name`.

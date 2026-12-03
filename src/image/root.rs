@@ -954,6 +954,17 @@ impl Root {
 
     /// Remove a private staging entry and, for a directory, everything
     /// beneath it, without following symlinks or crossing a mount.
+    /// Move the file at `path` beneath this root to the staging entry `name`
+    /// of `stage`, unless that entry exists already.
+    pub(crate) fn keep_in(&self, path: &str, stage: &Root, name: &str) -> Result<()> {
+        validate_path(path)?;
+        let (parent, leaf) = self.parent(path)?;
+        match renameat_with(&parent, leaf, &stage.file, name, RenameFlags::NOREPLACE) {
+            Ok(()) | Err(Errno::EXIST) => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("keeping {path}")),
+        }
+    }
+
     pub(crate) fn remove_staged(&self, name: &str) -> Result<bool> {
         remove_entry(&self.file, name)
     }
