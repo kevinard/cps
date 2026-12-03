@@ -600,6 +600,14 @@ fn change_system(
         );
     }
     if change.is_empty() {
+        if !options.dry_run
+            && matches!(
+                change.saved_plan().request,
+                Request::Update | Request::UpdateProfile
+            )
+        {
+            system::clear_prefetched_upgrade();
+        }
         if !git_preview {
             println!("Nothing to do.");
         }
@@ -610,6 +618,9 @@ fn change_system(
         && change.boot_reason().is_some()
         && let Some(trial) = system.matching_auto_staged_trial(change.saved_plan())?
     {
+        if !options.dry_run {
+            system::clear_prefetched_upgrade();
+        }
         println!(
             "Upgrade is already staged in auto-staged trial {trial}. Reboot when ready to use the new system."
         );
@@ -647,9 +658,23 @@ fn change_system(
         return Ok(());
     }
     if flags.fetch_only {
+        let already_staged = change.boot_reason().is_some()
+            && system
+                .matching_auto_staged_trial(change.saved_plan())?
+                .is_some();
         match system.fetch(&held, &change) {
-            Ok(0) => println!("Payloads are already cached."),
-            Ok(count) => println!("Fetched {count} payload(s)."),
+            Ok(count) => {
+                if already_staged {
+                    system::clear_prefetched_upgrade();
+                } else {
+                    system::record_prefetched_upgrade(&change);
+                }
+                if count == 0 {
+                    println!("Payloads are already cached.");
+                } else {
+                    println!("Fetched {count} payload(s).");
+                }
+            }
             Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                 eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
                 drop(held);
@@ -800,6 +825,7 @@ fn unattended_upgrade(
     if mode == UnattendedMode::LiveOnly {
         if !options.dry_run {
             system::disarm_restage();
+            system::clear_prefetched_upgrade();
         }
         if !had_live {
             println!("Nothing to do.");
@@ -837,6 +863,7 @@ fn unattended_fetch_only(
     if change.is_empty() {
         if !options.dry_run {
             system::disarm_restage();
+            system::clear_prefetched_upgrade();
         }
         println!("Nothing to do.");
         return Ok(());
@@ -846,6 +873,7 @@ fn unattended_fetch_only(
     {
         if !options.dry_run {
             system::disarm_restage();
+            system::clear_prefetched_upgrade();
         }
         println!(
             "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
@@ -861,8 +889,8 @@ fn unattended_fetch_only(
         println!("Upgrade payloads would be fetched without applying or staging.");
         return Ok(());
     }
-    let fetched = match system.fetch(held, &change) {
-        Ok(count) => count,
+    let (fetched, fetched_change) = match system.fetch(held, &change) {
+        Ok(count) => (count, change),
         Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
             eprintln!(
                 "Warning: {error:#}. Fetching upgrade payloads with distribution publishers only."
@@ -871,14 +899,27 @@ fn unattended_fetch_only(
             let base_change = system.plan(Request::Update, false)?;
             if base_change.is_empty() {
                 system::disarm_restage();
+                system::clear_prefetched_upgrade();
                 println!("Nothing to do.");
                 return Ok(());
             }
-            system.fetch(held, &base_change)?
+            if base_change.boot_reason().is_some()
+                && let Some(trial) = system.matching_auto_staged_trial(base_change.saved_plan())?
+            {
+                system::disarm_restage();
+                system::clear_prefetched_upgrade();
+                println!(
+                    "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
+                );
+                return Ok(());
+            }
+            let count = system.fetch(held, &base_change)?;
+            (count, base_change)
         }
         Err(error) => return Err(error),
     };
     system::disarm_restage();
+    system::record_prefetched_upgrade(&fetched_change);
     if fetched == 0 {
         println!("Upgrade payloads are already cached.");
     } else {
@@ -1011,6 +1052,7 @@ fn unattended_staged_pass(
         if let Some(trial) = matching {
             if !options.dry_run {
                 system::disarm_restage();
+                system::clear_prefetched_upgrade();
             }
             println!(
                 "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
@@ -1031,8 +1073,8 @@ fn unattended_staged_pass(
                 );
                 return Ok(StagedPassOutcome::None);
             }
-            let fetched = match system.fetch(held, &staged_change) {
-                Ok(count) => count,
+            let (fetched, fetched_change) = match system.fetch(held, &staged_change) {
+                Ok(count) => (count, staged_change),
                 Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                     eprintln!(
                         "Warning: {error:#}. Pre-fetching staged upgrade with distribution publishers only."
@@ -1041,13 +1083,29 @@ fn unattended_staged_pass(
                     let base_staged = system.plan(Request::Update, false)?;
                     if base_staged.is_empty() || base_staged.boot_reason().is_none() {
                         system::disarm_restage();
+                        system::clear_prefetched_upgrade();
                         return Ok(StagedPassOutcome::None);
                     }
-                    system.fetch(held, &base_staged)?
+                    if let Some(trial) =
+                        system.matching_auto_staged_trial(base_staged.saved_plan())?
+                    {
+                        system::disarm_restage();
+                        system::clear_prefetched_upgrade();
+                        println!(
+                            "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
+                        );
+                        return Ok(StagedPassOutcome::None);
+                    }
+                    let count = system.fetch(held, &base_staged)?;
+                    (count, base_staged)
                 }
                 Err(error) => return Err(error),
             };
+            let reason = fetched_change
+                .boot_reason()
+                .expect("pre-fetched staged upgrade has a reboot reason");
             system::disarm_restage();
+            system::record_prefetched_upgrade(&fetched_change);
             if fetched == 0 {
                 println!(
                     "Staged upgrade payloads are already cached (reboot required because {reason}). Run `cps upgrade` when ready to stage."
@@ -1095,14 +1153,17 @@ fn unattended_staged_pass(
                 let base_staged = system.plan(Request::Update, false)?;
                 let Some(base_reason) = base_staged.boot_reason().map(str::to_owned) else {
                     system::disarm_restage();
+                    system::clear_prefetched_upgrade();
                     return Ok(StagedPassOutcome::None);
                 };
                 if base_staged.is_empty() {
                     system::disarm_restage();
+                    system::clear_prefetched_upgrade();
                     return Ok(StagedPassOutcome::None);
                 }
                 if let Some(trial) = system.matching_auto_staged_trial(base_staged.saved_plan())? {
                     system::disarm_restage();
+                    system::clear_prefetched_upgrade();
                     println!(
                         "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
                     );
@@ -1133,6 +1194,7 @@ fn unattended_staged_pass(
                 )?;
             }
             system::disarm_restage();
+            system::clear_prefetched_upgrade();
         }
         if !had_live {
             println!("Nothing to do.");
@@ -1274,10 +1336,35 @@ fn check_system_updates(
         } else if report.status == UpdateStatus::UpdatesAvailable {
             println!("Changes can be applied to the running system.");
         }
+        if let Some(cached) = report.payloads_cached {
+            if cached {
+                println!("Payloads are already cached.");
+            } else if let Some(bytes) = report.download_bytes.filter(|&bytes| bytes > 0) {
+                println!("Payloads to download: {}.", format_bytes(bytes));
+            } else {
+                println!("Payloads need to be fetched.");
+            }
+        }
     }
     Ok(match report.status {
         UpdateStatus::Blocked => Exit::Error,
         UpdateStatus::UpdatesAvailable => Exit::Found,
         UpdateStatus::UpToDate | UpdateStatus::Deferred => Exit::Ok,
     })
+}
+
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }

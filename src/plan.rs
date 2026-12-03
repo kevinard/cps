@@ -917,6 +917,10 @@ impl Plan {
         Ok(())
     }
 
+    pub(crate) fn publisher_generation(&self) -> u64 {
+        self.publisher_generation
+    }
+
     pub(crate) fn check_publisher_generation(&self, settings: &Settings) -> Result<()> {
         ensure!(
             self.publisher_generation == settings.publisher_generation,
@@ -988,11 +992,20 @@ pub(crate) struct UpdateDiagnostics<'a> {
     pub advisories: Option<&'a mut Vec<ReleaseAdvisory>>,
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_update(
     path: &Path,
     diagnostics: UpdateDiagnostics<'_>,
     selection: UpdateSelection<'_>,
 ) -> Result<Plan> {
+    inspect_update_with_state(path, diagnostics, selection).map(|(plan, _)| plan)
+}
+
+pub(crate) fn inspect_update_with_state(
+    path: &Path,
+    diagnostics: UpdateDiagnostics<'_>,
+    selection: UpdateSelection<'_>,
+) -> Result<(Plan, State)> {
     let UpdateDiagnostics {
         held_back,
         explain,
@@ -1025,7 +1038,7 @@ pub(crate) fn inspect_update(
         update.selected = Some(selected.clone());
         selected.semantic() < update.available.semantic()
     });
-    Ok(plan)
+    Ok((plan, next))
 }
 
 pub(crate) fn plan_image(

@@ -479,3 +479,40 @@ fn unattended_reboot_guards_enforce_window_and_active_user_checks() {
         .is_none()
     );
 }
+
+#[test]
+fn format_bytes_and_prefetched_upgrade_status_lines() {
+    use crate::system::PrefetchedUpgrade;
+
+    assert_eq!(super::change::format_bytes(512), "512 B");
+    assert_eq!(super::change::format_bytes(2048), "2.0 KiB");
+    assert_eq!(super::change::format_bytes(5 * 1024 * 1024), "5.0 MiB");
+    assert_eq!(
+        super::change::format_bytes(2 * 1024 * 1024 * 1024),
+        "2.0 GiB"
+    );
+
+    let staged = PrefetchedUpgrade {
+        base_revision: 7,
+        packages: 3,
+        summary: "3 packages updated".into(),
+        reboot_required: true,
+        reboot_reason: Some("core/kernel requires a reboot".into()),
+    };
+    assert_eq!(
+        super::transaction::format_prefetched_upgrade_line(&staged),
+        "Pre-fetched upgrade ready (3 packages updated; reboot required because core/kernel requires a reboot). Run cps upgrade to apply."
+    );
+
+    let live = PrefetchedUpgrade {
+        base_revision: 7,
+        packages: 1,
+        summary: "1 package updated".into(),
+        reboot_required: false,
+        reboot_reason: None,
+    };
+    assert_eq!(
+        super::transaction::format_prefetched_upgrade_line(&live),
+        "Pre-fetched upgrade ready (1 package updated). Run cps upgrade to apply."
+    );
+}
