@@ -338,20 +338,6 @@ impl BtrfsVolume {
         fsid == self.fsid
     }
 
-    pub(super) fn verify(
-        &self,
-        record: &BtrfsRecord,
-        image_id: &str,
-        revision: u64,
-    ) -> Result<Image> {
-        let image = self.open_image(record, image_id, revision)?;
-        // Matching fingerprints prove unchanged files without hashing whole
-        // roots for every rollback, activation, and pruned environment.
-        // `cps verify` hashes every file.
-        crate::verify::require_quick(&image)?;
-        Ok(image)
-    }
-
     pub(super) fn open_image(
         &self,
         record: &BtrfsRecord,

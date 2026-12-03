@@ -818,13 +818,12 @@ fn aborting_a_unit_removal_plans_to_start_the_stopped_services() -> Result<()> {
     )?;
     f.create()?;
     install_all(&f.root, &["app/daemon"])?;
-    let (forward, next, _) = crate::plan::plan_image(
+    let (forward, next) = crate::plan::plan_image(
         &f.root,
         Request::Remove {
             packages: vec!["app/daemon".into()],
         },
         crate::PlanOptions::default(),
-        None,
     )?;
     let base = crate::image::Image::open_query(&f.root)?.state()?;
     let inverse = forward.inverse(&base, &next)?;

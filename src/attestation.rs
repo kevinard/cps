@@ -364,20 +364,28 @@ impl VerifiedBuild {
     }
 }
 
-/// Sign one statement that covers every output of a build: each output's exact
-/// published manifest and every payload, with the recipe, sources, and toolchain.
-/// The builder key is held in a file or by an external signer.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sign(
-    key: &SigningKey,
-    manifests: &[Manifest],
-    recipe: &BuildRecipe,
-    recipe_bytes: &[u8],
-    toolchain: Toolchain,
-    artifacts: &BTreeMap<String, FileDigest>,
-    proto: &Root,
-    runs: BuildRuns,
-) -> Result<Vec<u8>> {
+pub(crate) struct BuildStatement<'a> {
+    pub manifests: &'a [Manifest],
+    pub recipe: &'a BuildRecipe,
+    pub recipe_bytes: &'a [u8],
+    pub toolchain: Toolchain,
+    pub artifacts: &'a BTreeMap<String, FileDigest>,
+    pub proto: &'a Root,
+    pub runs: BuildRuns,
+}
+
+/// Sign one statement covering each published manifest and payload, with the
+/// recipe, sources, and toolchain used for the build.
+pub(crate) fn sign(key: &SigningKey, build: BuildStatement<'_>) -> Result<Vec<u8>> {
+    let BuildStatement {
+        manifests,
+        recipe,
+        recipe_bytes,
+        toolchain,
+        artifacts,
+        proto,
+        runs,
+    } = build;
     let mut subject = manifests
         .iter()
         .map(|manifest| {
@@ -883,24 +891,26 @@ build architecture="x86_64" epoch=1700000000 {{
         let proto = tempfile::tempdir()?;
         let bytes = sign(
             &Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap().into(),
-            &[manifest],
-            &recipe,
-            recipe_bytes.as_bytes(),
-            Toolchain {
-                publishers: recipe.toolchain.clone(),
-                absent_bootstrap_packages: Default::default(),
-                package_manifests: BTreeMap::from([(
-                    "build/compiler".into(),
-                    PinnedPackage {
-                        publisher: "seed".into(),
-                        version: "1.0.0-0".parse()?,
-                        sha256: hash,
-                    },
-                )]),
+            crate::attestation::BuildStatement {
+                manifests: &[manifest],
+                recipe: &recipe,
+                recipe_bytes: recipe_bytes.as_bytes(),
+                toolchain: Toolchain {
+                    publishers: recipe.toolchain.clone(),
+                    absent_bootstrap_packages: Default::default(),
+                    package_manifests: BTreeMap::from([(
+                        "build/compiler".into(),
+                        PinnedPackage {
+                            publisher: "seed".into(),
+                            version: "1.0.0-0".parse()?,
+                            sha256: hash,
+                        },
+                    )]),
+                },
+                artifacts: &BTreeMap::new(),
+                proto: &Root::open(proto.path())?,
+                runs: BuildRuns::Reproducible,
             },
-            &BTreeMap::new(),
-            &Root::open(proto.path())?,
-            BuildRuns::Reproducible,
         )?;
         let (payload, _) = verify_envelope(&bytes, key.public_key().as_ref())?;
         let mut statement = parse_statement(&payload)?;

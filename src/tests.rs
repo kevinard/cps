@@ -1499,19 +1499,21 @@ build architecture="x86_64" epoch=1700000000 {{
     crate::build::write_explicit_outputs(bundle, &[("manifest.kdl", manifest.as_bytes())])?;
     let evidence = sign(
         &crate::repo::SigningKey::open(&worker.private)?,
-        &[parse_manifest(&manifest)?],
-        &recipe_model,
-        recipe.as_bytes(),
-        toolchain,
-        &BTreeMap::from([(
-            COMPOSITOR.into(),
-            FileDigest {
-                sha256: digest(bytes.as_bytes()),
-                size: bytes.len() as u64,
-            },
-        )]),
-        &crate::image::root::Root::open(&f.proto)?,
-        crate::attestation::BuildRuns::Reproducible,
+        crate::attestation::BuildStatement {
+            manifests: &[parse_manifest(&manifest)?],
+            recipe: &recipe_model,
+            recipe_bytes: recipe.as_bytes(),
+            toolchain,
+            artifacts: &BTreeMap::from([(
+                COMPOSITOR.into(),
+                FileDigest {
+                    sha256: digest(bytes.as_bytes()),
+                    size: bytes.len() as u64,
+                },
+            )]),
+            proto: &crate::image::root::Root::open(&f.proto)?,
+            runs: crate::attestation::BuildRuns::Reproducible,
+        },
     )?;
     fs::write(bundle.join("attestation.json"), evidence)?;
     publish_bundle(

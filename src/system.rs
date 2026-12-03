@@ -37,8 +37,8 @@ use crate::{
     plan::{SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update, plan_system},
     query::{InstallSource, SelectSource, select_install_sources},
     release::{
-        Mirror, MirrorSources, PublisherFreshness, SyncOptions, image_config_dir,
-        prune_system_payloads, refresh_url_publishers, sync_mirrors, sync_profile_for_image,
+        Mirror, MirrorSources, PublisherFreshness, SyncRequest, SyncTarget, image_config_dir,
+        prune_system_payloads, refresh_url_publishers, sync_profile_for_image, sync_release,
         url_publisher_freshness,
     },
     systemd::LiveServices,
@@ -403,27 +403,17 @@ impl System {
 
     /// Prune a system cache while retaining payloads for its registered boot roots
     /// and the given image locks.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prune_cache(
         &self,
         _held: &EnvironmentsLock,
-        repo: &Path,
-        publisher: &str,
-        key: &Path,
-        keep: crate::release::CacheRetention<'_>,
-        locks: &[crate::ImageLock],
-        apply: bool,
+        request: crate::release::CachePrune<'_>,
     ) -> Result<crate::release::PruneReport> {
         let boot = self.boot();
         crate::boot::with_registered_images(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
-            |images| {
-                crate::release::prune_with_registered_roots(
-                    repo, publisher, key, keep, images, locks, apply,
-                )
-            },
+            |images| crate::release::prune_with_registered_roots(request, images),
         )
     }
 
@@ -1527,22 +1517,22 @@ impl System {
         } else {
             for publisher in &definition.publishers {
                 if let Some(mirror) = definition.mirrors.get(&publisher.name) {
-                    sync_mirrors(
-                        &publisher.repository,
-                        &mirror.root,
-                        MirrorSources::publisher(
+                    sync_release(SyncRequest {
+                        repo: &publisher.repository,
+                        trusted_root: &mirror.root,
+                        sources: MirrorSources::publisher(
                             Mirror::new(&mirror.metadata, &mirror.targets)?,
                             config_dir,
                             &publisher.name,
                         ),
-                        &publisher.name,
-                        &publisher.trust_key,
-                        SyncOptions {
-                            index_only: true,
+                        publisher: &publisher.name,
+                        trust_key: &publisher.trust_key,
+                        index_only: true,
+                        target: SyncTarget::Current {
                             image: Some(Path::new(ROOT)),
+                            required: &[],
                         },
-                        &[],
-                    )?;
+                    })?;
                 }
             }
         }

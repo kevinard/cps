@@ -1,3 +1,5 @@
+use super::publication_base;
+
 use std::{
     fs::{self, File},
     path::Path,
@@ -12,9 +14,8 @@ use crate::{
     model::{Manifest, PackageSpec, Version, digest, validate_digest},
 };
 
-use super::{
-    Catalog, lock_file, lock_repo, publication_base, read_catalog, read_limited, read_package,
-    write_atomic,
+use crate::repo::{
+    Catalog, lock_file, lock_repo, read_catalog, read_limited, read_package, write_atomic,
 };
 
 const SERIES: &str = "0.0.0-";

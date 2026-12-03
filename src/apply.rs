@@ -990,7 +990,7 @@ fn abort_pending(
         let path = if live {
             PathBuf::from("/")
         } else {
-            systemd::offline_path(&image.root)?
+            crate::mountinfo::offline_path(&image.root)?
         };
         // Generated outputs follow the restored files, exactly as after
         // applying a plan from `next` to `base`.
@@ -1251,7 +1251,7 @@ impl AfterFiles {
         {
             Ok(Self::None)
         } else {
-            Ok(Self::Offline(systemd::offline_path(root)?))
+            Ok(Self::Offline(crate::mountinfo::offline_path(root)?))
         }
     }
 }

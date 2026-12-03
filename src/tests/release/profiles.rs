@@ -265,7 +265,6 @@ fn signed_composition_replays_only_its_manifest_digests() -> Result<()> {
 fn phased_profile_updates_defer_widen_and_allow_a_saved_override() -> Result<()> {
     use crate::{
         PhasedUpdateDeferred, PlanOptions, boot::stage_directory_copy as stage_boot_environment,
-        plan_with_options,
     };
 
     let f = Fixture::new()?;
@@ -406,12 +405,12 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
         },
     )?;
     apply(&f.root, &freeze)?;
-    let error = plan_with_options(&f.root, Request::Update, options).unwrap_err();
+    let error = crate::plan::plan(&f.root, Request::Update, options).unwrap_err();
     assert!(format!("{error:#}").contains("frozen at 1.0.0-0"));
     let unfreeze = plan(&f.root, Request::Unfreeze { packages })?;
     apply(&f.root, &unfreeze)?;
 
-    let forced = plan_with_options(&f.root, Request::Update, options)?;
+    let forced = crate::plan::plan(&f.root, Request::Update, options)?;
     let saved = serde_json::to_value(&forced)?;
     let mut without_override = saved.clone();
     without_override

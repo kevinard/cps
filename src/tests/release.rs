@@ -72,30 +72,32 @@ fn attach_evidence(
     let recipe_model = build::parse(&recipe)?;
     let envelope = attestation::sign(
         &crate::repo::SigningKey::open(&builder.private)?,
-        std::slice::from_ref(&manifest),
-        &recipe_model,
-        recipe.as_bytes(),
-        Toolchain {
-            publishers: recipe_model.toolchain.clone(),
-            absent_bootstrap_packages: Default::default(),
-            package_manifests: BTreeMap::from([(
-                "desktop/compositor".to_owned(),
-                PinnedPackage {
-                    publisher: publisher.clone(),
-                    version: release.packages[0].manifest.version.clone(),
-                    sha256: release.packages[0].sha256.clone(),
+        attestation::BuildStatement {
+            manifests: std::slice::from_ref(&manifest),
+            recipe: &recipe_model,
+            recipe_bytes: recipe.as_bytes(),
+            toolchain: Toolchain {
+                publishers: recipe_model.toolchain.clone(),
+                absent_bootstrap_packages: Default::default(),
+                package_manifests: BTreeMap::from([(
+                    "desktop/compositor".to_owned(),
+                    PinnedPackage {
+                        publisher: publisher.clone(),
+                        version: release.packages[0].manifest.version.clone(),
+                        sha256: release.packages[0].sha256.clone(),
+                    },
+                )]),
+            },
+            artifacts: &BTreeMap::from([(
+                COMPOSITOR.to_owned(),
+                FileDigest {
+                    sha256: digest(&payload),
+                    size: payload.len() as u64,
                 },
             )]),
+            proto: &crate::image::root::Root::open(&fixture.proto)?,
+            runs: attestation::BuildRuns::Reproducible,
         },
-        &BTreeMap::from([(
-            COMPOSITOR.to_owned(),
-            FileDigest {
-                sha256: digest(&payload),
-                size: payload.len() as u64,
-            },
-        )]),
-        &crate::image::root::Root::open(&fixture.proto)?,
-        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("build.kdl"), &recipe)?;
     crate::build::write_explicit_outputs(&bundle, &[("manifest.kdl", &manifest_bytes)])?;

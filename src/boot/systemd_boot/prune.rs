@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::FlockOperation;
 
 use super::{
-    Inventory, NO_SELECTION, destroy, inventory, lock_esp,
+    EspSession, Inventory, NO_SELECTION, destroy,
     policy::{BootEntry, LoaderPolicy},
     require_readable, rollback,
 };
@@ -116,13 +116,13 @@ pub(crate) fn discard_btrfs_trial(esp: &Path, volume_path: &Path) -> Result<Tria
     let running = volume.running()?.map(|(id, _)| id);
     let pending = {
         let esp = std::fs::canonicalize(esp).context("opening the EFI system partition")?;
-        let lock = lock_esp(&esp, FlockOperation::LockShared)?;
+        let session = EspSession::lock(&esp, FlockOperation::LockShared)?;
         let Inventory {
             policy,
             entries,
             invalid,
             firmware,
-        } = inventory(&esp, &lock, false)?;
+        } = session.inventory(false)?;
         // The prune that follows needs every entry, so fail before cancelling.
         require_readable(&invalid)?;
         // A verified firmware trial is already known-good and only awaits promotion.
@@ -175,13 +175,13 @@ fn plan(
     staged: Option<&Path>,
 ) -> Result<Vec<Planned>> {
     let esp = std::fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockShared)?;
+    let session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_readable(&invalid)?;
     let on_volume = |entry: &BootEntry| volume.has_fsid(&entry.btrfs.fsid);
     let subvolume = |entry: &BootEntry| entry.btrfs.subvolid;
@@ -306,13 +306,13 @@ fn candidates(
 /// `cps boot destroy` accepts it. systemd-boot never selects an exhausted entry.
 fn exhaust_trial(esp: &Path, volume: &BtrfsVolume, id: &str, dry_run: bool) -> Result<()> {
     let esp = std::fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         entries,
         firmware,
         ..
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     ensure!(
         firmware.is_none(),
         "unexpected direct UEFI trial with attempts left"

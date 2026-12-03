@@ -30,8 +30,8 @@ use tempfile::TempDir;
 
 use super::{
     DESCRIPTOR, DESCRIPTOR_LIMIT, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT, RefreshMetadata,
-    ReleaseKeys, SignExport, SyncOptions, export, export_mirror_list, refresh_metadata,
-    sign_export, sync_mirrors,
+    ReleaseKeys, SignExport, SyncRequest, SyncTarget, export, export_mirror_list, refresh_metadata,
+    sign_export, sync_release,
     web_files::{copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
@@ -373,18 +373,18 @@ impl Session {
         let targets = File::open(targets)?;
         let url = |directory: &File| fd_url(directory).map(String::from);
         let cache = self.path("verified");
-        sync_mirrors(
-            &cache,
-            &self.path("bootstrap-root.json"),
-            MirrorSources::explicit(Mirror::new(&url(&metadata)?, &url(&targets)?)?),
-            &self.publisher,
-            &self.path("trust-root.json"),
-            SyncOptions {
-                index_only: true,
+        sync_release(SyncRequest {
+            repo: &cache,
+            trusted_root: &self.path("bootstrap-root.json"),
+            sources: MirrorSources::explicit(Mirror::new(&url(&metadata)?, &url(&targets)?)?),
+            publisher: &self.publisher,
+            trust_key: &self.path("trust-root.json"),
+            index_only: true,
+            target: SyncTarget::Current {
                 image: None,
+                required: std::slice::from_ref(&self.catalog),
             },
-            std::slice::from_ref(&self.catalog),
-        )
+        })
         .context("verifying the signed metadata as a new client")?;
         ensure!(
             root_version(&cache.join(".tuf/trusted/root.json"))? == self.root_version,

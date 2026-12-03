@@ -1,9 +1,12 @@
+mod activate;
+pub(super) use activate::{activate, register_backup};
 mod destroy;
 pub(super) mod handover;
 pub(super) mod loader;
 mod manage;
 pub(super) mod policy;
 mod prune;
+mod session;
 mod uefi;
 pub(crate) use destroy::destroy_btrfs_boot_environment;
 pub(crate) use manage::validate_name as validate_environment_name;
@@ -21,14 +24,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use self::session::{EspSession, Inventory, Verify};
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::FlockOperation;
 
 use super::{
-    btrfs_boot::{BtrfsRecord, BtrfsVolume, mark_registered},
-    check_image_integrity,
+    btrfs_boot::{BtrfsRecord, BtrfsVolume},
     device::is_fat,
-    entry_id, kernel, uki,
+    kernel, uki,
 };
 use crate::{
     image::{
@@ -63,14 +66,6 @@ pub(crate) struct BootEnvironment {
     pub invalid: Option<String>,
 }
 
-struct Inventory {
-    policy: Option<LoaderPolicy>,
-    entries: Vec<BootEntry>,
-    /// CPS entry files that cannot be read. No command selects them.
-    invalid: Vec<InvalidEntry>,
-    firmware: Option<uefi::Firmware>,
-}
-
 /// Refuse a change that must know every boot entry, such as removing a root
 /// that an unreadable entry might still boot.
 fn require_readable(invalid: &[InvalidEntry]) -> Result<()> {
@@ -92,56 +87,15 @@ fn require_valid(invalid: &[InvalidEntry], selector: &str) -> Result<()> {
     Ok(())
 }
 
-fn inventory(esp: &Path, lock: &File, direct: bool) -> Result<Inventory> {
-    if direct || uefi::present(esp)? {
-        if policy::directory_exists(&esp.join("loader/entries"))? {
-            for entry in fs::read_dir(esp.join("loader/entries"))? {
-                let name = entry?.file_name();
-                ensure!(
-                    !name
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .starts_with("cps-"),
-                    "the ESP already contains CPS systemd-boot entries"
-                );
-            }
-        }
-        let firmware = uefi::Firmware::open(esp, lock)?;
-        let (mut entries, invalid) = if uefi::present(esp)? {
-            policy::read_entries(&esp.join(uefi::DIRECTORY))?
-        } else {
-            Default::default()
-        };
-        let policy = firmware.inventory(&mut entries)?;
-        return Ok(Inventory {
-            policy,
-            entries,
-            invalid,
-            firmware: Some(firmware),
-        });
-    }
-    let (policy, (entries, invalid)) = policy::inventory(esp)?;
-    // systemd-boot gives these EFI variables precedence over loader.conf.
-    if let Some(overrides) = uefi::loader_overrides(esp, lock)? {
-        overrides.check(policy.as_ref())?;
-    }
-    Ok(Inventory {
-        policy,
-        entries,
-        invalid,
-        firmware: None,
-    })
-}
-
 pub(crate) fn list_boot_environments(esp: &Path) -> Result<Vec<BootEnvironment>> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let _lock = lock_esp(&esp, FlockOperation::LockShared)?;
+    let session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware: _firmware,
-    } = inventory(&esp, &_lock, false)?;
+    } = session.inventory(false)?;
     let selected = policy
         .as_ref()
         .and_then(|policy| policy.selected(&entries))
@@ -189,13 +143,13 @@ pub(crate) fn list_boot_environments(esp: &Path) -> Result<Vec<BootEnvironment>>
 
 pub(super) fn rollback(esp: &Path, id: Option<&str>, volume: &BtrfsVolume) -> Result<String> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     if let Some(id) = id {
         require_valid(&invalid, id)?;
     }
@@ -210,10 +164,8 @@ pub(super) fn rollback(esp: &Path, id: Option<&str>, volume: &BtrfsVolume) -> Re
     };
     let target = rollback_target(current, &entries, id)?;
     verify_fallback_artifacts(&esp, target)?;
-    volume.check_boot_device(&esp, &lock, &target.root)?;
-    let (image, revision) = policy::entry_identity(&target.id)?;
-    let _root_lock = volume
-        .verify(&target.btrfs, image, revision)
+    let _root_lock = session
+        .open_entry(volume, target, Verify::Quick)
         .context("checking the Btrfs rollback root")?;
     // A backup stays read-only until it is selected to boot.
     super::btrfs::make_writable(&_root_lock.root)?;
@@ -232,26 +184,21 @@ pub(super) fn with_registered_images<T>(
     action: impl FnOnce(&[(String, Image)]) -> Result<T>,
 ) -> Result<T> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockShared)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let root = volume.boot_root(partuuid)?;
-    volume.check_boot_device(&esp, &lock, &root)?;
+    session.check_device(volume, &root)?;
     let Inventory {
         entries,
         firmware: _firmware,
         ..
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     let mut images = Vec::new();
     for entry in entries {
         if entry.root != root && !volume.has_fsid(&entry.btrfs.fsid) {
             continue;
         }
-        let record = &entry.btrfs;
-        if entry.root != root {
-            volume.check_boot_device(&esp, &lock, &entry.root)?;
-        }
-        let (image, revision) = policy::entry_identity(&entry.id)?;
-        let image = volume
-            .open_image(record, image, revision)
+        let image = session
+            .open_entry(volume, &entry, Verify::Identity)
             .with_context(|| format!("opening registered root {}", entry.id))?;
         images.push((entry.id, image));
     }
@@ -269,13 +216,13 @@ pub(super) fn preview_btrfs_rollback(
     paths: bool,
 ) -> Result<(String, ImageDiff)> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockShared)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     if let Some(id) = id {
         require_valid(&invalid, id)?;
     }
@@ -283,15 +230,13 @@ pub(super) fn preview_btrfs_rollback(
     let current = rollback_source(&policy, &entries, firmware.as_ref())?
         .context("no configured default CPS boot environment")?;
     let target = rollback_target(Some(current), &entries, id)?;
-    let open = |entry: &BootEntry| -> Result<Image> {
-        volume.check_boot_device(&esp, &lock, &entry.root)?;
-        let (image, revision) = policy::entry_identity(&entry.id)?;
-        volume.open_image(&entry.btrfs, image, revision)
-    };
     verify_fallback_artifacts(&esp, target)?;
-    let before = open(current).context("opening the configured default root")?;
-    let after = open(target).context("opening the rollback root")?;
-    check_image_integrity(&after)?;
+    let before = session
+        .open_entry(volume, current, Verify::Identity)
+        .context("opening the configured default root")?;
+    let after = session
+        .open_entry(volume, target, Verify::Full)
+        .context("checking the rollback root")?;
     Ok((target.id.clone(), diff_open_images(&before, &after, paths)?))
 }
 
@@ -366,25 +311,6 @@ fn record_name<'a>(dir: &Path, path: &'a Path) -> Result<&'a std::ffi::OsStr> {
         .with_context(|| format!("{} is not a record in {}", path.display(), dir.display()))
 }
 
-/// Take the ESP lock. See [`crate::lock_order`].
-fn lock_esp(esp: &Path, operation: FlockOperation) -> Result<crate::lock_order::Held> {
-    ensure!(
-        esp != Path::new("/"),
-        "specify a dedicated EFI system partition"
-    );
-    let file = File::open(esp)?;
-    ensure!(
-        file.metadata()?.is_dir(),
-        "expected an EFI system partition directory"
-    );
-    flock(&file, operation)?;
-    let file = crate::lock_order::Held::new(crate::lock_order::Level::Esp, file);
-    if operation == FlockOperation::LockExclusive {
-        reconcile(esp)?;
-    }
-    Ok(file)
-}
-
 /// Clean up after an interrupted CPS run before changing the ESP.
 ///
 /// Every CPS writer holds the exclusive ESP lock, so a temporary file that
@@ -447,10 +373,10 @@ fn same_root(a: &Root, b: &Root) -> Result<bool> {
 
 pub(super) fn bless_uefi(esp: &Path, volume: &BtrfsVolume) -> Result<Option<String>> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         entries, firmware, ..
-    } = inventory(&esp, &lock, true)?;
+    } = session.inventory(true)?;
     let firmware = firmware.context("expected the direct UEFI backend")?;
     let Some(trial) = firmware.running_trial(&entries)? else {
         return Ok(None);
@@ -462,15 +388,9 @@ pub(super) fn bless_uefi(esp: &Path, volume: &BtrfsVolume) -> Result<Option<Stri
             .as_deref()
             .context("missing UEFI trial fallback")?,
     )?;
-    let verify = |entry: &BootEntry| -> Result<crate::image::Image> {
+    let mut verify = |entry: &BootEntry| -> Result<Image> {
         verify_fallback_artifacts(&esp, entry)?;
-        volume.check_boot_device(&esp, &lock, &entry.root)?;
-        let (id, revision) = policy::entry_identity(&entry.id)?;
-        let image = volume.open_image(&entry.btrfs, id, revision)?;
-        // Matching fingerprints prove unchanged files without re-hashing
-        // both whole roots on every boot.
-        crate::verify::require_quick(&image)?;
-        Ok(image)
+        session.open_entry(volume, entry, Verify::Quick)
     };
     let _fallback = verify(parent).context("checking the UEFI fallback")?;
     let image = verify(trial).context("checking the UEFI trial's health")?;
@@ -491,15 +411,15 @@ pub(super) fn with_running_environment<T>(
     action: impl FnOnce(Root, &str, u64) -> Result<T>,
 ) -> Result<T> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockShared)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let root = volume.boot_root(partuuid)?;
-    volume.check_boot_device(&esp, &lock, &root)?;
+    session.check_device(volume, &root)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     if let Some(firmware) = &firmware {
         firmware.require_no_next().context(
             "boot the scheduled trial, or cancel it with `cps boot discard-trial`, before \
@@ -525,7 +445,7 @@ pub(super) fn with_running_environment<T>(
         );
     }
     if selected.root != root {
-        volume.check_boot_device(&esp, &lock, &selected.root)?;
+        session.check_device(volume, &selected.root)?;
     }
     let registered = volume.open_registered(&selected.btrfs, &selected.id)?;
     let running = Root::open(Path::new("/"))?;
@@ -551,15 +471,15 @@ pub(super) fn pending_trial(
     partuuid: Option<&str>,
 ) -> Result<Option<PendingTrial>> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockShared)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let root = volume.boot_root(partuuid)?;
-    volume.check_boot_device(&esp, &lock, &root)?;
+    session.check_device(volume, &root)?;
     let Some((running, _)) = volume.running()? else {
         return Ok(None);
     };
     let Inventory {
         policy, entries, ..
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     let Some(trial) = policy
         .as_ref()
         .and_then(|policy| policy.selected(&entries))
@@ -571,7 +491,7 @@ pub(super) fn pending_trial(
         return Ok(None);
     }
     if trial.root != root {
-        volume.check_boot_device(&esp, &lock, &trial.root)?;
+        session.check_device(volume, &trial.root)?;
     }
     let trial_root = volume.open_registered(&trial.btrfs, &trial.id)?;
     ensure!(
@@ -673,392 +593,6 @@ fn command_line(root: &BootRoot, record: &BtrfsRecord, options: &str) -> String 
         root.argument(),
         record.subvolid
     )
-}
-
-pub(super) fn activate(
-    root: &Path,
-    esp: &Path,
-    activation: &Activation,
-    volume: &BtrfsVolume,
-    mode: BootMode,
-) -> Result<String> {
-    activate_as(root, esp, activation, volume, mode, false, None)
-}
-
-/// Register a read-only backup of the running Btrfs root as a known-good
-/// environment without selecting it.
-pub(super) fn register_backup(
-    root: &Path,
-    esp: &Path,
-    activation: &Activation,
-    volume: &BtrfsVolume,
-    mode: BootMode,
-    name: Option<&str>,
-) -> Result<String> {
-    activate_as(root, esp, activation, volume, mode, true, name)
-}
-
-fn activate_as(
-    root: &Path,
-    esp: &Path,
-    activation: &Activation,
-    volume: &BtrfsVolume,
-    mode: BootMode,
-    backup: bool,
-    name: Option<&str>,
-) -> Result<String> {
-    ensure!(
-        backup || name.is_none(),
-        "only a known-good backup is named when it is registered"
-    );
-    ensure!(
-        !backup || activation.known_good,
-        "a backup is a known-good Btrfs environment"
-    );
-    let sign_uki = mode != BootMode::Split;
-    let direct = mode == BootMode::Uefi;
-    let boot_root = volume.boot_root(activation.root_partuuid.as_deref())?;
-    activation.check()?;
-    ensure!(
-        !direct || activation.tries == 1,
-        "direct UEFI trials allow exactly one boot attempt"
-    );
-    let root = fs::canonicalize(root)?;
-    let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    ensure!(
-        root != Path::new("/")
-            && esp != Path::new("/")
-            && !esp.starts_with(&root)
-            && !root.starts_with(&esp),
-        "use separate, inactive image and EFI directories"
-    );
-    // The ESP lock comes before the image lock (see crate::lock_order).
-    let _lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
-    let image = Image::open_query(&root)?;
-    if !activation.known_good {
-        image.root.offline_path()?;
-    }
-    let btrfs = volume.record(&image.root, &root)?;
-    if backup {
-        // A backup is a snapshot of the running root, which was just checked.
-        crate::verify::require_quick(&image)?;
-    } else {
-        check_image_integrity(&image)?;
-    }
-    let state = image.state()?;
-    let settings = &state.settings;
-    let image_id = canonical_partuuid(&settings.id).context("invalid image identity")?;
-    let boot_revision = settings.boot_revision();
-    let id = entry_id(&image_id, boot_revision);
-    let fallback = match (activation.known_good, &settings.boot_parent) {
-        (true, None) => None,
-        (false, Some(parent)) => {
-            let parent_id =
-                canonical_partuuid(&parent.id).context("invalid base image identity")?;
-            let parent = entry_id(&parent_id, parent.revision);
-            policy::check_parent(&parent, &id)
-                .context("the staged image does not descend from its recorded base")?;
-            Some(parent)
-        }
-        (true, Some(_)) => bail!("a staged environment must be activated as a counted trial"),
-        (false, None) => {
-            bail!("stage an upgrade first, or use --known-good to bootstrap the base entry")
-        }
-    };
-
-    let BootFiles {
-        mut kernel,
-        mut initrd,
-        linux_sha256,
-        initrd_sha256,
-        kernel_release,
-    } = BootFiles::open(&image, &state, activation)?;
-    ensure!(
-        !matches!(boot_root, BootRoot::Btrfs(_)) || initrd.is_some(),
-        "booting by Btrfs filesystem UUID requires an initramfs"
-    );
-    ensure!(
-        !sign_uki || initrd.is_some(),
-        "UKI activation requires an initramfs"
-    );
-    volume.check_boot_device(&esp, &_lock, &boot_root)?;
-    ensure!(
-        direct || !uefi::present(&esp)?,
-        "this ESP uses direct UEFI boot; use --uefi or configure uefi=#true"
-    );
-    let Inventory {
-        policy,
-        entries: existing,
-        invalid,
-        firmware,
-    } = inventory(&esp, &_lock, direct)?;
-    // Writing this environment's entry would leave two files that claim it.
-    require_valid(&invalid, &id)?;
-    if let Some(firmware) = &firmware {
-        firmware.check_next(&existing, false)?;
-        if activation.known_good && !backup {
-            let running = Root::open(Path::new("/"))?;
-            ensure!(
-                same_root(&running, &image.root)?,
-                "bootstrap direct UEFI boot from the running root"
-            );
-        }
-    }
-    let retiring = destroy::pending(&esp)?;
-    ensure!(
-        !retiring.iter().any(|entry| entry.id == id),
-        "this boot environment is retiring; finish it with `cps boot destroy`"
-    );
-    let existing_entry = existing.iter().find(|entry| entry.id == id);
-    if let Some(name) = name {
-        manage::require_unused_name(existing.iter().chain(&retiring), name, &id)?;
-    }
-    if let Some(entry) = existing_entry {
-        ensure!(
-            sign_uki == entry.uki.is_some(),
-            "this environment already has a different boot artifact type"
-        );
-    }
-    let mut cmdline = command_line(&boot_root, &btrfs, &activation.options);
-    let signed_uki = if sign_uki {
-        cmdline = cmdline
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let registered_digest = existing_entry
-            .and_then(|entry| entry.uki.as_ref())
-            .map(|uki| uki.sha256.as_str());
-        Some(uki::prepare(
-            &esp,
-            &id,
-            &cmdline,
-            (&mut kernel, &linux_sha256),
-            (
-                initrd.as_mut().context("missing UKI initramfs")?,
-                initrd_sha256
-                    .as_deref()
-                    .context("missing initramfs digest")?,
-            ),
-            registered_digest,
-        )?)
-    } else {
-        None
-    };
-
-    let mut description = Entry {
-        id: &id,
-        revision: boot_revision,
-        parent: fallback.as_deref(),
-        cmdline: &cmdline,
-        btrfs: &btrfs,
-        linux_sha256: &linux_sha256,
-        initrd_sha256: initrd_sha256.as_deref(),
-        uki_sha256: signed_uki.as_ref().map(|(_, hash)| hash.as_str()),
-        kernel_release: kernel_release.as_deref(),
-        backup,
-    }
-    .render();
-    if let Some(firmware) = &firmware
-        && fallback.is_some()
-    {
-        description.push_str(&format!(
-            "{}{}\n",
-            uefi::ARMED,
-            firmware.armed_boot(existing_entry)?
-        ));
-    }
-    if let Some(name) = name.or_else(|| existing_entry.and_then(|entry| entry.name.as_deref())) {
-        description = manage::named_description(&description, name);
-    }
-    ensure!(
-        description.len() <= policy::MAX_ENTRY_BYTES,
-        "boot entry exceeds 64 KiB"
-    );
-    if let Some(entry) = existing_entry {
-        ensure!(
-            !activation.known_good || entry.tries.is_none(),
-            "the registered boot environment is a trial"
-        );
-        ensure!(
-            entry.tries != Some(0)
-                || firmware
-                    .as_ref()
-                    .map(|fw| fw.can_arm(entry))
-                    .transpose()?
-                    .unwrap_or(false),
-            "boot attempts are exhausted; remove the failed trial with \
-             `cps boot discard-trial`, then stage again"
-        );
-        ensure!(
-            entry.description == description,
-            "this environment already has a different boot entry"
-        );
-    }
-    let select_trial = fallback.is_some()
-        && existing_entry.is_none_or(|entry| entry.tries.is_some())
-        && !policy
-            .as_ref()
-            .and_then(|policy| policy.selected(&existing))
-            .is_some_and(|entry| entry.id == id);
-    // CPS names every systemd-boot selection in `default` and `preferred`,
-    // and only systemd-boot 262 or newer reads `preferred`.
-    if firmware.is_none() {
-        loader::require_preferred(&esp)?;
-    }
-    let prefer_trial = firmware.is_none() && select_trial;
-    let mut _fallback_lock = None;
-    if let Some(fallback) = fallback.as_deref().filter(|_| select_trial) {
-        let base = find_known_good(&existing, fallback)
-            .context("the base must have a known-good boot entry")?;
-        ensure!(
-            policy
-                .as_ref()
-                .and_then(|policy| policy.selected(&existing))
-                .is_some_and(|entry| entry.id == fallback),
-            "select the known-good base environment {fallback} before activating its upgrade"
-        );
-        ensure!(
-            sign_uki == base.uki.is_some(),
-            "the known-good fallback must use the same boot artifact type as its trial"
-        );
-        verify_fallback_artifacts(&esp, base)?;
-        volume.check_boot_device(&esp, &_lock, &base.root)?;
-        let (image, revision) = policy::entry_identity(&base.id)?;
-        let parent = volume
-            .verify(&base.btrfs, image, revision)
-            .context("checking the Btrfs fallback root")?;
-        ensure!(
-            parent.settings()?.revision
-                == settings
-                    .boot_parent
-                    .as_ref()
-                    .context("missing boot parent")?
-                    .image_revision(),
-            "the base changed after staging; prepare a new upgrade"
-        );
-        _fallback_lock = Some(parent);
-        ensure!(
-            !existing.iter().any(|entry| entry.id != id
-                && if entry.btrfs.fsid == btrfs.fsid {
-                    entry.btrfs.same_subvolume(&btrfs)
-                } else {
-                    entry.root == boot_root
-                }),
-            "each environment requires a distinct Btrfs subvolume"
-        );
-    } else if backup && existing_entry.is_none() {
-        check_backup(policy.as_ref(), &existing, &btrfs)?;
-    } else if existing_entry.is_none() {
-        ensure!(
-            existing.is_empty(),
-            "--known-good is only used to bootstrap the first environment"
-        );
-        ensure!(
-            policy.is_none(),
-            "EFI partition is already configured for another boot environment"
-        );
-    }
-
-    {
-        // Check before the first write. Existing files are reused on retries.
-        let artifacts = esp.join("EFI/cps").join(&id);
-        let mut files = Vec::new();
-        if let Some((uki, _)) = &signed_uki {
-            files.push((artifacts.join(uki::NAME), uki.metadata()?.len()));
-        } else {
-            files.push((artifacts.join("vmlinuz.efi"), kernel.metadata()?.len()));
-            if let Some(initrd) = &initrd {
-                files.push((artifacts.join("initramfs.img"), initrd.metadata()?.len()));
-            }
-        }
-        if existing_entry.is_none() {
-            files.push((
-                esp.join("loader/entries/new.conf"),
-                description.len() as u64,
-            ));
-        }
-        // loader.conf is replaced through a temporary copy.
-        files.push((esp.join("loader/loader.conf.new"), 64 * 1024));
-        check_esp_space(&esp, &id, &files)?;
-    }
-    if !sign_uki {
-        mark_registered(&image.root, &id)?;
-    }
-    let efi = ensure_dir(&esp, "EFI")?;
-    let entries = if direct {
-        ensure_dir(&efi, "cps-uefi")?
-    } else {
-        ensure_dir(&ensure_dir(&esp, "loader")?, "entries")?
-    };
-    let config_path = esp.join("loader/loader.conf");
-    let artifacts = ensure_dir(&ensure_dir(&efi, "cps")?, &id)?;
-    if let Some((uki, hash)) = signed_uki {
-        install_checked(&artifacts.join(uki::NAME), uki, &hash, |candidate| {
-            // sbctl's verification sandbox can read the mounted ESP.
-            if existing_entry.is_none() {
-                uki::verify_signature(&esp, candidate)?;
-            }
-            Ok(())
-        })?;
-        mark_registered(&image.root, &id)?;
-    } else {
-        install_split(
-            &artifacts,
-            kernel,
-            &linux_sha256,
-            initrd,
-            initrd_sha256.as_deref(),
-        )?;
-    }
-    if backup && let Some(firmware) = &firmware {
-        firmware.register(&id)?;
-    }
-    if let Some(entry) = existing_entry {
-        File::open(&entry.path)?.sync_all()?;
-        File::open(&entries)?.sync_all()?;
-    } else {
-        let file = match fallback {
-            None => format!("{id}.conf"),
-            Some(_) => format!("{id}+{}.conf", if direct { 1 } else { activation.tries }),
-        };
-        install_text(&entries.join(&file), &description)?;
-        // The first environment becomes the default once its entry is durable.
-        if fallback.is_none() && !direct && !backup {
-            LoaderPolicy::pinned(&id).write(&config_path)?;
-        }
-    }
-    if let Some(firmware) = firmware {
-        if !backup && (fallback.is_none() || select_trial) {
-            firmware.activate(&id, fallback.is_some())?;
-        }
-    } else if let Some(fallback) = fallback.as_deref().filter(|_| prefer_trial) {
-        // The counted entry and its files are durable before selection.
-        LoaderPolicy::trial(fallback, &id).write(&config_path)?;
-    }
-
-    Ok(id)
-}
-
-/// Check that a new backup can join `existing` without changing the next
-/// boot. The selection names its entries, so a new entry never changes it.
-fn check_backup(
-    policy: Option<&LoaderPolicy>,
-    existing: &[BootEntry],
-    record: &BtrfsRecord,
-) -> Result<()> {
-    let policy = policy.context(NO_SELECTION)?;
-    let selected = policy.selected(existing).context(NO_SELECTION)?;
-    ensure!(
-        selected.tries.is_none(),
-        "a trial is selected for the next boot; boot it or cancel it before backing up"
-    );
-    ensure!(
-        !existing
-            .iter()
-            .any(|entry| entry.btrfs.fsid == record.fsid && entry.btrfs.same_subvolume(record)),
-        "each environment requires a distinct Btrfs subvolume"
-    );
-    Ok(())
 }
 
 /// Register the first, known-good environment of an offline disk on a
@@ -1407,8 +941,8 @@ fn install_checked(
 #[cfg(test)]
 mod tests {
     use super::{
-        BootEntry, BtrfsRecord, Entry, LoaderPolicy, check_backup, check_esp_space, digest,
-        install_checked, policy::BootRoot,
+        BootEntry, BtrfsRecord, Entry, LoaderPolicy, activate::check_backup, check_esp_space,
+        digest, install_checked, policy::BootRoot,
     };
 
     fn record(subvolid: u64) -> BtrfsRecord {
@@ -1486,12 +1020,12 @@ mod tests {
             fs::write(path(file), "kept")?;
         }
         // A shared lock only reads the ESP.
-        drop(super::lock_esp(
+        drop(super::EspSession::lock(
             esp.path(),
             super::FlockOperation::LockShared,
         )?);
         assert!(stale.iter().all(|file| path(file).exists()));
-        drop(super::lock_esp(
+        drop(super::EspSession::lock(
             esp.path(),
             super::FlockOperation::LockExclusive,
         )?);

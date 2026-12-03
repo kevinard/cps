@@ -1,3 +1,7 @@
+use super::{
+    Publication, exact_publisher, publication_base, publication_catalog, rebuild, write_catalog,
+};
+
 use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
@@ -11,12 +15,9 @@ use crate::{
     model::FileDigest,
 };
 
-use super::{
-    KeySpecs, Publication, exact_publisher, lock_repo, publication_base, publication_catalog,
-    read_object, read_trust_root, rebuild, release, write_catalog,
-};
+use crate::repo::{KeySpecs, lock_repo, read_object, read_trust_root, release};
 
-pub(super) const OBJECTS: &str = "source-archives";
+pub(in crate::repo) const OBJECTS: &str = "source-archives";
 
 /// Attach the complete set of pinned sources to an admitted build.
 pub(crate) fn archive_build_sources(
@@ -57,7 +58,7 @@ pub(crate) fn archive_build_sources(
     Ok((hash, count))
 }
 
-pub(super) fn stage(
+pub(in crate::repo) fn stage(
     repo: &Path,
     catalog: &mut super::Catalog,
     id: &str,
@@ -131,7 +132,10 @@ pub(crate) fn fetch_build_sources(
     Ok(pins.len())
 }
 
-pub(super) fn archived_pins(repo: &Path, inputs: &rebuild::Digests) -> Result<Vec<FileDigest>> {
+pub(in crate::repo) fn archived_pins(
+    repo: &Path,
+    inputs: &rebuild::Digests,
+) -> Result<Vec<FileDigest>> {
     let bytes = read_object(repo, rebuild::OBJECTS, &inputs.recipe, build::RECIPE_LIMIT)?;
     let recipe = build::parse(std::str::from_utf8(&bytes)?)?;
     Ok(source_pins(&recipe).into_values().cloned().collect())
@@ -145,7 +149,7 @@ fn source_pins(recipe: &BuildRecipe) -> BTreeMap<&str, &FileDigest> {
         .collect()
 }
 
-pub(super) fn contains(root: &Root, pin: &FileDigest) -> Result<bool> {
+pub(in crate::repo) fn contains(root: &Root, pin: &FileDigest) -> Result<bool> {
     match root.file(&pin.sha256) {
         Ok(file) => {
             verify_cached(file, pin)?;

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::{AtFlags, FileType, FlockOperation, RenameFlags, flock, renameat_with, unlinkat};
 
 use super::{
-    Inventory, inventory, lock_esp, manage,
+    EspSession, Inventory, Verify, manage,
     policy::{self, BootEntry, LoaderPolicy},
     require_readable, uefi, verify_fallback_artifacts,
 };
@@ -86,13 +86,13 @@ fn destroy(
     let volume_path = volume;
     let volume = BtrfsVolume::open(volume)?;
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let esp_lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         mut entries,
         invalid,
         firmware,
-    } = inventory(&esp, &esp_lock, false)?;
+    } = session.inventory(false)?;
     // An unreadable entry might boot the root or artifacts being removed.
     require_readable(&invalid)?;
     let policy = policy.context("no CPS boot environments registered")?;
@@ -134,7 +134,7 @@ fn destroy(
     }
     let record = &target.btrfs;
     volume.check_fsid(&record.fsid)?;
-    volume.check_boot_device(&esp, &esp_lock, &target.root)?;
+    session.check_device(&volume, &target.root)?;
     let selected = check_selection(&policy, &entries, &target)?;
     if let Some(firmware) = &firmware {
         firmware.check_removal(id)?;
@@ -186,11 +186,8 @@ fn destroy(
         "cannot destroy the running environment's fallback"
     );
     verify_fallback_artifacts(&esp, selected)?;
-    let selected_record = &selected.btrfs;
-    volume.check_boot_device(&esp, &esp_lock, &selected.root)?;
-    let (image, revision) = policy::entry_identity(&selected.id)?;
-    let _selected = volume
-        .verify(selected_record, image, revision)
+    let _selected = session
+        .open_entry(&volume, selected, Verify::Quick)
         .context("checking the selected known-good root before destruction")?;
     let _fallback = if let Some(parent) = selected
         .parent
@@ -202,12 +199,9 @@ fn destroy(
             "the selected environment's parent is not known-good"
         );
         verify_fallback_artifacts(&esp, parent)?;
-        let record = &parent.btrfs;
-        volume.check_boot_device(&esp, &esp_lock, &parent.root)?;
-        let (image, revision) = policy::entry_identity(&parent.id)?;
         Some(
-            volume
-                .verify(record, image, revision)
+            session
+                .open_entry(&volume, parent, Verify::Quick)
                 .context("checking the retained fallback root")?,
         )
     } else {
@@ -321,28 +315,20 @@ fn check_selection<'a>(
 }
 
 fn check_inactive(root: &Root) -> Result<()> {
-    crate::systemd::offline_path(root)?;
+    crate::mountinfo::offline_path(root)?;
     let device = root.as_file().metadata()?.dev();
     let number = format!("{}:{}", libc::major(device), libc::minor(device));
     let mounts = fs::read("/proc/self/mountinfo")?;
-    for line in mounts.split(|byte| *byte == b'\n') {
-        let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
+    for mount in crate::mountinfo::records(&mounts) {
+        let mount = mount.context("invalid Btrfs mountinfo record")?;
         ensure!(
-            fields.get(2).copied() != Some(number.as_bytes()),
+            mount.device != number.as_bytes(),
             "cannot destroy a mounted Btrfs root"
         );
-        // Btrfs reports a per-subvolume anonymous device in stat(), while
-        // mountinfo can report the shared superblock device. Inspect visible
+        // Mountinfo can report the shared superblock device. Inspect visible
         // Btrfs mount points as well, including bind mounts of subdirectories.
-        if fields
-            .iter()
-            .position(|field| *field == b"-")
-            .and_then(|separator| fields.get(separator + 1))
-            .copied()
-            == Some(b"btrfs".as_slice())
-        {
-            let encoded = fields.get(4).context("invalid Btrfs mountinfo record")?;
-            let mounted = crate::systemd::decode_mount_path(encoded)?;
+        if mount.filesystem == Some(b"btrfs") {
+            let mounted = mount.path()?;
             let metadata = fs::metadata(&mounted)
                 .with_context(|| format!("checking Btrfs mount {}", mounted.display()))?;
             ensure!(

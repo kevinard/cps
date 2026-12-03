@@ -1,3 +1,5 @@
+use super::{Publication, exact_publisher, publication_base, publication_catalog, write_catalog};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -19,13 +21,12 @@ use crate::{
     model::{FileDigest, digest, digest_reader, validate_digest, validate_summary},
 };
 
-use super::{
-    Catalog, KeySpecs, MANIFEST_LIMIT, Publication, exact_publisher, lock_repo, publication_base,
-    publication_catalog, read_catalog, read_current, read_key, read_limited, read_object,
-    read_trust_root, store, write_atomic, write_catalog,
+use crate::repo::{
+    Catalog, KeySpecs, MANIFEST_LIMIT, lock_repo, read_catalog, read_current, read_key,
+    read_limited, read_object, read_trust_root, store, write_atomic,
 };
 
-pub(super) const OBJECTS: &str = "build-inputs";
+pub(in crate::repo) const OBJECTS: &str = "build-inputs";
 
 /// Reproducibility verdict recorded in a signed catalog shard for an attested package.
 /// Unverified packages omit a record rather than storing a placeholder.
@@ -142,16 +143,16 @@ pub(crate) struct ReproducibilityEntry {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Digests {
-    pub(super) recipe: String,
+pub(in crate::repo) struct Digests {
+    pub(in crate::repo) recipe: String,
     /// The recipe's pinned templates, in recipe order.
     templates: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) sources_archived: bool,
+    pub(in crate::repo) sources_archived: bool,
 }
 
 impl Digests {
-    pub(super) fn objects(&self) -> Vec<(&str, u64)> {
+    pub(in crate::repo) fn objects(&self) -> Vec<(&str, u64)> {
         std::iter::once((self.recipe.as_str(), build::RECIPE_LIMIT))
             .chain(
                 self.templates
@@ -161,7 +162,7 @@ impl Digests {
             .collect()
     }
 
-    pub(super) fn preserved_by(&self, next: &Self) -> bool {
+    pub(in crate::repo) fn preserved_by(&self, next: &Self) -> bool {
         self.recipe == next.recipe
             && self.templates == next.templates
             && (!self.sources_archived || next.sources_archived)
@@ -178,7 +179,7 @@ impl Digests {
 
 /// Record the rebuild inputs of one output. Every output of a build records
 /// the same recipe and templates.
-pub(super) fn archive(
+pub(in crate::repo) fn archive(
     repo: &Path,
     catalog: &mut Catalog,
     id: &str,
@@ -204,13 +205,17 @@ pub(super) fn archive(
     Ok(true)
 }
 
-pub(super) struct ArchivedInputs {
+pub(in crate::repo) struct ArchivedInputs {
     recipe_document: Vec<u8>,
     envelope: Vec<u8>,
-    pub(super) evidence: RebuildEvidence,
+    pub(in crate::repo) evidence: RebuildEvidence,
 }
 
-pub(super) fn read_archived(repo: &Path, catalog: &Catalog, id: &str) -> Result<ArchivedInputs> {
+pub(in crate::repo) fn read_archived(
+    repo: &Path,
+    catalog: &Catalog,
+    id: &str,
+) -> Result<ArchivedInputs> {
     let inputs = catalog
         .build_inputs
         .get(id)
@@ -539,7 +544,7 @@ pub(crate) fn list_reproducibility(
     Ok(entries)
 }
 
-pub(super) fn selected_catalog(
+pub(in crate::repo) fn selected_catalog(
     repo: &Path,
     publisher: &str,
     anchor: &[u8],

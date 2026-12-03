@@ -31,8 +31,8 @@ use crate::{
     transport::https_client,
 };
 
-use super::super::{Root, path_present, read_limited, write_atomic};
 use super::{ARCHIVE, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS, lock_repo, open_state, unix_now};
+use crate::repo::{Root, path_present, read_limited, write_atomic};
 
 /// The TUF target that holds the publisher's signed mirror list.
 pub(crate) const SIGNED_MIRRORS_TARGET: &str = "mirrors";
@@ -109,7 +109,7 @@ pub(super) fn endpoint(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub(super) fn mirror_base(base: &str) -> Result<Url> {
+pub(in crate::repo::release) fn mirror_base(base: &str) -> Result<Url> {
     if base.ends_with('/') {
         endpoint(base)
     } else {

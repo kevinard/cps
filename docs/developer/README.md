@@ -72,6 +72,7 @@ nothing is a public API: internal items are `pub(crate)` and test-only helpers
 sit behind `cfg(test)` so dead-code checks stay strict. The one exception is
 `cps::fuzz`, which exists only under `--cfg fuzzing` for the fuzz targets.
 
+- **Command groups and shared CLI arguments and output** [`src/cli/`](../../src/cli)
 - **Core types and KDL:** [`src/model.rs`](../../src/model.rs), [`src/kdl_format.rs`](../../src/kdl_format.rs), [`src/generate.rs`](../../src/generate.rs)
 - **Planning, applying, and verifying:** [`src/plan/`](../../src/plan), [`src/apply.rs`](../../src/apply.rs), [`src/triggers.rs`](../../src/triggers.rs), [`src/verify.rs`](../../src/verify.rs), [`src/image/`](../../src/image)
 - **Repositories, mirrors, and signing:** [`src/repo.rs`](../../src/repo.rs), [`src/repo/`](../../src/repo)
@@ -92,10 +93,12 @@ sit behind `cfg(test)` so dead-code checks stay strict. The one exception is
 | Trigger planning, Bubblewrap handlers, overlays | [`src/triggers.rs`](../../src/triggers.rs) |
 | Installed-state verification (`verify`, `verify --quick`) | [`src/verify.rs`](../../src/verify.rs) |
 | Image state, path exchanges, locks, history, queries | [`src/image/`](../../src/image), [`src/query.rs`](../../src/query.rs) |
-| Live system commands and systemd integration | [`src/system.rs`](../../src/system.rs), [`src/systemd.rs`](../../src/systemd.rs) |
-| Publishing, shards, keys, external signers, trust roots | [`src/repo.rs`](../../src/repo.rs), [`src/repo/shards.rs`](../../src/repo/shards.rs), [`src/repo/keys.rs`](../../src/repo/keys.rs) |
-| Mirror export, TUF signing/refresh, sync, deltas, profiles | [`src/repo/release.rs`](../../src/repo/release.rs), [`src/repo/release/`](../../src/repo/release), [`src/repo/profiles.rs`](../../src/repo/profiles.rs) |
-| Rebuild inputs, reproducibility registry, source archives, Git snapshots, attestations | [`src/repo/rebuild.rs`](../../src/repo/rebuild.rs), [`src/repo/source_archive.rs`](../../src/repo/source_archive.rs), [`src/repo/git_snapshots.rs`](../../src/repo/git_snapshots.rs), [`src/attestation.rs`](../../src/attestation.rs) |
+| Live system commands, systemd integration, mount boundaries | [`src/system.rs`](../../src/system.rs), [`src/systemd.rs`](../../src/systemd.rs), [`src/systemd/`](../../src/systemd), [`src/mountinfo.rs`](../../src/mountinfo.rs) |
+| Catalog model, verification, shards, signing keys, trust | [`src/repo.rs`](../../src/repo.rs), [`src/repo/catalog.rs`](../../src/repo/catalog.rs), [`src/repo/shards.rs`](../../src/repo/shards.rs), [`src/repo/keys.rs`](../../src/repo/keys.rs) |
+| Publication, profiles, rebuild inputs, source archives, Git snapshots | [`src/repo/publish.rs`](../../src/repo/publish.rs), [`src/repo/publish/`](../../src/repo/publish) |
+| Build attestations and catalog admission | [`src/attestation.rs`](../../src/attestation.rs), [`src/repo/evidence.rs`](../../src/repo/evidence.rs) |
+| Mirror clients, bootstrap, sync, cache, failover | [`src/repo/release/client.rs`](../../src/repo/release/client.rs), [`src/repo/release/client/`](../../src/repo/release/client) |
+| Mirror servers, export, signing, deployment, replicas | [`src/repo/release/server.rs`](../../src/repo/release/server.rs), [`src/repo/release/server/`](../../src/repo/release/server) |
 | Pinned builds, sandboxing, debug info, Git installs, orchestration | [`src/build/`](../../src/build), [`src/debug.rs`](../../src/debug.rs), [`src/git_install.rs`](../../src/git_install.rs), [`src/orchestrate.rs`](../../src/orchestrate.rs) |
 | Boot environments, Btrfs images, `systemd-boot`, UEFI, UKIs | [`src/boot/`](../../src/boot), [`src/boot/systemd_boot.rs`](../../src/boot/systemd_boot.rs) |
 | Kernel livepatches and Kexec Handover (KHO/LUO) | [`src/kernel/`](../../src/kernel) |

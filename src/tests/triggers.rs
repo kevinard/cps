@@ -585,8 +585,7 @@ fn with_states(
     root: &Path,
     request: Request,
 ) -> Result<(Plan, Plan, crate::image::State, crate::image::State)> {
-    let (forward, next, _) =
-        crate::plan::plan_image(root, request, crate::PlanOptions::default(), None)?;
+    let (forward, next) = crate::plan::plan_image(root, request, crate::PlanOptions::default())?;
     let base = crate::image::Image::open_query(root)?.state()?;
     let inverse = forward.inverse(&base, &next)?;
     Ok((forward, inverse, base, next))

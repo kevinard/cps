@@ -182,22 +182,19 @@ enum EspMount {
 fn esp_mount_state(mounts: &[u8], escaped: &[u8], device: &[u8]) -> Result<EspMount> {
     let mut automount = None;
     let mut found = false;
-    for line in mounts.split(|byte| *byte == b'\n') {
-        let mut fields = line.split(|byte| *byte == b' ');
-        let (Some(id), Some(parent), Some(number), Some(root), Some(mount), Some(options)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        if mount != escaped {
+    for mount in crate::mountinfo::records(mounts).flatten() {
+        if mount.mount_point != escaped {
             continue;
         }
-        let filesystem = fields.skip_while(|field| *field != b"-").nth(1);
+        let crate::mountinfo::MountRecord {
+            id,
+            parent,
+            device: number,
+            root,
+            options,
+            filesystem,
+            ..
+        } = mount;
         if filesystem == Some(b"autofs") && !found {
             ensure!(
                 automount.replace(id).is_none(),

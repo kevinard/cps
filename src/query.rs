@@ -621,11 +621,12 @@ pub(crate) fn package_policy(root: &Path, spec: &str, probe: bool) -> Result<Pac
         });
     }
     let install_probe = probe.then(|| {
-        match crate::plan(
+        match crate::plan::plan(
             root,
             crate::Request::Install {
                 packages: vec![spec.to_owned()],
             },
+            crate::plan::PlanOptions::default(),
         ) {
             Ok(plan) => InstallProbe::Solved {
                 plan: plan.summary(),

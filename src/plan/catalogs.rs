@@ -117,6 +117,13 @@ impl<P> Default for CandidateSet<P> {
     }
 }
 
+pub(crate) struct ProfileUpdate<'a> {
+    pub freezes: &'a BTreeMap<String, super::FrozenPackage>,
+    pub local_roots: Option<&'a BTreeSet<String>>,
+    pub renames: &'a BTreeMap<&'a str, PackageSpec<'a>>,
+    pub install_recommends: bool,
+}
+
 impl<P: PackageInfo> CandidateSet<P> {
     /// Whether a candidate offers package `name` above its obsoletion cutoff.
     pub(crate) fn offers(&self, name: &str) -> bool {
@@ -163,17 +170,19 @@ impl<P: PackageInfo> CandidateSet<P> {
         Ok(installed)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_profile<T>(
         &self,
         before: &BTreeMap<String, Installed>,
         profile: &ReleaseProfile,
-        freezes: &BTreeMap<String, super::FrozenPackage>,
-        local_roots: Option<&BTreeSet<String>>,
-        renames: &BTreeMap<&str, PackageSpec<'_>>,
-        install_recommends: bool,
+        options: ProfileUpdate<'_>,
         compose: impl Fn(&BTreeMap<String, Installed>) -> Result<T>,
     ) -> Result<(BTreeMap<String, Installed>, T)> {
+        let ProfileUpdate {
+            freezes,
+            local_roots,
+            renames,
+            install_recommends,
+        } = options;
         let locked = self.replay(profile)?;
         super::freeze::check(freezes, &locked)?;
         let mut requested = renames.clone();
