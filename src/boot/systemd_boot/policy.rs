@@ -420,7 +420,7 @@ impl BootUki {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::boot) enum BootRoot {
     Partition(String),
     Btrfs(String),

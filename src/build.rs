@@ -4,14 +4,17 @@ pub(crate) mod pattern;
 pub(crate) mod sandbox;
 pub(crate) mod snapshot;
 pub(crate) mod sources;
+mod staged;
 mod strip;
 pub(crate) use snapshot::{GitSnapshotRef, prepare_git_snapshot_ref};
+
+use staged::StagedTree;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -190,13 +193,12 @@ pub(crate) fn build(
             );
         }
     }
-    let mut directories = StagedDirs::new(stage.path());
+    let mut tree = StagedTree::open(stage.path(), recipe.epoch)?;
     let mut write = |path: &str, bytes: &[u8]| -> Result<()> {
-        let path = stage.path().join(path);
-        directories.create_parents(&path)?;
-        fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
-        set_mode(&path, 0o644)?;
-        normalize(&path, recipe.epoch)
+        let mut file = tree.create(path)?;
+        file.write_all(bytes)
+            .with_context(|| format!("writing build bundle file {path}"))?;
+        tree.normalize_file(&file, 0o644)
     };
     write("build.kdl", &recipe_bytes)?;
     for input in &templates {
@@ -219,17 +221,19 @@ pub(crate) fn build(
         };
         let bytes = attestation::sign(
             &SigningKey::open(key)?,
-            &built.manifests,
-            &recipe,
-            &recipe_bytes,
-            resolved_toolchain,
-            &built.artifacts,
-            &Root::open(&proto)?,
-            runs,
+            attestation::BuildStatement {
+                manifests: &built.manifests,
+                recipe: &recipe,
+                recipe_bytes: &recipe_bytes,
+                toolchain: resolved_toolchain,
+                artifacts: &built.artifacts,
+                proto: &Root::open(&proto)?,
+                runs,
+            },
         )?;
         write("attestation.json", &bytes)?;
     }
-    directories.normalize(recipe.epoch)?;
+    tree.finish()?;
     publish_bundle(&stage, &destination, name)?;
     Ok(built.manifests.iter().map(Manifest::id).collect())
 }
@@ -445,57 +449,18 @@ fn parent(path: &Path) -> &Path {
 }
 
 fn normalize(path: &Path, epoch: u32) -> Result<()> {
+    utimensat(CWD, path, &build_times(epoch), AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(())
+}
+
+fn build_times(epoch: u32) -> Timestamps {
     let time = Timespec {
         tv_sec: i64::from(epoch),
         tv_nsec: 0,
     };
-    utimensat(
-        CWD,
-        path,
-        &Timestamps {
-            last_access: time,
-            last_modification: time,
-        },
-        AtFlags::SYMLINK_NOFOLLOW,
-    )?;
-    Ok(())
-}
-
-/// The directories a staging step creates beneath `base`, which includes
-/// `base`. They are normalized deepest first once every file is in place,
-/// because adding a file changes its directory's timestamps.
-struct StagedDirs {
-    base: PathBuf,
-    directories: BTreeSet<PathBuf>,
-}
-
-impl StagedDirs {
-    fn new(base: &Path) -> Self {
-        Self {
-            base: base.to_owned(),
-            directories: BTreeSet::from([base.to_owned()]),
-        }
-    }
-
-    /// Create the directories that will hold `path`.
-    fn create_parents(&mut self, path: &Path) -> Result<()> {
-        fs::create_dir_all(parent(path))
-            .with_context(|| format!("creating the directory of {}", path.display()))?;
-        self.directories.extend(
-            path.ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(&self.base))
-                .map(Path::to_owned),
-        );
-        Ok(())
-    }
-
-    fn normalize(&self, epoch: u32) -> Result<()> {
-        for directory in self.directories.iter().rev() {
-            set_mode(directory, 0o755)?;
-            normalize(directory, epoch)?;
-        }
-        Ok(())
+    Timestamps {
+        last_access: time,
+        last_modification: time,
     }
 }
 
@@ -510,24 +475,17 @@ fn stage_sources(root: &Path, input: &Path, recipe: &BuildRecipe, cached: bool) 
     } else {
         root
     };
-    let mut directories = StagedDirs::new(input);
+    let mut tree = StagedTree::open(input, recipe.epoch)?;
     for (path, source) in &recipe.sources {
         let pin = &source.pin;
         let file = root
             .file(if cached { &pin.sha256 } else { path })
             .with_context(|| format!("opening build source {path}"))?;
-        let staged = input.join(path);
-        directories.create_parents(&staged)?;
-        let mut destination = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
+        let mut destination = tree.create(path)?;
         sources::copy_verified(file, &mut destination, pin, path)?;
-        set_mode(&staged, 0o444)?;
-        normalize(&staged, recipe.epoch)?;
+        tree.normalize_file(&destination, 0o444)?;
     }
-    directories.normalize(recipe.epoch)
+    tree.finish()
 }
 
 struct ToolchainRepository {
@@ -945,7 +903,9 @@ fn run(
     }
     let paths: BTreeSet<&str> = manifests.iter().flat_map(Manifest::payload_paths).collect();
     let mut artifacts = BTreeMap::new();
-    let mut directories = proto.map(StagedDirs::new);
+    let mut tree = proto
+        .map(|proto| StagedTree::open(proto, epoch))
+        .transpose()?;
     let mut remaining = worker.output_bytes;
     for path in paths {
         let source = root
@@ -959,22 +919,15 @@ fn run(
             )
         })?;
         let mut source = source.take(size.saturating_add(1));
-        let artifact = if let (Some(proto), Some(directories)) = (proto, &mut directories) {
-            let destination = proto.join(path);
-            directories.create_parents(&destination)?;
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&destination)?;
+        let artifact = if let Some(tree) = &mut tree {
+            let mut file = tree.create(path)?;
             ensure!(
                 io::copy(&mut source, &mut file)? == size,
                 "build output changed size at {path}"
             );
             file.rewind()?;
             let hash = digest_reader(&mut file)?;
-            set_mode(&destination, 0o644)?;
-            normalize(&destination, epoch)?;
+            tree.normalize_file(&file, 0o644)?;
             FileDigest { sha256: hash, size }
         } else {
             FileDigest {
@@ -984,8 +937,8 @@ fn run(
         };
         artifacts.insert(path.to_owned(), artifact);
     }
-    if let Some(directories) = directories {
-        directories.normalize(epoch)?;
+    if let Some(tree) = tree {
+        tree.finish()?;
     }
     Ok(Built {
         manifests,

@@ -29,8 +29,7 @@ use tough::RepositoryLoader;
 use url::Url;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS,
-    mirrors::mirror_base,
+    DESCRIPTOR, DESCRIPTOR_LIMIT, ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS, mirror_base,
     read_tuf_root,
     web_files::{create_public, create_public_dir, fd_url, link_or_copy, write_public},
 };

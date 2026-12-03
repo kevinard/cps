@@ -234,18 +234,40 @@ pub(crate) fn prune_payloads_with_locks(
     locks: &[ImageLock],
     apply: bool,
 ) -> Result<PruneReport> {
-    prune_with_registered_roots(repo, publisher, trust_key, keep, &[], locks, apply)
+    prune_with_registered_roots(
+        CachePrune {
+            repo,
+            publisher,
+            trust_key,
+            keep,
+            locks,
+            apply,
+        },
+        &[],
+    )
+}
+
+pub(crate) struct CachePrune<'a> {
+    pub repo: &'a Path,
+    pub publisher: &'a str,
+    pub trust_key: &'a Path,
+    pub keep: CacheRetention<'a>,
+    pub locks: &'a [ImageLock],
+    pub apply: bool,
 }
 
 pub(crate) fn prune_with_registered_roots(
-    repo: &Path,
-    publisher: &str,
-    trust_key: &Path,
-    keep: CacheRetention<'_>,
+    request: CachePrune<'_>,
     registered: &[(String, Image)],
-    locks: &[ImageLock],
-    apply: bool,
 ) -> Result<PruneReport> {
+    let CachePrune {
+        repo,
+        publisher,
+        trust_key,
+        keep,
+        locks,
+        apply,
+    } = request;
     prune(
         repo,
         publisher,

@@ -33,7 +33,7 @@ use crate::{
     triggers::{self, TriggerRun},
 };
 
-pub(crate) use catalogs::{CandidateSet, claim_source};
+pub(crate) use catalogs::{CandidateSet, ProfileUpdate, claim_source};
 pub(crate) use config::{ConfigChoice, config_diff_inputs, list_config_updates, saved_diff_inputs};
 pub(crate) use freeze::{FreezeChange, FrozenPackage, list_freezes};
 pub(crate) use intent::{IntentChange, MarkChoice};
@@ -937,8 +937,9 @@ impl Plan {
     }
 }
 
-pub(crate) fn plan(path: &Path, request: Request) -> Result<Plan> {
-    plan_with_options(path, request, PlanOptions::default())
+#[cfg(test)]
+pub(crate) fn plan_default(path: &Path, request: Request) -> Result<Plan> {
+    plan(path, request, PlanOptions::default())
 }
 
 #[cfg(test)]
@@ -947,7 +948,7 @@ pub(crate) fn plan_with_recommends(
     request: Request,
     install_recommends: bool,
 ) -> Result<Plan> {
-    plan_with_options(
+    plan(
         path,
         request,
         PlanOptions {
@@ -972,12 +973,8 @@ impl Default for PlanOptions {
     }
 }
 
-pub(crate) fn plan_with_options(
-    path: &Path,
-    request: Request,
-    options: PlanOptions,
-) -> Result<Plan> {
-    Ok(plan_image(path, request, options, None)?.0)
+pub(crate) fn plan(path: &Path, request: Request, options: PlanOptions) -> Result<Plan> {
+    Ok(plan_image(path, request, options)?.0)
 }
 
 pub(crate) struct UpdateDiagnostics<'a> {
@@ -1005,17 +1002,15 @@ pub(crate) fn inspect_update(
     }
     let image = Image::open_query(path)?;
     image.require_clean()?;
-    let (plan, next, _) = plan_with_state(
-        &image,
+    let request = Request::Update;
+    let (plan, next, _) = Planner::new(&image, &request, PlanOptions::default(), &selection).plan(
         image.state()?,
-        Request::Update,
-        PlanOptions::default(),
+        request,
         Some(UpdateDiagnostics {
             held_back,
             explain,
             advisories,
         }),
-        selection,
     )?;
     held_back.retain_mut(|update| {
         let Some(package) = next.installed.get(&update.name) else {
@@ -1032,19 +1027,13 @@ pub(crate) fn plan_image(
     path: &Path,
     request: Request,
     options: PlanOptions,
-    diagnostics: Option<UpdateDiagnostics<'_>>,
-) -> Result<(Plan, State, Vec<BuildReceipt>)> {
+) -> Result<(Plan, State)> {
     let image = Image::open_query(path)?;
     image.require_clean()?;
     let state = image.state()?;
-    plan_with_state(
-        &image,
-        state,
-        request,
-        options,
-        diagnostics,
-        UpdateSelection::default(),
-    )
+    let (plan, next, _) = Planner::new(&image, &request, options, &UpdateSelection::default())
+        .plan(state, request, None)?;
+    Ok((plan, next))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1067,20 +1056,9 @@ pub(crate) fn plan_system(
     image.require_clean()?;
     let before = image.state()?;
     let (plan, after, _) =
-        plan_with_state(&image, before.clone(), request, options, None, selection)?;
+        Planner::new(&image, &request, options, &selection).plan(before.clone(), request, None)?;
     let services = crate::systemd::LiveServices::plan(&plan, &before, &after);
     Ok((plan, services))
-}
-
-fn plan_with_state(
-    image: &Image,
-    state: State,
-    request: Request,
-    options: PlanOptions,
-    diagnostics: Option<UpdateDiagnostics<'_>>,
-    selection: UpdateSelection<'_>,
-) -> Result<(Plan, State, Vec<BuildReceipt>)> {
-    Planner::new(image, &request, options, &selection).plan(state, request, diagnostics)
 }
 
 fn resolve_local<'a, P: PackageInfo + 'a>(
@@ -1929,10 +1907,12 @@ impl<P: PackageInfo> Selector<'_, P> {
             Some(profile) => self.candidates.update_profile(
                 &state.installed,
                 profile,
-                &state.settings.freezes,
-                self.retained.as_ref(),
-                requirements,
-                self.install_recommends,
+                crate::plan::ProfileUpdate {
+                    freezes: &state.settings.freezes,
+                    local_roots: self.retained.as_ref(),
+                    renames: requirements,
+                    install_recommends: self.install_recommends,
+                },
                 |installed| composition_paths(&state.settings, installed),
             ),
             None => resolve_local(

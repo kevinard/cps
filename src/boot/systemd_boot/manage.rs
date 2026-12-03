@@ -12,7 +12,7 @@ use rustix::{
 };
 
 use super::{
-    BtrfsVolume, Inventory, destroy, inventory, lock_esp,
+    BtrfsVolume, EspSession, Inventory, Verify, destroy,
     policy::{self, BootEntry, MAX_ENTRY_BYTES, NAME_FIELD},
     require_valid,
 };
@@ -84,10 +84,10 @@ pub(super) fn named_description(description: &str, name: &str) -> String {
 pub(crate) fn rename_boot_environment(esp: &Path, selector: &str, name: &str) -> Result<String> {
     validate_name(name)?;
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         entries, invalid, ..
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_valid(&invalid, selector)?;
     let entry = find(&entries, selector)?;
     ensure!(
@@ -182,10 +182,10 @@ pub(crate) fn mount_boot_environment(
 /// root failing its boot checks can still be unmounted, and then destroyed.
 pub(crate) fn unmount_boot_environment(esp: &Path, selector: &str, target: &Path) -> Result<()> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         entries, invalid, ..
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_valid(&invalid, selector)?;
     let entry = find(&entries, selector)?;
     let MountTarget {
@@ -218,15 +218,13 @@ fn with_root<T>(
 ) -> Result<T> {
     let volume = BtrfsVolume::open(volume)?;
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         entries, invalid, ..
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_valid(&invalid, selector)?;
     let entry = find(&entries, selector)?;
-    volume.check_boot_device(&esp, &lock, &entry.root)?;
-    let (id, revision) = policy::entry_identity(&entry.id)?;
-    let image = volume.open_image(&entry.btrfs, id, revision)?;
+    let image = session.open_entry(&volume, entry, Verify::Identity)?;
     action(&image.root)
 }
 

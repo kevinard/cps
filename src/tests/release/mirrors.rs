@@ -619,22 +619,25 @@ fn automatic_payload_pruning_keeps_cached_versions_and_registered_roots() -> Res
     let sync = |version, index_only| -> Result<()> {
         let mirror = work.join(format!("mirror-{version}"));
         f.sign_release(&mirror, version, fresh, &anchor, &tuf_key)?;
-        mirror_release::sync_with_options(
-            &cache,
-            &anchor,
-            Url::from_directory_path(mirror.join("metadata"))
-                .unwrap()
-                .as_str(),
-            Url::from_directory_path(mirror.join("targets"))
-                .unwrap()
-                .as_str(),
-            "canopa",
-            &f.trust,
-            mirror_release::SyncOptions {
-                index_only,
+        mirror_release::sync_release(mirror_release::SyncRequest {
+            repo: &cache,
+            trusted_root: &anchor,
+            sources: mirror_release::MirrorSources::explicit(mirror_release::Mirror::new(
+                Url::from_directory_path(mirror.join("metadata"))
+                    .unwrap()
+                    .as_str(),
+                Url::from_directory_path(mirror.join("targets"))
+                    .unwrap()
+                    .as_str(),
+            )?),
+            publisher: "canopa",
+            trust_key: &f.trust,
+            index_only,
+            target: mirror_release::SyncTarget::Current {
                 image: None,
+                required: &[],
             },
-        )?;
+        })?;
         Ok(())
     };
     let package = |version, bytes| {
@@ -846,20 +849,22 @@ fn tuf_payload_pruning_preserves_saved_plans_and_offline_repairs() -> Result<()>
     assert_eq!(report.blobs, [(orphan.clone(), 6)]);
     assert!(blob_dir.join(&old_blob).exists() && blob_dir.join(&orphan).exists());
     let report = mirror_release::prune_with_registered_roots(
-        &cache,
-        "canopa",
-        &f.trust,
-        mirror_release::CacheRetention {
-            catalogs: &[],
-            images: &[],
-            plans: &[],
+        mirror_release::CachePrune {
+            repo: &cache,
+            publisher: "canopa",
+            trust_key: &f.trust,
+            keep: mirror_release::CacheRetention {
+                catalogs: &[],
+                images: &[],
+                plans: &[],
+            },
+            locks: &[],
+            apply: false,
         },
         &[(
             "fallback".into(),
             crate::image::Image::open_query(&installed)?,
         )],
-        &[],
-        false,
     )?;
     assert_eq!(report.blobs, [(orphan.clone(), 6)]);
     assert_eq!(report.registered_roots[0].id, "fallback");
@@ -928,22 +933,22 @@ fn tuf_payload_pruning_preserves_saved_plans_and_offline_repairs() -> Result<()>
         sign_export(&targets, &mirror, 1, fresh, &anchor, &tuf_key)?;
         let archive = work.join(name);
         assert_eq!(
-            mirror_release::sync_archive(
-                &archive,
-                &anchor,
-                Url::from_directory_path(mirror.join("metadata"))
-                    .unwrap()
-                    .as_str(),
-                Url::from_directory_path(mirror.join("targets"))
-                    .unwrap()
-                    .as_str(),
-                "canopa",
-                &f.trust,
-                mirror_release::ArchiveSyncOptions {
-                    catalog: pin,
-                    index_only: true
-                },
-            )?,
+            mirror_release::sync_release(mirror_release::SyncRequest {
+                repo: &archive,
+                trusted_root: &anchor,
+                sources: mirror_release::MirrorSources::explicit(mirror_release::Mirror::new(
+                    Url::from_directory_path(mirror.join("metadata"))
+                        .unwrap()
+                        .as_str(),
+                    Url::from_directory_path(mirror.join("targets"))
+                        .unwrap()
+                        .as_str()
+                )?),
+                publisher: "canopa",
+                trust_key: &f.trust,
+                index_only: true,
+                target: mirror_release::SyncTarget::Archive(pin),
+            })?,
             pin
         );
         Ok((mirror, archive))
@@ -1421,21 +1426,21 @@ fn mirror_failover_covers_outages_corruption_and_stale_mirrors() -> Result<()> {
     let url = |path: &Path| Url::from_directory_path(path).unwrap().to_string();
     let sync = |cache: &Path, mirrors: &[&Path], index_only| {
         let (first, rest) = mirrors.split_first().unwrap();
-        mirror_release::sync_mirrors(
-            cache,
-            &anchor,
-            mirror_release::MirrorSources::explicit(
+        mirror_release::sync_release(mirror_release::SyncRequest {
+            repo: cache,
+            trusted_root: &anchor,
+            sources: mirror_release::MirrorSources::explicit(
                 mirror_release::Mirror::from_base(&url(first))?
                     .with_fallbacks(&rest.iter().map(|path| url(path)).collect::<Vec<_>>())?,
             ),
-            "canopa",
-            &fixture.trust,
-            mirror_release::SyncOptions {
-                index_only,
+            publisher: "canopa",
+            trust_key: &fixture.trust,
+            index_only,
+            target: mirror_release::SyncTarget::Current {
                 image: None,
+                required: &[],
             },
-            &[],
-        )
+        })
     };
     // An outage, then a digest failure, both move on to the next mirror.
     sync(

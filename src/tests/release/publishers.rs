@@ -172,7 +172,14 @@ fn batched_publications_sign_once_and_rewrite_only_changed_shards() -> Result<()
         let file = f.file(&format!("usr/share/{name}"), name, "0644", "")?;
         manifests.push(write_manifest(&f, name, "1.0.0-0", &file)?);
     }
-    let ids = crate::publish_batch(&f.repo, &f.proto, &manifests, &f.private)?;
+    let ids = crate::repo::publish_packages(crate::repo::PublishRequest {
+        repo: &f.repo,
+        keys: &f.private,
+        input: crate::repo::PackageInput::Manifests {
+            proto: &f.proto,
+            paths: &manifests,
+        },
+    })?;
     assert_eq!(ids.len(), names.len());
     let first = fs::read_to_string(f.repo.join("current"))?
         .trim()
@@ -205,7 +212,14 @@ fn batched_publications_sign_once_and_rewrite_only_changed_shards() -> Result<()
     assert!(before.difference(&after).count() <= 1);
 
     // Republishing identical manifests changes nothing; the old pin still reads.
-    crate::publish_batch(&f.repo, &f.proto, &manifests, &f.private)?;
+    crate::repo::publish_packages(crate::repo::PublishRequest {
+        repo: &f.repo,
+        keys: &f.private,
+        input: crate::repo::PackageInput::Manifests {
+            proto: &f.proto,
+            paths: &manifests,
+        },
+    })?;
     assert_eq!(
         fs::read_to_string(f.repo.join("current"))?.trim(),
         second.as_str()
@@ -224,7 +238,15 @@ fn batched_publications_sign_once_and_rewrite_only_changed_shards() -> Result<()
     // A batch is atomic: one bad manifest publishes none of them.
     let good = write_manifest(&f, "bulk/good", "1.0.0-0", "")?;
     let bad = write_manifest(&f, "bulk/pkg-00", "1.0.0-0", "    require \"bulk/good\"\n")?;
-    let error = crate::publish_batch(&f.repo, &f.proto, &[good, bad], &f.private).unwrap_err();
+    let error = crate::repo::publish_packages(crate::repo::PublishRequest {
+        repo: &f.repo,
+        keys: &f.private,
+        input: crate::repo::PackageInput::Manifests {
+            proto: &f.proto,
+            paths: &[good, bad],
+        },
+    })
+    .unwrap_err();
     assert!(format!("{error:#}").contains("already published with different content"));
     assert_eq!(
         fs::read_to_string(f.repo.join("current"))?.trim(),

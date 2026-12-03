@@ -4,14 +4,14 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::FlockOperation;
 
 use super::{
-    BootEntry, INITRD_HASH, Inventory, LINUX_HASH, LoaderPolicy, find_known_good, inventory,
-    lock_esp, manage, policy, require_valid, same_root, uefi, verify_fallback_artifacts,
+    BootEntry, EspSession, INITRD_HASH, Inventory, LINUX_HASH, LoaderPolicy, Verify,
+    find_known_good, manage, policy, require_valid, same_root, uefi, verify_fallback_artifacts,
 };
 use crate::{
     boot::btrfs_boot::BtrfsVolume,
     image::root::Root,
     kernel::{handover, pinned_reader},
-    verify::{require_quick, require_staged_quick},
+    verify::require_staged_quick,
 };
 
 const MARKER: &str = "cps.handover";
@@ -20,13 +20,13 @@ const MARKER: &str = "cps.handover";
 /// shutdown finalizer loads the target only after merging the running /etc.
 pub(in crate::boot) fn prepare(esp: &Path, volume: &BtrfsVolume) -> Result<String> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     let policy = policy.context(super::NO_SELECTION)?;
     let id = policy
         .preferred
@@ -46,9 +46,9 @@ pub(in crate::boot) fn prepare(esp: &Path, volume: &BtrfsVolume) -> Result<Strin
         running.0 == parent.id,
         "the staged trial's fallback is not the running root"
     );
-    check_root(&esp, &lock, volume, parent, require_quick)?;
+    session.open_entry(volume, parent, Verify::Quick)?;
     verify_fallback_artifacts(&esp, parent)?;
-    check_root(&esp, &lock, volume, trial, require_staged_quick)?;
+    require_staged_quick(&session.open_entry(volume, trial, Verify::Identity)?)?;
     // Fail before stopping services if the kernel refuses this image, e.g.
     // because of its signature or the available KHO scratch space.
     load_target(&esp, trial)?;
@@ -73,13 +73,13 @@ pub(in crate::boot) fn prepare(esp: &Path, volume: &BtrfsVolume) -> Result<Strin
 /// again, after the shutdown request failed.
 pub(in crate::boot) fn restore(esp: &Path, id: &str) -> Result<()> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_valid(&invalid, id)?;
     let policy = policy.context(super::NO_SELECTION)?;
     let trial = manage::find(&entries, id)?;
@@ -106,13 +106,13 @@ pub(in crate::boot) fn finalize<T>(
     merge: impl FnOnce(Root) -> Result<T>,
 ) -> Result<T> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_valid(&invalid, id)?;
     let policy = policy.context(super::NO_SELECTION)?;
     let trial = manage::find(&entries, id)?;
@@ -134,7 +134,7 @@ pub(in crate::boot) fn finalize<T>(
         trial.tries.is_some(),
         "the selected handover target is no longer a trial"
     );
-    check_root(&esp, &lock, volume, trial, require_staged_quick)?;
+    require_staged_quick(&session.open_entry(volume, trial, Verify::Identity)?)?;
     let report = merge(volume.open_registered(&trial.btrfs, &trial.id)?)?;
     load_target(&esp, trial)?;
     Ok(report)
@@ -142,13 +142,13 @@ pub(in crate::boot) fn finalize<T>(
 
 pub(in crate::boot) fn bless(esp: &Path, volume: &BtrfsVolume, id: &str) -> Result<Option<String>> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
-    let lock = lock_esp(&esp, FlockOperation::LockExclusive)?;
+    let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
         policy,
         entries,
         invalid,
         firmware,
-    } = inventory(&esp, &lock, false)?;
+    } = session.inventory(false)?;
     require_valid(&invalid, id)?;
     let policy = policy.context(super::NO_SELECTION)?;
     let trial = manage::find(&entries, id)?;
@@ -191,7 +191,7 @@ pub(in crate::boot) fn bless(esp: &Path, volume: &BtrfsVolume, id: &str) -> Resu
     };
     for entry in [parent, trial] {
         verify_fallback_artifacts(&esp, entry)?;
-        check_root(&esp, &lock, volume, entry, require_quick)?;
+        session.open_entry(volume, entry, Verify::Quick)?;
     }
     let root = volume.open_registered(&trial.btrfs, id)?;
     ensure!(
@@ -221,18 +221,6 @@ fn fallback<'a>(
         "the staged trial's fallback is no longer the configured default"
     );
     find_known_good(entries, &policy.default)
-}
-
-fn check_root(
-    esp: &Path,
-    lock: &fs::File,
-    volume: &BtrfsVolume,
-    entry: &BootEntry,
-    verify: impl FnOnce(&crate::image::Image) -> Result<()>,
-) -> Result<()> {
-    volume.check_boot_device(esp, lock, &entry.root)?;
-    let (image, rev) = policy::entry_identity(&entry.id)?;
-    verify(&volume.open_image(&entry.btrfs, image, rev)?)
 }
 
 fn load_target(esp: &Path, trial: &BootEntry) -> Result<()> {

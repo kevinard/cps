@@ -19,11 +19,11 @@ use url::Url;
 
 use crate::{
     BuildSettings, BuildToolchain, GitSnapshotRef, SourceLayout,
+    build::sources::{SourceInput, cache_sources},
     build::{
         read_expanded_output,
         snapshot::{ARCHIVE, archive_commit, checkout, git, object_format},
     },
-    fetch_sources_with_local,
     image::{accounts::Accounts, root::Root},
     kdl_format::{
         build::{
@@ -33,7 +33,7 @@ use crate::{
         manifest_text,
     },
     model::{FileDigest, Manifest, digest},
-    repo::{publish_from_root, read_signing_key, read_trust_root, snapshot},
+    repo::{read_signing_key, read_trust_root, snapshot},
 };
 
 /// Renew the local Git publisher's trust root this long before it expires.
@@ -697,8 +697,14 @@ impl GitBuild {
         fs::write(path.join("build.kdl"), &recipe)?;
         build_package(path, config)?;
         let (proto, expanded) = checked_output(path, &manifest, &recipe)?;
-        let mut ids =
-            publish_from_root(&store.repo(), &proto, vec![expanded], &store.private_key())?;
+        let mut ids = crate::repo::publish_packages(crate::repo::PublishRequest {
+            repo: &store.repo(),
+            keys: &store.private_key(),
+            input: crate::repo::PackageInput::Expanded {
+                proto: &proto,
+                manifests: vec![expanded],
+            },
+        })?;
         Ok(ids.remove(0))
     }
 }
@@ -729,7 +735,13 @@ fn build_package(path: &Path, config: &GitBuildConfig<'_>) -> Result<()> {
     let cache = worker.join("sources");
     let output = worker.join("bundle");
     if !geteuid().is_root() {
-        fetch_sources_with_local(&recipe, &cache, &sources)?;
+        cache_sources(
+            &recipe,
+            &cache,
+            SourceInput::Fetch {
+                local: Some(&sources),
+            },
+        )?;
         crate::build::build(
             &recipe,
             BuildToolchain::Config(toolchain),

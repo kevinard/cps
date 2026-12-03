@@ -87,17 +87,19 @@ publisher "tools" {{ repository {:?}; trust-root {:?}; }}
         }
         let envelope = attestation::sign(
             &crate::repo::SigningKey::open(&builder.private)?,
-            &[parse_manifest(std::str::from_utf8(manifest)?)?],
-            &build::parse(&recipe)?,
-            recipe.as_bytes(),
-            Toolchain {
-                publishers: sources.iter().map(|(pin, _)| pin.clone()).collect(),
-                absent_bootstrap_packages: Default::default(),
-                package_manifests,
+            attestation::BuildStatement {
+                manifests: &[parse_manifest(std::str::from_utf8(manifest)?)?],
+                recipe: &build::parse(&recipe)?,
+                recipe_bytes: recipe.as_bytes(),
+                toolchain: Toolchain {
+                    publishers: sources.iter().map(|(pin, _)| pin.clone()).collect(),
+                    absent_bootstrap_packages: Default::default(),
+                    package_manifests,
+                },
+                artifacts: &BTreeMap::new(),
+                proto: &crate::image::root::Root::open(&bundle.join("proto"))?,
+                runs: attestation::BuildRuns::Reproducible,
             },
-            &BTreeMap::new(),
-            &crate::image::root::Root::open(&bundle.join("proto"))?,
-            attestation::BuildRuns::Reproducible,
         )?;
         fs::write(bundle.join("attestation.json"), envelope)?;
         Ok(())
@@ -269,24 +271,26 @@ package "runtime/libcc" publisher="canopa" {
     }
     let envelope = attestation::sign(
         &crate::repo::SigningKey::open(&builder.private)?,
-        &manifests,
-        &parsed,
-        recipe.as_bytes(),
-        Toolchain {
-            publishers: parsed.toolchain.clone(),
-            absent_bootstrap_packages: Default::default(),
-            package_manifests: BTreeMap::from([(
-                "build/tool".into(),
-                PinnedPackage {
-                    publisher: "seed".into(),
-                    version: "1.0.0-0".parse()?,
-                    sha256: digest(b"tool"),
-                },
-            )]),
+        attestation::BuildStatement {
+            manifests: &manifests,
+            recipe: &parsed,
+            recipe_bytes: recipe.as_bytes(),
+            toolchain: Toolchain {
+                publishers: parsed.toolchain.clone(),
+                absent_bootstrap_packages: Default::default(),
+                package_manifests: BTreeMap::from([(
+                    "build/tool".into(),
+                    PinnedPackage {
+                        publisher: "seed".into(),
+                        version: "1.0.0-0".parse()?,
+                        sha256: digest(b"tool"),
+                    },
+                )]),
+            },
+            artifacts: &artifacts,
+            proto: &crate::image::root::Root::open(&bundle.join("proto"))?,
+            runs: attestation::BuildRuns::Reproducible,
         },
-        &artifacts,
-        &crate::image::root::Root::open(&bundle.join("proto"))?,
-        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("attestation.json"), &envelope)?;
     let compiler = "cps://canopa/devel/compiler@2.1.0-1";
@@ -420,30 +424,32 @@ package "test/rebuild" publisher="canopa" version="1.0.0-0" {
     crate::build::write_explicit_outputs(&bundle, &[("build.kdl/nested/manifest.kdl", manifest)])?;
     let envelope = attestation::sign(
         &crate::repo::SigningKey::open(&builder.private)?,
-        &[parse_manifest(std::str::from_utf8(manifest)?)?],
-        &build::parse(&recipe)?,
-        recipe.as_bytes(),
-        Toolchain {
-            publishers: build::parse(&recipe)?.toolchain,
-            absent_bootstrap_packages: Default::default(),
-            package_manifests: BTreeMap::from([(
-                "build/tool".into(),
-                PinnedPackage {
-                    publisher: "seed".into(),
-                    version: "1.0.0-0".parse()?,
-                    sha256: digest(b"tool"),
+        attestation::BuildStatement {
+            manifests: &[parse_manifest(std::str::from_utf8(manifest)?)?],
+            recipe: &build::parse(&recipe)?,
+            recipe_bytes: recipe.as_bytes(),
+            toolchain: Toolchain {
+                publishers: build::parse(&recipe)?.toolchain,
+                absent_bootstrap_packages: Default::default(),
+                package_manifests: BTreeMap::from([(
+                    "build/tool".into(),
+                    PinnedPackage {
+                        publisher: "seed".into(),
+                        version: "1.0.0-0".parse()?,
+                        sha256: digest(b"tool"),
+                    },
+                )]),
+            },
+            artifacts: &BTreeMap::from([(
+                output.into(),
+                FileDigest {
+                    sha256: digest(bytes),
+                    size: bytes.len() as u64,
                 },
             )]),
+            proto: &crate::image::root::Root::open(&bundle.join("proto"))?,
+            runs: attestation::BuildRuns::Reproducible,
         },
-        &BTreeMap::from([(
-            output.into(),
-            FileDigest {
-                sha256: digest(bytes),
-                size: bytes.len() as u64,
-            },
-        )]),
-        &crate::image::root::Root::open(&bundle.join("proto"))?,
-        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.join("attestation.json"), &envelope)?;
     let policy = |archive: &str| {
@@ -667,8 +673,17 @@ publisher "canopa" archive-build-inputs={archive} {{
         ),
     )?;
     fs::copy(&builder.public, work.join("builder.der"))?;
-    let publish =
-        |cache| crate::publish_release_with_sources(&protected, &f.private, &release, cache);
+    let publish = |cache| {
+        crate::repo::publish_release(crate::repo::PublishRequest {
+            repo: &protected,
+            keys: &f.private,
+            input: crate::repo::ReleaseInput {
+                document: &release,
+                source_cache: cache,
+                mode: crate::ReleaseMode::Publish,
+            },
+        })
+    };
     let error = publish(None).unwrap_err();
     assert!(format!("{error:#}").contains("provide --source-cache to archive source"));
     assert!(!protected.join("current").exists());
@@ -745,22 +760,22 @@ publisher "canopa" archive-build-inputs={archive} {{
     sign_export(&archive_targets, &archive, 1, fresh, &anchor, &tuf_key)?;
     let archive_cache = work.join("protected-archive-cache");
     assert_eq!(
-        mirror_release::sync_archive(
-            &archive_cache,
-            &anchor,
-            Url::from_directory_path(archive.join("metadata"))
-                .unwrap()
-                .as_str(),
-            Url::from_directory_path(archive.join("targets"))
-                .unwrap()
-                .as_str(),
-            "canopa",
-            &f.trust,
-            mirror_release::ArchiveSyncOptions {
-                catalog: &admitted,
-                index_only: true
-            },
-        )?,
+        mirror_release::sync_release(mirror_release::SyncRequest {
+            repo: &archive_cache,
+            trusted_root: &anchor,
+            sources: mirror_release::MirrorSources::explicit(mirror_release::Mirror::new(
+                Url::from_directory_path(archive.join("metadata"))
+                    .unwrap()
+                    .as_str(),
+                Url::from_directory_path(archive.join("targets"))
+                    .unwrap()
+                    .as_str()
+            )?),
+            publisher: "canopa",
+            trust_key: &f.trust,
+            index_only: true,
+            target: mirror_release::SyncTarget::Archive(&admitted),
+        })?,
         admitted
     );
     check(
@@ -868,23 +883,25 @@ fn fetch_toolchain_uses_retained_catalogs_and_only_fetches_selected_payloads() -
     let primary_cache = work.join("canopa-cache");
     let tools_cache = work.join("tools-cache");
     let sync = |fixture: &Fixture, cache: &Path, publisher, mirror: &Path, pin: &str| {
-        mirror_release::sync_with_required_catalogs(
-            cache,
-            &anchor,
-            Url::from_directory_path(mirror.join("metadata"))
-                .unwrap()
-                .as_str(),
-            Url::from_directory_path(mirror.join("targets"))
-                .unwrap()
-                .as_str(),
+        mirror_release::sync_release(mirror_release::SyncRequest {
+            repo: cache,
+            trusted_root: &anchor,
+            sources: mirror_release::MirrorSources::explicit(mirror_release::Mirror::new(
+                Url::from_directory_path(mirror.join("metadata"))
+                    .unwrap()
+                    .as_str(),
+                Url::from_directory_path(mirror.join("targets"))
+                    .unwrap()
+                    .as_str(),
+            )?),
             publisher,
-            &fixture.trust,
-            mirror_release::SyncOptions {
-                index_only: true,
+            trust_key: &fixture.trust,
+            index_only: true,
+            target: mirror_release::SyncTarget::Current {
                 image: None,
+                required: &[pin.to_owned()],
             },
-            &[pin.to_owned()],
-        )
+        })
     };
     let primary_mirror = work.join("canopa-mirror");
     primary.sign_release(&primary_mirror, 1, fresh, &anchor, &tuf_key)?;
@@ -1079,18 +1096,18 @@ fn archive_mirror_provisions_a_withdrawn_toolchain_without_a_live_pointer() -> R
         )
     };
     let sync_archive = |cache: &Path, mirror: &Path, catalog: &str| {
-        mirror_release::sync_archive(
-            cache,
-            &anchor,
-            endpoint(mirror, "metadata").as_str(),
-            endpoint(mirror, "targets").as_str(),
-            "canopa",
-            &fixture.trust,
-            mirror_release::ArchiveSyncOptions {
-                catalog,
-                index_only: true,
-            },
-        )
+        mirror_release::sync_release(mirror_release::SyncRequest {
+            repo: cache,
+            trusted_root: &anchor,
+            sources: mirror_release::MirrorSources::explicit(mirror_release::Mirror::new(
+                endpoint(mirror, "metadata").as_str(),
+                endpoint(mirror, "targets").as_str(),
+            )?),
+            publisher: "canopa",
+            trust_key: &fixture.trust,
+            index_only: true,
+            target: mirror_release::SyncTarget::Archive(catalog),
+        })
     };
     let live_cache = work.join("live-cache");
     let archive_cache = work.join("archive-cache");
@@ -1560,20 +1577,25 @@ fn verified_toolchains_reject_a_false_absent_bootstrap_claim() -> Result<()> {
     let sign = |resolved: &[&str], absent: &[&str]| -> Result<()> {
         let envelope = attestation::sign(
             &crate::repo::SigningKey::open(&builder.private)?,
-            &[parse_manifest(std::str::from_utf8(manifest)?)?],
-            &build::parse(&recipe)?,
-            recipe.as_bytes(),
-            Toolchain {
-                publishers: build::parse(&recipe)?.toolchain,
-                package_manifests: resolved
-                    .iter()
-                    .map(|name| ((*name).to_owned(), pinned(name)))
-                    .collect(),
-                absent_bootstrap_packages: absent.iter().map(|name| (*name).to_owned()).collect(),
+            attestation::BuildStatement {
+                manifests: &[parse_manifest(std::str::from_utf8(manifest)?)?],
+                recipe: &build::parse(&recipe)?,
+                recipe_bytes: recipe.as_bytes(),
+                toolchain: Toolchain {
+                    publishers: build::parse(&recipe)?.toolchain,
+                    package_manifests: resolved
+                        .iter()
+                        .map(|name| ((*name).to_owned(), pinned(name)))
+                        .collect(),
+                    absent_bootstrap_packages: absent
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                },
+                artifacts: &BTreeMap::new(),
+                proto: &crate::image::root::Root::open(&bundle.join("proto"))?,
+                runs: attestation::BuildRuns::Reproducible,
             },
-            &BTreeMap::new(),
-            &crate::image::root::Root::open(&bundle.join("proto"))?,
-            attestation::BuildRuns::Reproducible,
         )?;
         fs::write(bundle.join("attestation.json"), envelope)?;
         Ok(())
@@ -1680,13 +1702,15 @@ build architecture="x86_64" epoch=1700000000 {{
     let sign_single = |key: &Path, dir: &Path| -> Result<()> {
         let envelope = attestation::sign(
             &crate::repo::SigningKey::open(key)?,
-            &manifests,
-            &parsed,
-            recipe.as_bytes(),
-            toolchain(),
-            &artifacts,
-            &crate::image::root::Root::open(&dir.join("proto"))?,
-            attestation::BuildRuns::Single,
+            attestation::BuildStatement {
+                manifests: &manifests,
+                recipe: &parsed,
+                recipe_bytes: recipe.as_bytes(),
+                toolchain: toolchain(),
+                artifacts: &artifacts,
+                proto: &crate::image::root::Root::open(&dir.join("proto"))?,
+                runs: attestation::BuildRuns::Single,
+            },
         )?;
         fs::write(dir.join("attestation.json"), envelope)?;
         Ok(())
@@ -1872,24 +1896,26 @@ build architecture="x86_64" epoch=1700000000 {{
     let sign = |key: &Path, runs: attestation::BuildRuns| -> Result<Vec<u8>> {
         attestation::sign(
             &crate::repo::SigningKey::open(key)?,
-            std::slice::from_ref(&parsed_manifest),
-            &parsed,
-            recipe.as_bytes(),
-            Toolchain {
-                publishers: parsed.toolchain.clone(),
-                absent_bootstrap_packages: Default::default(),
-                package_manifests: BTreeMap::from([(
-                    "build/tool".into(),
-                    PinnedPackage {
-                        publisher: "seed".into(),
-                        version: "1.0.0-0".parse().unwrap(),
-                        sha256: digest(b"tool"),
-                    },
-                )]),
+            attestation::BuildStatement {
+                manifests: std::slice::from_ref(&parsed_manifest),
+                recipe: &parsed,
+                recipe_bytes: recipe.as_bytes(),
+                toolchain: Toolchain {
+                    publishers: parsed.toolchain.clone(),
+                    absent_bootstrap_packages: Default::default(),
+                    package_manifests: BTreeMap::from([(
+                        "build/tool".into(),
+                        PinnedPackage {
+                            publisher: "seed".into(),
+                            version: "1.0.0-0".parse().unwrap(),
+                            sha256: digest(b"tool"),
+                        },
+                    )]),
+                },
+                artifacts: &artifacts,
+                proto: &crate::image::root::Root::open(&bundle.join("proto"))?,
+                runs,
             },
-            &artifacts,
-            &crate::image::root::Root::open(&bundle.join("proto"))?,
-            runs,
         )
     };
 
@@ -1929,18 +1955,20 @@ build architecture="x86_64" epoch=1700000000 {{
         &witness_att,
         sign(&worker_b.private, attestation::BuildRuns::Single)?,
     )?;
-    crate::publish_witnessed_bundle_with_sources(
-        &f.repo,
-        &bundle,
-        &f.private,
-        &worker_a.public,
-        &reviewed,
-        &[crate::BuildWitness {
-            key: worker_b.public.clone(),
-            attestation: witness_att,
-        }],
-        None,
-    )?;
+    crate::repo::publish_packages(crate::repo::PublishRequest {
+        repo: &f.repo,
+        keys: &f.private,
+        input: crate::repo::PackageInput::Bundle {
+            bundle: &bundle,
+            builder_key: &worker_a.public,
+            reviewed_recipe: &reviewed,
+            witnesses: &[crate::BuildWitness {
+                key: worker_b.public.clone(),
+                attestation: witness_att,
+            }],
+            source_cache: None,
+        },
+    })?;
     let entries = crate::list_reproducibility(&f.repo, "canopa", &f.trust, None)?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].status, crate::ReproducibilityState::Reproducible);

@@ -31,22 +31,18 @@ use crate::{
 
 pub(crate) const OBJECTS: &str = "sha256";
 
-/// Fetch missing pinned inputs over HTTPS and verify every object in the recipe.
-pub(crate) fn fetch_sources(recipe: &Path, cache: &Path) -> Result<usize> {
-    cache_sources(recipe, cache, None, true)
+pub(crate) enum SourceInput<'a> {
+    Fetch { local: Option<&'a Path> },
+    Import(&'a Path),
 }
 
-/// Prefer local recipe inputs and fetch missing ones over HTTPS.
-pub(crate) fn fetch_sources_with_local(recipe: &Path, cache: &Path, from: &Path) -> Result<usize> {
-    cache_sources(recipe, cache, Some(Root::open(from)?), true)
-}
-
-/// Verify and cache pinned inputs from a local directory, offline.
-pub(crate) fn import_sources(recipe: &Path, cache: &Path, from: &Path) -> Result<usize> {
-    cache_sources(recipe, cache, Some(Root::open(from)?), false)
-}
-
-fn cache_sources(recipe: &Path, cache: &Path, local: Option<Root>, fetch: bool) -> Result<usize> {
+/// Verify pinned recipe inputs and populate the source cache.
+pub(crate) fn cache_sources(recipe: &Path, cache: &Path, input: SourceInput<'_>) -> Result<usize> {
+    let (local, fetch) = match input {
+        SourceInput::Fetch { local } => (local, true),
+        SourceInput::Import(local) => (Some(local), false),
+    };
+    let local = local.map(Root::open).transpose()?;
     let (_, recipe) = build::read(recipe)?;
     fs::create_dir_all(cache)?;
     let cache = Root::open(cache)?.ensure_dir(OBJECTS)?;

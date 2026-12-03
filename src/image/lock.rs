@@ -523,13 +523,12 @@ fn create_locked(
             bootstrap.clone(),
             None,
         )?;
-        let (plan, state, _) = crate::plan::plan_image(
+        let (plan, state) = crate::plan::plan_image(
             scratch.path(),
             crate::Request::InstallLock {
                 lock: Box::new(lock.clone()),
             },
             crate::PlanOptions::default(),
-            None,
         )
         .context("checking the bundle's locked composition")?;
         crate::apply::validate_cached_payloads(&plan, &state)?;

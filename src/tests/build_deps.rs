@@ -149,17 +149,19 @@ fn publish(
     }
     let envelope = attestation::sign(
         &SigningKey::open(&builder.private)?,
-        &manifests,
-        &parsed,
-        recipe.as_bytes(),
-        Toolchain {
-            publishers: parsed.toolchain.clone(),
-            absent_bootstrap_packages: Default::default(),
-            package_manifests: packages,
+        attestation::BuildStatement {
+            manifests: &manifests,
+            recipe: &parsed,
+            recipe_bytes: recipe.as_bytes(),
+            toolchain: Toolchain {
+                publishers: parsed.toolchain.clone(),
+                absent_bootstrap_packages: Default::default(),
+                package_manifests: packages,
+            },
+            artifacts: &artifacts,
+            proto: &Root::open(&bundle.path().join("proto"))?,
+            runs: attestation::BuildRuns::Reproducible,
         },
-        &artifacts,
-        &Root::open(&bundle.path().join("proto"))?,
-        attestation::BuildRuns::Reproducible,
     )?;
     fs::write(bundle.path().join("attestation.json"), envelope)?;
     for (name, version, _) in outputs {

@@ -20,6 +20,7 @@ mod kdl_format;
 mod kernel;
 mod lock_order;
 mod model;
+mod mountinfo;
 mod orchestrate;
 mod plan;
 mod query;
@@ -45,7 +46,6 @@ pub(crate) use boot::{
 pub(crate) use build::{
     BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout, develop,
     fetch_toolchain, prepare_git_snapshot_ref,
-    sources::{fetch_sources, fetch_sources_with_local, import_sources},
 };
 pub(crate) use debug::restore_debug;
 pub(crate) use generate::{
@@ -68,15 +68,13 @@ pub(crate) use kdl_format::worker::read_worker_config;
 pub(crate) use model::ImagePolicy;
 pub(crate) use plan::{
     ConfigChoice, FrozenPackage, MarkChoice, PackageChange, PhasedUpdateDeferred, Plan,
-    PlanOptions, Request, config_diff_inputs, list_config_updates, list_freezes, plan,
-    plan_with_options,
+    PlanOptions, Request, config_diff_inputs, list_config_updates, list_freezes,
 };
 pub(crate) use repo::{
     BuildWitness, ReleaseAdvisory, ReleaseMode, ReproducibilityState, TrustDraft,
     archive_build_sources, commit_trust, draft_trust, enable_file_index, export_rebuild_inputs,
     fetch_build_sources, init_trust, list_obsoletions, list_reproducibility, list_withdrawals,
-    mark_non_reproducible, pinned_publisher, prune_withdrawals, publish_batch,
-    publish_release_with_mode, publish_witnessed_bundle_with_sources, read_attestation,
+    mark_non_reproducible, pinned_publisher, prune_withdrawals, read_attestation,
     record_reproducible_rebuild, release, repository_publisher, resign_catalog, rotate_trust,
     show_trust, sign_trust, verify_rebuild, widen_rollout, withdraw_package,
 };
@@ -92,8 +90,8 @@ pub(crate) use {
     image::create_configured_image,
     image::publishers::add_publisher,
     model::PackageFacet,
-    plan::plan_with_recommends,
-    repo::{publish, publish_bundle, publish_release, publish_release_with_sources},
+    plan::{plan_default as plan, plan_with_recommends},
+    repo::{publish, publish_bundle, publish_release_default as publish_release},
 };
 
 #[cfg(test)]

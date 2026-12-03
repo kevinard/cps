@@ -31,8 +31,17 @@ fn release_batch_checks_its_base_and_keeps_withdrawals_atomic() -> Result<()> {
     assert!(format!("{error:#}").contains("duplicate release action"));
 
     write("cps://canopa/test/two@1.0.0-0")?;
-    let publish =
-        |mode| crate::publish_release_with_mode(&f.repo, &f.private, &release, None, mode);
+    let publish = |mode| {
+        crate::repo::publish_release(crate::repo::PublishRequest {
+            repo: &f.repo,
+            keys: &f.private,
+            input: crate::repo::ReleaseInput {
+                document: &release,
+                source_cache: None,
+                mode,
+            },
+        })
+    };
     let prepared = publish(crate::ReleaseMode::Prepare)?;
     assert_eq!(fs::read_to_string(&pointer)?, base);
     let key = read_trust_root(&f.trust)?;
@@ -332,18 +341,21 @@ fn check_guarded_sync(
     let endpoint = |mirror: &Path, role| Url::from_directory_path(mirror.join(role)).unwrap();
     let plain_cache = work.join("guarded-standalone");
     let sync_plain = |mirror: &Path| {
-        mirror_release::sync_with_options(
-            &plain_cache,
-            &anchor,
-            endpoint(mirror, "metadata").as_str(),
-            endpoint(mirror, "targets").as_str(),
-            "seed",
-            &seed.trust,
-            mirror_release::SyncOptions {
-                index_only: true,
+        mirror_release::sync_release(mirror_release::SyncRequest {
+            repo: &plain_cache,
+            trusted_root: &anchor,
+            sources: mirror_release::MirrorSources::explicit(mirror_release::Mirror::new(
+                endpoint(mirror, "metadata").as_str(),
+                endpoint(mirror, "targets").as_str(),
+            )?),
+            publisher: "seed",
+            trust_key: &seed.trust,
+            index_only: true,
+            target: mirror_release::SyncTarget::Current {
                 image: Some(plain),
+                required: &[],
             },
-        )
+        })
     };
     let fork_mirror = work.join("fork-seed-mirror");
     seed.sign_publisher_release(&fork_mirror, 1, fresh, &anchor, &tuf_key, "seed")?;

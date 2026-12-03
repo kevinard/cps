@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-use super::{
+use crate::repo::{
     Catalog, CatalogLineage, CatalogPin, Published, ReleaseAdvisory, ReleaseProfile, Snapshot,
     catalog_snapshot, read_catalog, read_package, read_trust_root, snapshot,
 };
@@ -139,7 +139,7 @@ impl<'a> CompanionCatalogs<'a> {
     }
 }
 
-pub(super) fn check(
+pub(in crate::repo) fn check(
     repo: &Path,
     catalog: &Catalog,
     current_hash: Option<&str>,
@@ -539,7 +539,7 @@ fn compose<'a>(
 
 /// Compose a signed profile's paths. Profiles carry image-wide facets and variants only;
 /// per-package facet rules belong to individual images.
-pub(super) fn profile_paths(
+pub(in crate::repo) fn profile_paths(
     selection: Selection<'_>,
     installed: &BTreeMap<String, Installed>,
 ) -> Result<BTreeMap<String, Managed>> {
@@ -569,10 +569,12 @@ fn check_upgrade(
         catalogs.update_profile(
             before,
             profile,
-            &BTreeMap::new(),
-            Some(&BTreeSet::new()),
-            &successors,
-            true,
+            crate::plan::ProfileUpdate {
+                freezes: &BTreeMap::new(),
+                local_roots: Some(&BTreeSet::new()),
+                renames: &successors,
+                install_recommends: true,
+            },
             compose,
         )?
     } else {
