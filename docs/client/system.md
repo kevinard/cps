@@ -78,6 +78,7 @@ why an upgrade held a package back.
 - `changes`, `advisories`, `phased_update`: Planned changes, matching profile advisories, and phased rollout cohort details.
 - `held_back` and `blockers`: Newer versions that could not be selected (with freeze reasons) and errors blocking a plan.
 - `deferred_publishers`, `publisher_freshness`, `reboot_required`, `reboot_reason`, `staged_trial`: Mirror freshness/deferral state, reboot requirement, and the matching auto-staged trial ID when the planned upgrade is already staged.
+- `payloads_cached` and `download_bytes`: When `status` is `updates_available`, whether every required payload is already verified in local publisher caches and how many payload bytes remain to download.
 
 </details>
 
@@ -102,7 +103,13 @@ sudo cps upgrade --unattended --no-stage
   With `--check --live-only`, updates skipped solely because they require a
   reboot report `deferred` (exit `0`) rather than `blocked`.
 - `--fetch-only` plans the upgrade and downloads verified payloads into the
-  shared repository cache without modifying `/` or creating a trial.
+  shared repository cache without modifying `/` or creating a trial. On a
+  running system, `--fetch-only` and `--unattended` (`fetch-only`,
+  `live-and-fetch`, or `--no-stage`) also record a world-readable summary at
+  `/var/lib/cps/prefetched-upgrade.json` so unprivileged `cps status` (and
+  `cps status --json`) can report that a pre-fetched upgrade is ready to apply;
+  the summary clears automatically once applied, staged, superseded, or stale
+  against the committed revision.
 - `--unattended` follows the optional `unattended-upgrade` block in
   `/etc/cps/image.kdl` (defaulting to `mode "stage"`): it applies live-safe
   updates immediately, then auto-stages any remaining reboot-requiring upgrade

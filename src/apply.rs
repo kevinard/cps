@@ -520,6 +520,47 @@ fn validate_in_image(image: &Image, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Cache readiness for the file payloads a plan requires.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PayloadCacheStatus {
+    pub payloads_cached: bool,
+    pub download_bytes: u64,
+}
+
+/// Report whether every file payload needed by `plan` is already present and
+/// verified in its local publisher cache, and the total byte count remaining
+/// to download.
+pub(crate) fn payload_cache_status(plan: &Plan, state: &State) -> Result<PayloadCacheStatus> {
+    if plan.config_update_revision.is_some() {
+        return Ok(PayloadCacheStatus {
+            payloads_cached: true,
+            download_bytes: 0,
+        });
+    }
+    let mut payloads_cached = true;
+    let mut download_bytes: u64 = 0;
+    for (publisher, blobs) in payload_sources(&plan.writes, state)? {
+        for (hash, payload) in blobs {
+            let Node::File { size, .. } = payload.node else {
+                unreachable!("payloads contain only files");
+            };
+            if !crate::repo::release::cached_object(
+                &publisher.repo,
+                &format!("blobs/{hash}"),
+                hash,
+                *size,
+            )? {
+                payloads_cached = false;
+                download_bytes = download_bytes.saturating_add(*size);
+            }
+        }
+    }
+    Ok(PayloadCacheStatus {
+        payloads_cached,
+        download_bytes,
+    })
+}
+
 pub(crate) fn validate_cached_payloads(plan: &Plan, state: &State) -> Result<()> {
     let mut unavailable = Vec::new();
     for (publisher, blobs) in payload_sources(&plan.writes, state)? {

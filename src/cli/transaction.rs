@@ -374,6 +374,12 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
     let trial = entries
         .iter()
         .any(|entry| entry.id == running && entry.tries_left.is_some());
+    let prefetched_upgrade =
+        if status.pending.is_none() && !trial && !(next_boot.is_some() && !next_boot_auto_staged) {
+            system.prefetched_upgrade()
+        } else {
+            None
+        };
     let freshness = system.publisher_freshness();
     if json {
         /// The `--root` status fields, plus the running system's boot and
@@ -386,6 +392,8 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             next_boot: Option<String>,
             next_boot_auto_staged: bool,
             trial: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            prefetched_upgrade: Option<crate::system::PrefetchedUpgrade>,
             publishers: Vec<crate::repo::release::PublisherFreshness>,
             #[serde(skip_serializing_if = "Option::is_none")]
             publisher_error: Option<String>,
@@ -400,6 +408,7 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             next_boot,
             next_boot_auto_staged,
             trial,
+            prefetched_upgrade,
             publishers,
             publisher_error,
         });
@@ -429,11 +438,30 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
     } else {
         println!("No reboot pending.");
     }
+    if let Some(prefetched) = prefetched_upgrade {
+        println!("{}", format_prefetched_upgrade_line(&prefetched));
+    }
     match freshness {
         Ok(report) => report.iter().for_each(|freshness| println!("{freshness}")),
         Err(error) => eprintln!("cps: cannot report publisher freshness: {error:#}"),
     }
     Ok(())
+}
+
+pub(super) fn format_prefetched_upgrade_line(
+    prefetched: &crate::system::PrefetchedUpgrade,
+) -> String {
+    if let Some(reason) = &prefetched.reboot_reason {
+        format!(
+            "Pre-fetched upgrade ready ({}; reboot required because {reason}). Run cps upgrade to apply.",
+            prefetched.summary
+        )
+    } else {
+        format!(
+            "Pre-fetched upgrade ready ({}). Run cps upgrade to apply.",
+            prefetched.summary
+        )
+    }
 }
 
 pub(super) fn load_plan(path: &Path) -> Result<Plan> {

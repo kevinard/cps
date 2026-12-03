@@ -3,23 +3,26 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::Write,
-    os::unix::fs::MetadataExt,
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
-    fs::{FlockOperation, flock},
+    fs::{FlockOperation, Mode, OFlags, flock},
     io::Errno,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     BootEnvironment, GitSnapshotRef, PackageChange, PhasedUpdateDeferred, Plan, PlanOptions,
     ReleaseAdvisory, Request, TransactionPhase, TransactionProgress,
-    apply::{PublisherFetchError, abort_live, apply_live, repair_pending_live, resume_live},
+    apply::{
+        PayloadCacheStatus, PublisherFetchError, abort_live, apply_live, payload_cache_status,
+        repair_pending_live, resume_live,
+    },
     boot::{
         TrialPolicy, backup_running_btrfs, discard_auto_staged_btrfs_trial, discard_btrfs_trial,
         entry_id, etc_merge, is_read_only, make_writable, pending_trial,
@@ -28,15 +31,15 @@ use crate::{
     },
     fetch_plan,
     git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
-    image::Image,
     image::publishers::{PublisherTarget, register_git_publisher},
     image::root::Root,
+    image::{Image, Settings},
     kdl_format::{BtrfsConfig, ImageDefinition, UnattendedUpgradeConfig, read_image_definition},
     list_boot_environments,
     model::validate_publisher,
     plan::{
-        SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update, matching_advisories,
-        plan_system,
+        SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update_with_state,
+        matching_advisories, plan_system,
     },
     query::{InstallSource, SelectSource, select_install_sources},
     release::{
@@ -61,6 +64,11 @@ pub(crate) const FINALIZE_FLAG: &str = "/run/cps/finalize-trial";
 /// window. It lives in /run, so it lasts for one boot.
 pub(crate) const RESTAGE_FLAG: &str = "/run/cps/restage-pending";
 const HANDOVER_REQUEST: &str = "/run/cps/staged-handover";
+/// World-readable summary of an upgrade whose payloads were pre-fetched into
+/// `/var/lib/cps`, read unprivileged by `cps status`.
+pub(crate) const PREFETCHED_UPGRADE: &str = "/var/lib/cps/prefetched-upgrade.json";
+const PREFETCHED_UPGRADE_FORMAT: u32 = 1;
+const MAX_PREFETCHED_UPGRADE_BYTES: u64 = 64 * 1024;
 const ROOT: &str = "/";
 const GIT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.kdl";
 /// The pins `toolchain "default"` stands for with the packaged configuration.
@@ -113,6 +121,7 @@ impl PublisherTarget for RunningImage<'_> {
                 edit(&mut image, true)
             },
         )?;
+        clear_prefetched_upgrade();
         note_live_restage(discarded.is_some());
         Ok(())
     }
@@ -177,6 +186,80 @@ pub(crate) struct UpdateReport {
     /// Pending auto-staged trial that already holds the planned upgrade.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub staged_trial: Option<String>,
+    /// Whether all file payloads for planned updates are already verified in
+    /// the local publisher caches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payloads_cached: Option<bool>,
+    /// Total bytes of missing payloads remaining to download for planned updates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+}
+
+/// Summary of an upgrade whose payloads were pre-fetched into the local
+/// repository cache and are ready to apply with `cps upgrade`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct PrefetchedUpgrade {
+    pub base_revision: u64,
+    pub packages: usize,
+    pub summary: String,
+    pub reboot_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reboot_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrefetchedUpgradeRecord {
+    format: u32,
+    image: String,
+    base_revision: u64,
+    #[serde(default)]
+    publisher_generation: u64,
+    packages: usize,
+    summary: String,
+    reboot_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reboot_reason: Option<String>,
+}
+
+impl PrefetchedUpgradeRecord {
+    fn from_change(change: &Change) -> Self {
+        let plan = change.saved_plan();
+        let changes = change.packages();
+        let packages = changes
+            .iter()
+            .filter(|package| package.from.is_some() || package.to.is_some())
+            .count();
+        let reboot_reason = change.boot_reason().map(str::to_owned);
+        Self {
+            format: PREFETCHED_UPGRADE_FORMAT,
+            image: plan.image.clone(),
+            base_revision: plan.base_revision,
+            publisher_generation: plan.publisher_generation(),
+            packages,
+            summary: prefetched_upgrade_summary(changes),
+            reboot_required: reboot_reason.is_some(),
+            reboot_reason,
+        }
+    }
+
+    fn into_summary(self, settings: &Settings) -> Option<PrefetchedUpgrade> {
+        if self.format != PREFETCHED_UPGRADE_FORMAT
+            || self.image != settings.id
+            || self.base_revision != settings.revision
+            || self.publisher_generation != settings.publisher_generation
+            || self.reboot_required != self.reboot_reason.is_some()
+        {
+            return None;
+        }
+        Some(PrefetchedUpgrade {
+            base_revision: self.base_revision,
+            packages: self.packages,
+            summary: self.summary,
+            reboot_required: self.reboot_required,
+            reboot_reason: self.reboot_reason,
+        })
+    }
 }
 
 impl UpdateReport {
@@ -186,6 +269,7 @@ impl UpdateReport {
         advisories: Vec<ReleaseAdvisory>,
         deferred_publishers: BTreeSet<String>,
         staged_trial: Option<String>,
+        payload_cache: Option<PayloadCacheStatus>,
     ) -> Self {
         let phased_update = result
             .as_ref()
@@ -233,6 +317,9 @@ impl UpdateReport {
                 None,
             ),
         };
+        let payload_cache = (status == UpdateStatus::UpdatesAvailable)
+            .then_some(payload_cache)
+            .flatten();
         Self {
             status,
             changes,
@@ -246,6 +333,8 @@ impl UpdateReport {
                 .then_some(staged_trial.is_some() || reboot_reason.is_some()),
             reboot_reason,
             staged_trial,
+            payloads_cached: payload_cache.map(|cache| cache.payloads_cached),
+            download_bytes: payload_cache.map(|cache| cache.download_bytes),
         }
     }
 }
@@ -473,13 +562,18 @@ impl System {
         _held: &EnvironmentsLock,
         request: crate::release::CachePrune<'_>,
     ) -> Result<crate::release::PruneReport> {
+        let apply = request.apply;
         let boot = self.boot();
-        crate::boot::with_registered_images(
+        let report = crate::boot::with_registered_images(
             &boot.volume,
             &boot.esp,
             boot.activation.root_partuuid.as_deref(),
             |images| crate::release::prune_with_registered_roots(request, images),
-        )
+        )?;
+        if apply && !report.blobs.is_empty() {
+            clear_prefetched_upgrade();
+        }
+        Ok(report)
     }
 
     fn prune_after_transaction(&self, _held: &EnvironmentsLock) {
@@ -707,6 +801,7 @@ impl System {
         let mut deferred = BTreeSet::new();
         let mut freshness = Vec::new();
         let mut staged_trial = None;
+        let mut payload_cache = None;
         let result = (|| {
             let system = Self::load(config)?
                 .with_base_only(base_only)
@@ -722,7 +817,7 @@ impl System {
                 explain,
                 advisories: Some(&mut advisories),
             };
-            let plan = inspect_update(
+            let (plan, next) = inspect_update_with_state(
                 Path::new(ROOT),
                 diagnostics,
                 UpdateSelection {
@@ -737,10 +832,19 @@ impl System {
             if !change.is_empty() && change.boot_reason().is_some() {
                 staged_trial = system.matching_auto_staged_trial(change.saved_plan())?;
             }
+            if !change.is_empty() && staged_trial.is_none() {
+                payload_cache = Some(payload_cache_status(change.saved_plan(), &next)?);
+            }
             Ok(change)
         })();
-        let mut report =
-            UpdateReport::from_plan(result, held_back, advisories, deferred, staged_trial);
+        let mut report = UpdateReport::from_plan(
+            result,
+            held_back,
+            advisories,
+            deferred,
+            staged_trial,
+            payload_cache,
+        );
         report.publisher_freshness = freshness;
         report
     }
@@ -999,6 +1103,7 @@ impl System {
                     )
                 },
             )?;
+            clear_prefetched_upgrade();
             if options.restage_on_discard {
                 note_live_restage(discarded.is_some());
             }
@@ -1023,6 +1128,7 @@ impl System {
         .with_context(|| format!("activating the prepared environment at {}", root.display()))?;
         arm_finalize();
         disarm_restage();
+        clear_prefetched_upgrade();
         self.prune_after_transaction(held);
         Ok(Some(id))
     }
@@ -1319,7 +1425,9 @@ impl System {
             .context("fetching the approved repair payloads")?;
         let _ = self.discard_pending_auto_staged(held, "before preparing a recovery root")?;
         self.prune_before_staging(held, change)?;
-        self.stage_change(held, change)
+        let root = self.stage_change(held, change)?;
+        clear_prefetched_upgrade();
+        Ok(root)
     }
 
     /// The staging directory for `change`, which a retry reuses.
@@ -1393,6 +1501,9 @@ impl System {
                 }
             },
         )?;
+        if revision.is_some() {
+            clear_prefetched_upgrade();
+        }
         self.prune_after_transaction(held);
         Ok(revision)
     }
@@ -1408,6 +1519,9 @@ impl System {
             TrialPolicy::Strict,
             |root, id, revision| abort_live(Image::open_for_live_apply(root, id, revision)?, fetch),
         )?;
+        if revision.is_some() {
+            clear_prefetched_upgrade();
+        }
         self.prune_after_transaction(held);
         Ok(revision)
     }
@@ -1418,6 +1532,14 @@ impl System {
             entry_id(&settings.id, settings.boot_revision()),
             list_boot_environments(&self.boot().esp)?,
         ))
+    }
+
+    /// Return the pre-fetched upgrade summary if one is recorded for the
+    /// running root's current committed image state. Runs unprivileged without
+    /// taking any locks or running the solver.
+    pub(crate) fn prefetched_upgrade(&self) -> Option<PrefetchedUpgrade> {
+        let settings = Image::open_query(Path::new(ROOT)).ok()?.settings().ok()?;
+        read_prefetched_upgrade_at(Path::new(PREFETCHED_UPGRADE), &settings)
     }
 
     /// Promote a running firmware or handover trial after verifying its health.
@@ -1801,6 +1923,115 @@ pub(crate) fn disarm_restage() {
     }
 }
 
+/// Record a world-readable summary of a pre-fetched upgrade under `/var/lib/cps`
+/// so unprivileged `cps status` callers can report that an upgrade is cached
+/// and ready to apply.
+pub(crate) fn record_prefetched_upgrade(change: &Change) {
+    let record = PrefetchedUpgradeRecord::from_change(change);
+    if let Err(error) = write_prefetched_upgrade_at(Path::new(PREFETCHED_UPGRADE), &record) {
+        eprintln!("Warning: could not record pre-fetched upgrade ({PREFETCHED_UPGRADE}: {error})");
+    }
+}
+
+/// Clear the recorded pre-fetched upgrade summary, if present.
+pub(crate) fn clear_prefetched_upgrade() {
+    clear_prefetched_upgrade_at(Path::new(PREFETCHED_UPGRADE));
+}
+
+fn write_prefetched_upgrade_at(path: &Path, record: &PrefetchedUpgradeRecord) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("pre-fetched upgrade path has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let mut bytes = serde_json::to_vec_pretty(record)?;
+    bytes.push(b'\n');
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temporary file in {}", parent.display()))?;
+    temp.write_all(&bytes)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("persisting {}", path.display()))?;
+    Ok(())
+}
+
+fn clear_prefetched_upgrade_at(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!(
+                "Warning: could not remove pre-fetched upgrade marker {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn read_prefetched_upgrade_at(path: &Path, settings: &Settings) -> Option<PrefetchedUpgrade> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file()
+        || metadata.uid() != settings.uid
+        || (metadata.mode() & 0o022) != 0
+        || metadata.len() > MAX_PREFETCHED_UPGRADE_BYTES
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PREFETCHED_UPGRADE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PREFETCHED_UPGRADE_BYTES {
+        return None;
+    }
+    let record: PrefetchedUpgradeRecord = serde_json::from_slice(&bytes).ok()?;
+    record.into_summary(settings)
+}
+
+fn prefetched_upgrade_summary(changes: &[PackageChange]) -> String {
+    let mut updated = 0usize;
+    let mut installed = 0usize;
+    let mut removed = 0usize;
+    for package in changes {
+        match (&package.from, &package.to) {
+            (Some(_), Some(_)) => updated += 1,
+            (None, Some(_)) => installed += 1,
+            (Some(_), None) => removed += 1,
+            (None, None) => {}
+        }
+    }
+    let mut parts = Vec::new();
+    for (count, verb) in [
+        (updated, "updated"),
+        (installed, "installed"),
+        (removed, "removed"),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        if parts.is_empty() {
+            let noun = if count == 1 { "package" } else { "packages" };
+            parts.push(format!("{count} {noun} {verb}"));
+        } else {
+            parts.push(format!("{count} {verb}"));
+        }
+    }
+    if parts.is_empty() {
+        "system configuration update".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Ask systemd to merge /etc into the activated trial at shutdown.
 ///
 /// The merge only runs for a trial whose fallback is the running root, so
@@ -1910,6 +2141,7 @@ mod tests {
             Vec::new(),
             BTreeSet::new(),
             None,
+            None,
         );
         assert_eq!(report.status, UpdateStatus::Deferred);
         assert!(report.blockers.is_empty());
@@ -1967,6 +2199,7 @@ mod tests {
             Vec::new(),
             BTreeSet::new(),
             None,
+            None,
         );
         assert_eq!(report.status, UpdateStatus::Deferred);
         assert_eq!(report.reboot_required, Some(false));
@@ -1996,6 +2229,7 @@ mod tests {
             ],
             Vec::new(),
             BTreeSet::new(),
+            None,
             None,
         );
         assert_eq!(mixed.status, UpdateStatus::Blocked);
@@ -2067,6 +2301,7 @@ mod tests {
             Vec::new(),
             BTreeSet::new(),
             Some(trial_id.clone()),
+            None,
         );
         assert_eq!(report.status, UpdateStatus::UpToDate);
         assert!(report.changes.is_empty());
@@ -2127,5 +2362,314 @@ mod tests {
         fs::write(bat_only.join("BAT0/status"), "Charging\n")?;
         assert!(on_ac_power_in(&bat_only)?);
         Ok(())
+    }
+
+    #[test]
+    fn payload_cache_status_and_update_report_track_cached_missing_and_corrupt_blobs() -> Result<()>
+    {
+        let f = tempfile::tempdir()?;
+        let root = f.path().join("img");
+        let repo = f.path().join("repo");
+        let private = f.path().join("private.der");
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let key =
+            aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).expect("generate key");
+        fs::write(&private, key.as_ref())?;
+        let trust = crate::init_trust(&repo, "canopa", &private, None)?;
+        let proto = f.path().join("proto");
+        fs::create_dir_all(proto.join("usr/share/demo"))?;
+        let manifest = f.path().join("manifest.kdl");
+        let publish_ver = |ver: &str, body: &str| -> Result<()> {
+            fs::write(proto.join("usr/share/demo/a"), body)?;
+            // Second file with identical content verifies deduplication.
+            fs::write(proto.join("usr/share/demo/b"), body)?;
+            fs::write(
+                &manifest,
+                format!(
+                    "schema-version 1 kind=\"package-manifest\"\n\
+                     package \"core/demo\" publisher=\"canopa\" version={ver:?} requires-reboot=#true {{\n\
+                         file \"usr/share/demo/a\" mode=\"0644\"\n\
+                         file \"usr/share/demo/b\" mode=\"0644\"\n\
+                     }}\n"
+                ),
+            )?;
+            crate::publish(&repo, &proto, &manifest, &private)?;
+            Ok(())
+        };
+        publish_ver("1.0.0-0", "v1-data")?;
+        crate::create_image(
+            &root,
+            &repo,
+            "canopa",
+            &trust,
+            "x86_64",
+            crate::ImagePolicy::default(),
+        )?;
+        let install = crate::plan(
+            &root,
+            Request::Install {
+                packages: vec!["core/demo".into()],
+            },
+        )?;
+        crate::apply(&root, &install)?;
+
+        let payload = "v2-payload-bytes";
+        publish_ver("2.0.0-0", payload)?;
+        let mut held_back = Vec::new();
+        let (plan, next) = inspect_update_with_state(
+            &root,
+            UpdateDiagnostics {
+                held_back: &mut held_back,
+                explain: None,
+                advisories: None,
+            },
+            UpdateSelection::default(),
+        )?;
+        let hash = next
+            .paths
+            .get("usr/share/demo/a")
+            .and_then(|managed| match &managed.node {
+                crate::model::Node::File { sha256, .. } => Some(sha256.clone()),
+                _ => None,
+            })
+            .context("expected planned file digest")?;
+        let blob_path = repo.join("blobs").join(&hash);
+        let original = fs::read(&blob_path)?;
+
+        // Blob present and valid in cache -> cached, 0 bytes remaining.
+        let cached = payload_cache_status(&plan, &next)?;
+        assert_eq!(
+            cached,
+            PayloadCacheStatus {
+                payloads_cached: true,
+                download_bytes: 0,
+            }
+        );
+
+        // Missing blob -> not cached, deduplicated byte count reported once.
+        fs::remove_file(&blob_path)?;
+        let missing = payload_cache_status(&plan, &next)?;
+        assert_eq!(
+            missing,
+            PayloadCacheStatus {
+                payloads_cached: false,
+                download_bytes: payload.len() as u64,
+            }
+        );
+
+        // Corrupt blob of identical length -> still reported as not cached.
+        fs::write(&blob_path, "x".repeat(payload.len()))?;
+        let corrupt = payload_cache_status(&plan, &next)?;
+        assert_eq!(
+            corrupt,
+            PayloadCacheStatus {
+                payloads_cached: false,
+                download_bytes: payload.len() as u64,
+            }
+        );
+
+        // Restoring the verified blob flips readiness back to cached.
+        fs::write(&blob_path, &original)?;
+        let restored = payload_cache_status(&plan, &next)?;
+        assert_eq!(
+            restored,
+            PayloadCacheStatus {
+                payloads_cached: true,
+                download_bytes: 0,
+            }
+        );
+
+        // UpdateReport includes cache readiness for UpdatesAvailable and omits it when UpToDate.
+        let stage = BTreeSet::new();
+        let report_missing = UpdateReport::from_plan(
+            Ok(Change::from_plan(plan.clone(), &stage)),
+            Vec::new(),
+            Vec::new(),
+            BTreeSet::new(),
+            None,
+            Some(missing),
+        );
+        assert_eq!(report_missing.status, UpdateStatus::UpdatesAvailable);
+        assert_eq!(report_missing.payloads_cached, Some(false));
+        assert_eq!(report_missing.download_bytes, Some(payload.len() as u64));
+        let json = serde_json::to_value(&report_missing)?;
+        assert_eq!(json["payloads_cached"], false);
+        assert_eq!(json["download_bytes"], payload.len() as u64);
+
+        let report_cached = UpdateReport::from_plan(
+            Ok(Change::from_plan(plan.clone(), &stage)),
+            Vec::new(),
+            Vec::new(),
+            BTreeSet::new(),
+            None,
+            Some(restored),
+        );
+        assert_eq!(report_cached.payloads_cached, Some(true));
+        assert_eq!(report_cached.download_bytes, Some(0));
+
+        let report_staged = UpdateReport::from_plan(
+            Ok(Change::from_plan(plan, &stage)),
+            Vec::new(),
+            Vec::new(),
+            BTreeSet::new(),
+            Some("cps-trial-2".into()),
+            Some(restored),
+        );
+        assert_eq!(report_staged.status, UpdateStatus::UpToDate);
+        assert_eq!(report_staged.payloads_cached, None);
+        assert_eq!(report_staged.download_bytes, None);
+        let staged_json = serde_json::to_value(&report_staged)?;
+        assert!(staged_json.get("payloads_cached").is_none());
+        assert!(staged_json.get("download_bytes").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn prefetched_upgrade_marker_persists_world_readable_and_expires_on_state_change() -> Result<()>
+    {
+        let f = tempfile::tempdir()?;
+        let root = f.path().join("img");
+        let repo = f.path().join("repo");
+        let private = f.path().join("private.der");
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let key =
+            aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).expect("generate key");
+        fs::write(&private, key.as_ref())?;
+        let trust = crate::init_trust(&repo, "canopa", &private, None)?;
+        let proto = f.path().join("proto");
+        fs::create_dir_all(proto.join("usr/share/demo"))?;
+        let manifest = f.path().join("manifest.kdl");
+        let publish_ver = |ver: &str, body: &str| -> Result<()> {
+            fs::write(proto.join("usr/share/demo/ver"), body)?;
+            fs::write(
+                &manifest,
+                format!(
+                    "schema-version 1 kind=\"package-manifest\"\n\
+                     package \"core/demo\" publisher=\"canopa\" version={ver:?} requires-reboot=#true {{\n\
+                         file \"usr/share/demo/ver\" mode=\"0644\"\n\
+                     }}\n"
+                ),
+            )?;
+            crate::publish(&repo, &proto, &manifest, &private)?;
+            Ok(())
+        };
+        publish_ver("1.0.0-0", "v1")?;
+        crate::create_image(
+            &root,
+            &repo,
+            "canopa",
+            &trust,
+            "x86_64",
+            crate::ImagePolicy::default(),
+        )?;
+        let install = crate::plan(
+            &root,
+            Request::Install {
+                packages: vec!["core/demo".into()],
+            },
+        )?;
+        crate::apply(&root, &install)?;
+        publish_ver("2.0.0-0", "v2")?;
+
+        let settings = Image::open_query(&root)?.settings()?;
+        let stage = BTreeSet::new();
+        let change = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
+        let record = PrefetchedUpgradeRecord::from_change(&change);
+        let marker = f.path().join("var/lib/cps/prefetched-upgrade.json");
+        write_prefetched_upgrade_at(&marker, &record)?;
+
+        let mode = fs::symlink_metadata(&marker)?.mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let loaded = read_prefetched_upgrade_at(&marker, &settings)
+            .context("expected valid pre-fetched upgrade marker")?;
+        assert_eq!(loaded.base_revision, settings.revision);
+        assert_eq!(loaded.packages, 1);
+        assert_eq!(loaded.summary, "1 package updated");
+        assert!(loaded.reboot_required);
+        assert!(
+            loaded
+                .reboot_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("core/demo"))
+        );
+
+        // Stale revision, image ID, or publisher generation are ignored.
+        let mut stale_rev = settings.clone();
+        stale_rev.revision += 1;
+        assert!(read_prefetched_upgrade_at(&marker, &stale_rev).is_none());
+
+        let mut stale_id = settings.clone();
+        stale_id.id = "different-image".into();
+        assert!(read_prefetched_upgrade_at(&marker, &stale_id).is_none());
+
+        let mut stale_pub = settings.clone();
+        stale_pub.publisher_generation += 1;
+        assert!(read_prefetched_upgrade_at(&marker, &stale_pub).is_none());
+
+        // Group-writable files and symlinks are rejected.
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o664))?;
+        assert!(read_prefetched_upgrade_at(&marker, &settings).is_none());
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
+        assert!(read_prefetched_upgrade_at(&marker, &settings).is_some());
+
+        let symlink = f.path().join("symlink.json");
+        std::os::unix::fs::symlink(&marker, &symlink)?;
+        assert!(read_prefetched_upgrade_at(&symlink, &settings).is_none());
+
+        // Corrupt JSON or unsupported format version returns None cleanly.
+        let corrupt = f.path().join("corrupt.json");
+        fs::write(&corrupt, "{not valid json")?;
+        fs::set_permissions(&corrupt, fs::Permissions::from_mode(0o644))?;
+        assert!(read_prefetched_upgrade_at(&corrupt, &settings).is_none());
+
+        let mut bad_format = record.clone();
+        bad_format.format = 99;
+        let bad_format_path = f.path().join("bad-format.json");
+        write_prefetched_upgrade_at(&bad_format_path, &bad_format)?;
+        assert!(read_prefetched_upgrade_at(&bad_format_path, &settings).is_none());
+
+        // Clearing removes the marker cleanly and is idempotent.
+        clear_prefetched_upgrade_at(&marker);
+        assert!(!marker.exists());
+        assert!(read_prefetched_upgrade_at(&marker, &settings).is_none());
+        clear_prefetched_upgrade_at(&marker);
+        Ok(())
+    }
+
+    #[test]
+    fn prefetched_upgrade_summary_formats_change_counts() {
+        let pkg = |from: Option<&str>, to: Option<&str>| PackageChange {
+            name: "test/pkg".into(),
+            publisher: None,
+            from: from.map(str::to_owned),
+            to: to.map(str::to_owned),
+            requires_reboot: false,
+        };
+        assert_eq!(
+            prefetched_upgrade_summary(&[]),
+            "system configuration update"
+        );
+        assert_eq!(
+            prefetched_upgrade_summary(&[pkg(Some("1"), Some("2"))]),
+            "1 package updated"
+        );
+        assert_eq!(
+            prefetched_upgrade_summary(&[
+                pkg(Some("1"), Some("2")),
+                pkg(Some("1"), Some("2")),
+                pkg(None, Some("1")),
+                pkg(Some("1"), None),
+            ]),
+            "2 packages updated, 1 installed, 1 removed"
+        );
+        assert_eq!(
+            prefetched_upgrade_summary(&[pkg(None, Some("1")), pkg(None, Some("2"))]),
+            "2 packages installed"
+        );
+        assert_eq!(
+            prefetched_upgrade_summary(&[pkg(Some("1"), None)]),
+            "1 package removed"
+        );
     }
 }
