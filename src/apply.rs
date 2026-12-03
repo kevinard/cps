@@ -871,7 +871,7 @@ fn resume_pending(
         image.update_pending(&pending.progress)?;
     }
     let stage = image.stage()?;
-    keep_interrupted_replacement(&stage)?;
+    keep_interrupted_replacement(&stage, &pending.recorded_plan()?.writes)?;
     let transaction = Transaction {
         base: state,
         next: &next,
@@ -954,7 +954,7 @@ fn abort_pending(
         .context("rebuilding the pending state from the committed revision")?;
     let inverse = plan.inverse(base, &next)?;
     let stage = image.stage()?;
-    keep_interrupted_replacement(&stage)?;
+    keep_interrupted_replacement(&stage, &plan.writes)?;
     keep_displaced_by(&stage, &plan.writes)?;
     let mut payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
     if fetch && !payloads.missing.is_empty() {
@@ -1211,12 +1211,18 @@ fn keep_displaced_by(stage: &Root, writes: &[Write]) -> Result<()> {
 }
 
 /// Keep a file that an interrupted write left under a staging name under
-/// its digest instead. Between exchanging a path and keeping what it
-/// replaced, the only copy of a replaced local edit is there, and the next
-/// write would reuse the name. Recovery runs this before any write.
-fn keep_interrupted_replacement(stage: &Root) -> Result<()> {
+/// its digest instead, if it holds contents that a write of `writes`
+/// replaced. Between exchanging a path and keeping what it replaced, the
+/// only copy of a replaced local edit is there, and the next write would
+/// reuse the name. Anything else there, such as a partly built new object,
+/// is left for that write to replace. Recovery runs this before any write.
+fn keep_interrupted_replacement(stage: &Root, writes: &[Write]) -> Result<()> {
     for name in [root::WRITING, root::RETIRED] {
-        if let Some(Node::File { sha256, .. }) = stage.inspect(name)? {
+        if let Some(Node::File { sha256, .. }) = stage.inspect(name)?
+            && writes.iter().any(|write| {
+                matches!(&write.before, Some(Node::File { sha256: replaced, .. }) if *replaced == sha256)
+            })
+        {
             stage.keep_staged(name, Some(&sha256))?;
         }
     }
