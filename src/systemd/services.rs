@@ -319,8 +319,22 @@ pub(crate) fn require_luo_systemd() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn arm_staged_handover() -> Result<()> {
-    require_luo_systemd()?;
+fn live_loginctl() -> Command {
+    let mut command = Command::new("loginctl");
+    command
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .arg("--no-pager")
+        .stdin(Stdio::null());
+    command
+}
+
+pub(crate) fn arm_finalize_service() -> Result<()> {
+    ensure!(
+        Path::new("/run/systemd/system").is_dir(),
+        "arming the staged shutdown finalizer requires systemd"
+    );
     let unit = "cps-finalize-trial.service";
     run_live_job(
         live_systemctl().args(["start", unit]),
@@ -334,6 +348,88 @@ pub(crate) fn arm_staged_handover() -> Result<()> {
         "the staged shutdown finalizer is inactive"
     );
     Ok(())
+}
+
+pub(crate) fn arm_staged_handover() -> Result<()> {
+    require_luo_systemd()?;
+    arm_finalize_service()
+}
+
+pub(crate) fn request_reboot() -> Result<()> {
+    ensure!(
+        Path::new("/run/systemd/system").is_dir(),
+        "automatic reboot requires systemd"
+    );
+    run_live_job(
+        live_systemctl().args(["--no-block", "reboot"]),
+        "requesting a system reboot",
+    )
+}
+
+#[derive(Deserialize)]
+struct LoginctlSession {
+    session: String,
+    #[serde(default)]
+    class: Option<String>,
+}
+
+fn interactive_session_ids(json: &str) -> Result<Vec<String>> {
+    let sessions: Vec<LoginctlSession> =
+        serde_json::from_str(json).context("parsing loginctl session list")?;
+    Ok(sessions
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                entry.class.as_deref(),
+                Some("user" | "user-early" | "user-incomplete")
+            )
+        })
+        .map(|entry| entry.session)
+        .collect())
+}
+
+fn any_active_session_state(output: &str) -> bool {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|state| state != "closing")
+}
+
+/// Whether systemd-logind currently reports any active or online interactive
+/// user login sessions (excluding background, greeter, and `systemd --user`
+/// manager sessions).
+pub(crate) fn has_active_user_sessions() -> Result<bool> {
+    ensure!(
+        Path::new("/run/systemd/system").is_dir(),
+        "checking active user sessions requires systemd"
+    );
+    let list = live_loginctl()
+        .args(["list-sessions", "--json=short"])
+        .output()
+        .context("running loginctl list-sessions")?;
+    ensure!(
+        list.status.success(),
+        "loginctl list-sessions failed with {}",
+        list.status
+    );
+    let ids = interactive_session_ids(std::str::from_utf8(&list.stdout)?)?;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let states = live_loginctl()
+        .args(["show-session", "--property=State", "--value", "--"])
+        .args(&ids)
+        .output()
+        .context("running loginctl show-session")?;
+    ensure!(
+        states.status.success(),
+        "loginctl show-session failed with {}",
+        states.status
+    );
+    Ok(any_active_session_state(std::str::from_utf8(
+        &states.stdout,
+    )?))
 }
 
 pub(crate) fn request_staged_handover() -> Result<()> {
@@ -476,6 +572,25 @@ mod tests {
         // The journal accepts only services whose unit files the abort restores.
         assert!(services(&[], &["app.service"]).check_jobs(&abort).is_err());
         assert!(services(&[], &[]).check_jobs(&forward).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_session_detection_ignores_manager_greeter_and_closing_sessions() -> Result<()> {
+        let json = r#"[
+            {"session":"3","uid":1000,"user":"alice","seat":"seat0","class":"user"},
+            {"session":"4","uid":1000,"user":"alice","seat":null,"class":"manager"},
+            {"session":"5","uid":970,"user":"greetd","seat":"seat0","class":"greeter"},
+            {"session":"6","uid":0,"user":"root","seat":null,"class":"background"},
+            {"session":"7","uid":1001,"user":"bob","seat":null,"class":"user-early"}
+        ]"#;
+        assert_eq!(interactive_session_ids(json)?, vec!["3", "7"]);
+        assert!(interactive_session_ids("[]")?.is_empty());
+        assert!(interactive_session_ids(r#"[{"session":"4","class":"manager"}]"#)?.is_empty());
+        assert!(any_active_session_state("active\n"));
+        assert!(any_active_session_state("closing\nonline\n"));
+        assert!(!any_active_session_state("closing\nclosing\n"));
+        assert!(!any_active_session_state(""));
         Ok(())
     }
 }

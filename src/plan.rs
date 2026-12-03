@@ -25,8 +25,8 @@ use crate::{
         publisher_generation_is_initial, root::Root,
     },
     model::{
-        Node, PackageSpec, Selection, digest, facet_pattern_covers, validate_name,
-        validate_publisher,
+        Node, PackageSpec, Selection, digest, facet_pattern_covers, package_pattern_matches,
+        validate_name, validate_package_pattern, validate_publisher,
     },
     repo::{BuildReceipt, PackageInfo, Published, ReleaseAdvisory, ReleaseProfile},
     systemd::{self, Action as SystemdAction},
@@ -437,6 +437,10 @@ pub(crate) struct Plan {
     /// so saved-plan replay reproduces the exact same selection.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     live_only_stage_packages: BTreeSet<String>,
+    /// Package name or `prefix/*` patterns excluded during planning, so
+    /// saved-plan replay reproduces the exact same selection.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    excluded_packages: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) catalogs: BTreeMap<String, String>,
     /// Publishers whose pinned trust root the plan advances, which is work
@@ -583,6 +587,7 @@ impl Plan {
             deferred_publishers: BTreeSet::new(),
             live_only: false,
             live_only_stage_packages: BTreeSet::new(),
+            excluded_packages: BTreeSet::new(),
             catalogs: BTreeMap::new(),
             trust_updates: BTreeSet::new(),
             request,
@@ -1036,6 +1041,16 @@ pub(crate) fn plan_image(
     Ok((plan, next))
 }
 
+pub(crate) fn matching_advisories(path: &Path) -> Result<Vec<ReleaseAdvisory>> {
+    let image = Image::open_query(path)?;
+    image.require_clean()?;
+    let state = image.state()?;
+    let Some(profile) = image.select_profile(&state.publishers, &state.settings, None)? else {
+        return Ok(Vec::new());
+    };
+    update::matching_advisories(&state, &profile.record)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct UpdateSelection<'a> {
     pub git_updates: &'a [String],
@@ -1044,6 +1059,8 @@ pub(crate) struct UpdateSelection<'a> {
     pub live_only: bool,
     /// Configured `stage-package` names when `live_only` is enabled.
     pub stage_packages: Option<&'a BTreeSet<String>>,
+    /// Package name or `prefix/*` patterns excluded from updates and autoremove.
+    pub exclude_packages: Option<&'a BTreeSet<String>>,
 }
 
 pub(crate) fn plan_system(
@@ -1224,13 +1241,14 @@ pub(crate) fn build(
 }
 
 /// What an upgrade selects beyond its request, from the saved plan when one
-/// is being applied: tracked Git commits, deferred publishers, and the
-/// live-only filter.
+/// is being applied: tracked Git commits, deferred publishers, the live-only
+/// filter, and excluded package patterns.
 struct UpgradeScope<'a> {
     git_updates: &'a [String],
     deferred_publishers: &'a BTreeSet<String>,
     live_only: bool,
     stage_packages: &'a BTreeSet<String>,
+    excluded_packages: &'a BTreeSet<String>,
 }
 
 impl<'a> UpgradeScope<'a> {
@@ -1242,18 +1260,27 @@ impl<'a> UpgradeScope<'a> {
                 deferred_publishers: &plan.deferred_publishers,
                 live_only: plan.live_only,
                 stage_packages: &plan.live_only_stage_packages,
+                excluded_packages: &plan.excluded_packages,
             },
             None => Self {
                 git_updates: selection.git_updates,
                 deferred_publishers: selection.deferred_publishers.unwrap_or(&NONE),
                 live_only: selection.live_only,
                 stage_packages: selection.stage_packages.unwrap_or(&NONE),
+                excluded_packages: selection.exclude_packages.unwrap_or(&NONE),
             },
         }
     }
 
+    fn is_excluded(&self, name: &str) -> bool {
+        self.excluded_packages
+            .iter()
+            .any(|pattern| package_pattern_matches(pattern, name))
+    }
+
     /// Refuse a scope that the request cannot have.
-    fn check(&self, state: &State, updating: bool) -> Result<()> {
+    fn check(&self, state: &State, request: &Request) -> Result<()> {
+        let updating = matches!(request, Request::Update | Request::UpdateProfile);
         if !self.deferred_publishers.is_empty() {
             ensure!(updating, "deferring publishers requires an upgrade");
             let publishers = &state.publishers;
@@ -1283,6 +1310,13 @@ impl<'a> UpgradeScope<'a> {
             self.live_only || self.stage_packages.is_empty(),
             "live_only_stage_packages requires a live-only plan"
         );
+        ensure!(
+            self.excluded_packages.is_empty() || updating || matches!(request, Request::Autoremove),
+            "excluded_packages requires an upgrade or autoremove"
+        );
+        for pattern in self.excluded_packages {
+            validate_package_pattern(pattern)?;
+        }
         Ok(())
     }
 
@@ -1397,7 +1431,7 @@ impl<'a> Planner<'a> {
         diagnostics: Option<UpdateDiagnostics<'_>>,
     ) -> Result<Planned> {
         let updating = matches!(request, Request::Update | Request::UpdateProfile);
-        self.scope.check(&state, updating)?;
+        self.scope.check(&state, &request)?;
         ensure!(
             !self.options.force_phased_update || updating,
             "--force-rollout requires an update request"
@@ -1530,12 +1564,12 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Keep what the explicitly installed packages still need.
+    /// Keep what the explicitly installed (and any excluded) packages still need.
     fn autoremove(&self, state: &State) -> Result<Composition<'static>> {
         let requested = state
             .installed
             .iter()
-            .filter(|(_, package)| package.explicit)
+            .filter(|(name, package)| package.explicit || self.scope.is_excluded(name))
             .map(|(name, package)| {
                 let manifest = &package.published.manifest;
                 (
@@ -1548,7 +1582,7 @@ impl<'a> Planner<'a> {
                 )
             })
             .collect();
-        let (installed, paths) = resolve_local(
+        let (mut installed, paths) = resolve_local(
             state,
             Candidates {
                 packages: std::iter::empty::<&Published>(),
@@ -1561,6 +1595,10 @@ impl<'a> Planner<'a> {
             true,
             self.options.install_recommends,
         )?;
+        // Retaining an excluded automatic dependency must not promote its mark.
+        for (name, package) in &mut installed {
+            package.explicit = state.installed.get(name).is_some_and(|old| old.explicit);
+        }
         Ok(Composition::of(installed, paths))
     }
 
@@ -1640,8 +1678,8 @@ impl<'a> Planner<'a> {
             // Keep the known candidates available even if resolution fails.
             *diagnostics.held_back = update::candidates(&state, &catalogs, update_profile);
         }
-        if self.scope.live_only {
-            return self.plan_live_only(state, &catalogs, update_profile, diagnostics);
+        if self.scope.live_only || !self.scope.excluded_packages.is_empty() {
+            return self.plan_filtered_upgrade(state, &catalogs, update_profile, diagnostics);
         }
 
         let track_profile_intent = install_profile
@@ -2024,6 +2062,7 @@ impl Planner<'_> {
             deferred_publishers: self.scope.deferred_publishers.clone(),
             live_only: self.scope.live_only,
             live_only_stage_packages: self.scope.stage_packages.clone(),
+            excluded_packages: self.scope.excluded_packages.clone(),
             trust_updates,
             catalogs,
             systemd: systemd::plan_actions(&state, &installed, &paths),
@@ -2423,19 +2462,23 @@ fn record_created_directories(
 }
 
 #[derive(Default)]
-struct LiveFilter {
+struct UpgradeFilter {
     /// Whether a signed release profile transition is still allowed.
     allow_profile_update: bool,
     /// Installed packages pinned to their current version (neither upgraded nor removed).
     pinned_installed: BTreeSet<String>,
+    /// Installed packages pinned specifically because an `exclude` pattern matched them.
+    excluded_installed: BTreeSet<String>,
     /// Uninstalled packages excluded from selection in any version.
     blocked_packages: BTreeSet<String>,
     /// Specific candidate `(name, sha256)` pairs excluded because selecting them requires a reboot.
     blocked_candidates: BTreeSet<(String, String)>,
-    /// Direct reboot reason recorded for each excluded package (for `--check` diagnostics).
+    /// Direct reboot reason recorded for each live-only-excluded package (for `--check` diagnostics).
     reasons: BTreeMap<String, String>,
     /// Reason the signed release profile update was held back, if any.
     profile_reason: Option<String>,
+    /// Whether the profile holdback was solely due to `--live-only`.
+    profile_held_by_live_only: bool,
 }
 
 struct BootCulprit {
@@ -2443,11 +2486,24 @@ struct BootCulprit {
     reason: String,
 }
 
+fn profile_touches_excluded(
+    current: &BTreeMap<String, String>,
+    next: &BTreeMap<String, String>,
+    is_excluded: impl Fn(&str) -> bool,
+) -> bool {
+    current
+        .keys()
+        .chain(next.keys())
+        .any(|name| is_excluded(name) && current.get(name) != next.get(name))
+}
+
 impl Planner<'_> {
-    /// Plan an upgrade that holds back every change triggering
-    /// `Plan::boot_reason` (and any package depending on those held-back
-    /// versions), so the resulting transaction can always apply live to `/`.
-    fn plan_live_only(
+    /// Plan an upgrade with optional package exclusions and/or `--live-only`
+    /// filtering. Exclusions pin matching installed packages and hold back
+    /// signed release profiles atomically when a profile update touches an
+    /// excluded package; `--live-only` additionally iterates until
+    /// `Plan::boot_reason` is `None`.
+    fn plan_filtered_upgrade(
         &self,
         state: State,
         catalogs: &catalogs::Catalogs,
@@ -2455,10 +2511,32 @@ impl Planner<'_> {
         mut diagnostics: Option<UpdateDiagnostics<'_>>,
     ) -> Result<Planned> {
         let stage_packages = self.scope.stage_packages;
-        let mut filter = LiveFilter {
+        let mut filter = UpgradeFilter {
             allow_profile_update: initial_update_profile,
-            ..LiveFilter::default()
+            ..UpgradeFilter::default()
         };
+        if !self.scope.excluded_packages.is_empty() {
+            for name in state.installed.keys() {
+                if self.scope.is_excluded(name) {
+                    filter.pinned_installed.insert(name.clone());
+                    filter.excluded_installed.insert(name.clone());
+                }
+            }
+            if filter.allow_profile_update
+                && let Some(profile) = &catalogs.profile
+                && profile_touches_excluded(
+                    &state.settings.profile_packages,
+                    &profile.composition,
+                    |name| self.scope.is_excluded(name),
+                )
+            {
+                filter.allow_profile_update = false;
+                filter.profile_reason = Some(
+                    "Signed release profile update changes an excluded package; held back atomically"
+                        .into(),
+                );
+            }
+        }
         let mut unconstrained_versions: Option<BTreeMap<String, crate::model::Version>> = None;
 
         loop {
@@ -2468,7 +2546,7 @@ impl Planner<'_> {
                 attempt.settings.profile_intent = Some(Image::profile_intent(&attempt));
             }
             let profile = catalogs.profile.as_ref().filter(|_| update_profile);
-            // Filter candidates according to the current live-only exclusions.
+            // Filter candidates according to the active exclusions and live-only pins.
             let filtered_packages: Vec<&crate::repo::Candidate> = catalogs
                 .candidates
                 .packages
@@ -2484,6 +2562,9 @@ impl Planner<'_> {
                             .get(name)
                             .is_some_and(|old| old.published.sha256 == candidate.sha256());
                     }
+                    if !attempt.installed.contains_key(name) && self.scope.is_excluded(name) {
+                        return false;
+                    }
                     !filter
                         .blocked_candidates
                         .contains(&(name.to_owned(), candidate.sha256().to_owned()))
@@ -2492,7 +2573,7 @@ impl Planner<'_> {
 
             // Exempt pinned packages, protected profile packages (when the profile
             // update is held back), and installed packages whose non-obsolete
-            // upgrades were all blocked so `--live-only` never uninstalls them.
+            // upgrades were all blocked so filtering never uninstalls them.
             let exempt_obsoletion = |name: &str| -> bool {
                 if filter.pinned_installed.contains(name) {
                     return true;
@@ -2527,6 +2608,7 @@ impl Planner<'_> {
             let filtered_renames = catalogs.renames.filtered(|old, to| {
                 !exempt_obsoletion(old)
                     && !filter.blocked_packages.contains(to)
+                    && !self.scope.is_excluded(to)
                     && filtered_packages
                         .iter()
                         .any(|candidate| candidate.name() == to)
@@ -2568,7 +2650,34 @@ impl Planner<'_> {
                 exact: false,
                 install_recommends: self.options.install_recommends,
             };
-            let (mut installed, paths) = selector.select(&attempt, &requirements)?;
+            let profile_frozen = profile.is_some_and(|profile| {
+                attempt.settings.freezes.keys().any(|name| {
+                    profile.composition.get(name) != attempt.settings.profile_packages.get(name)
+                })
+            });
+            let (mut installed, paths) = match selector.select(&attempt, &requirements) {
+                Ok(selected) => selected,
+                Err(error)
+                    if update_profile
+                        && !profile_frozen
+                        && !self.scope.excluded_packages.is_empty() =>
+                {
+                    filter.allow_profile_update = false;
+                    filter.profile_reason = Some(format!(
+                        "Signed release profile update conflicts with excluded packages ({error:#}); held back atomically"
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // Ephemeral pinning must not promote an automatic package to explicit.
+            for name in &filter.pinned_installed {
+                if let (Some(previous), Some(selected)) =
+                    (state.installed.get(name), installed.get_mut(name))
+                {
+                    selected.explicit = previous.explicit;
+                }
+            }
             let (receipts, trust_updates) = self.adopt(
                 &mut attempt,
                 catalogs,
@@ -2592,7 +2701,9 @@ impl Planner<'_> {
                 },
             )?;
 
-            if let Some(reason) = plan.boot_reason(stage_packages) {
+            if self.scope.live_only
+                && let Some(reason) = plan.boot_reason(stage_packages)
+            {
                 if unconstrained_versions.is_none() {
                     unconstrained_versions = Some(
                         next.installed
@@ -2614,8 +2725,8 @@ impl Planner<'_> {
                 continue;
             }
 
-            // Update `--check` diagnostics so held-back items explain `--live-only`
-            // deferrals cleanly and distinguish them from freezes or real blockers.
+            // Update `--check` diagnostics so held-back items explain exclusions
+            // and `--live-only` deferrals cleanly.
             if let Some(diagnostics) = &mut diagnostics {
                 let profile_packages_union = |name: &str| {
                     state.settings.profile_packages.contains_key(name)
@@ -2637,7 +2748,9 @@ impl Planner<'_> {
                     if !held {
                         continue;
                     }
-                    if let Some(reason) = filter.reasons.get(&update.name) {
+                    if filter.excluded_installed.contains(&update.name) {
+                        update.reason = "Excluded by unattended-upgrade configuration".into();
+                    } else if let Some(reason) = filter.reasons.get(&update.name) {
                         update.reason =
                             format!("Requires a reboot ({reason}); omitted by --live-only");
                         update.live_only = true;
@@ -2645,7 +2758,7 @@ impl Planner<'_> {
                         && profile_packages_union(&update.name)
                     {
                         update.reason = profile_reason.clone();
-                        update.live_only = true;
+                        update.live_only = filter.profile_held_by_live_only;
                     } else if let Some(unconstrained) = &unconstrained_versions
                         && unconstrained.get(&update.name).is_some_and(|v| {
                             final_version.is_some_and(|final_v| v.semantic() > final_v.semantic())
@@ -2671,7 +2784,7 @@ impl Planner<'_> {
     }
 }
 
-impl LiveFilter {
+impl UpgradeFilter {
     /// Attribute every boot-staging trigger in `plan` back to the changed
     /// packages responsible for it, and tighten the filter for the next
     /// live-only iteration. `profile` is the signed profile the attempt
@@ -2696,6 +2809,7 @@ impl LiveFilter {
             self.profile_reason = Some(format!(
                 "Signed release profile update requires a reboot because {boot_reason}; omitted by --live-only"
             ));
+            self.profile_held_by_live_only = true;
             return Ok(());
         }
 

@@ -2,6 +2,7 @@ use super::{
     Canceled, Exit, args::Target, output::confirm, output::print_package_changes,
     publisher::forget_git_publisher,
 };
+use crate::kdl_format::{UnattendedMode, UnattendedReboot, UnattendedUpgradeConfig};
 use crate::system::{self, System, UpdateStatus};
 use crate::{
     GitSnapshotRef, MarkChoice, PhasedUpdateDeferred, Plan, PlanOptions, Request, apply,
@@ -187,13 +188,13 @@ pub(super) enum ChangeCommand {
         /// Plan the upgrade and download verified payloads without applying or staging
         #[arg(long, conflicts_with_all = ["check", "dry_run", "yes", "stage", "unattended"])]
         fetch_only: bool,
-        /// Apply live-safe upgrades and auto-stage any remaining reboot-requiring upgrade
+        /// Run unattended upgrades per image.kdl (default: apply live updates and auto-stage reboots)
         #[arg(
             long,
             conflicts_with_all = ["root", "check", "stage", "yes", "save_plan", "live_only", "fetch_only"]
         )]
         unattended: bool,
-        /// With --unattended, pre-fetch staged upgrade payloads without creating a trial
+        /// With --unattended, override stage mode to pre-fetch payloads without creating a trial
         #[arg(long, requires = "unattended")]
         no_stage: bool,
     },
@@ -702,19 +703,51 @@ fn change_system(
     Ok(())
 }
 
-/// Apply live-safe upgrades immediately, then auto-stage (or with `--no-stage`,
-/// pre-fetch payloads for) any remaining reboot-requiring upgrade.
+enum LivePassOutcome {
+    Done,
+    RetryBaseOnly(anyhow::Error),
+    Applied(bool),
+}
+
+enum StagedPassOutcome {
+    None,
+    TrialReady,
+}
+
+/// Run an unattended upgrade following the `unattended-upgrade` policy in
+/// `image.kdl`, with explicit CLI flags overriding config defaults.
 fn unattended_upgrade(
-    options: ChangeOptions,
+    mut options: ChangeOptions,
     force_rollout: bool,
     base_only: bool,
     no_stage: bool,
 ) -> Result<()> {
-    let system = System::load(&options.target.config)?
+    let loaded = System::load(&options.target.config)?;
+    let policy = loaded.unattended_upgrade().clone();
+    let effective_base_only = base_only || policy.base_only;
+    let mode = if no_stage && policy.mode == UnattendedMode::Stage {
+        UnattendedMode::LiveAndFetch
+    } else {
+        policy.mode
+    };
+    let reboot_policy = if mode == UnattendedMode::Stage {
+        policy.reboot
+    } else {
+        UnattendedReboot::Never
+    };
+
+    if policy.only_on_ac_power && !system::on_ac_power()? {
+        println!(
+            "Skipping unattended upgrade: system is on battery power (only-on-ac-power is enabled)."
+        );
+        return Ok(());
+    }
+
+    let mut system = loaded
         .with_install_recommends(!options.no_recommends)
         .with_force_phased_update(force_rollout)
-        .with_base_only(base_only)
-        .with_live_only(true);
+        .with_base_only(effective_base_only)
+        .with_excluded_packages(policy.exclude.clone());
     let held = system.lock()?;
     if let Some(reason) = system.pending_boot_switch()? {
         println!("Skipping unattended upgrade: {reason}.");
@@ -723,8 +756,72 @@ fn unattended_upgrade(
         }
         return Ok(());
     }
-    let refresh = !options.no_refresh;
-    let live_change = match system.plan(Request::Update, refresh) {
+
+    let deferred = system.refresh_for_upgrade(!options.no_refresh)?;
+    if !deferred.is_empty() {
+        eprintln!(
+            "Deferred publishers: {}",
+            deferred.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    if policy.advisories_only {
+        let advisories = system.matching_advisories()?;
+        if advisories.is_empty() {
+            println!("Skipping unattended upgrade: no matching signed release advisories.");
+            if !options.dry_run {
+                system::disarm_restage();
+            }
+            return Ok(());
+        }
+        let ids: Vec<_> = advisories.iter().map(|a| a.id.as_str()).collect();
+        println!("Matching release advisories: {}", ids.join(", "));
+    }
+
+    if mode == UnattendedMode::FetchOnly {
+        return unattended_fetch_only(&mut system, &held, &options);
+    }
+
+    let mut had_live = match unattended_live_pass(&mut system, &held, &options)? {
+        LivePassOutcome::Done => return Ok(()),
+        LivePassOutcome::RetryBaseOnly(error) => {
+            eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
+            drop(held);
+            options.no_refresh = true;
+            return unattended_upgrade(options, force_rollout, true, no_stage);
+        }
+        LivePassOutcome::Applied(applied) => applied,
+    };
+
+    if policy.autoremove {
+        had_live |= unattended_autoremove_pass(&mut system, &held, &options)?;
+    }
+
+    if mode == UnattendedMode::LiveOnly {
+        if !options.dry_run {
+            system::disarm_restage();
+        }
+        if !had_live {
+            println!("Nothing to do.");
+        }
+        return Ok(());
+    }
+
+    let stage = mode == UnattendedMode::Stage;
+    let outcome = unattended_staged_pass(&mut system, &held, &options, had_live, stage)?;
+    if matches!(outcome, StagedPassOutcome::TrialReady) && reboot_policy != UnattendedReboot::Never
+    {
+        maybe_trigger_unattended_reboot(&system, &held, &policy, reboot_policy, options.dry_run)?;
+    }
+    Ok(())
+}
+
+fn unattended_fetch_only(
+    system: &mut System,
+    held: &system::EnvironmentsLock,
+    options: &ChangeOptions,
+) -> Result<()> {
+    let change = match system.plan(Request::Update, false) {
         Ok(change) => change,
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
@@ -737,58 +834,66 @@ fn unattended_upgrade(
             return Err(error);
         }
     };
-    if !live_change.saved_plan().deferred_publishers().is_empty() {
-        eprintln!(
-            "Deferred publishers: {}",
-            live_change
-                .saved_plan()
-                .deferred_publishers()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+    if change.is_empty() {
+        if !options.dry_run {
+            system::disarm_restage();
+        }
+        println!("Nothing to do.");
+        return Ok(());
+    }
+    if change.boot_reason().is_some()
+        && let Some(trial) = system.matching_auto_staged_trial(change.saved_plan())?
+    {
+        if !options.dry_run {
+            system::disarm_restage();
+        }
+        println!(
+            "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
         );
+        return Ok(());
     }
-    let had_live = !live_change.is_empty();
-    if had_live {
-        if live_change.packages().is_empty() {
-            println!("{}", live_change.summary());
+    if options.dry_run {
+        if change.packages().is_empty() {
+            println!("{}", change.summary());
         } else {
-            print_package_changes(live_change.packages());
+            print_package_changes(change.packages());
         }
-        for effect in live_change.service_effects() {
-            println!("{effect}");
-        }
-        if options.dry_run {
-            if let Some(trial) = system.pending_auto_staged_trial()? {
-                println!("Pending auto-staged trial {trial} would be discarded.");
-            }
-            println!("Live changes would take effect on the running system.");
-        } else {
-            let live_options = system::ApplyOptions {
-                auto_staged: false,
-                restage_on_discard: false,
-            };
-            match system.apply_with_options(&held, &live_change, live_options) {
-                Ok(None) => println!("Live changes are available now."),
-                Ok(Some(id)) => {
-                    println!("Prepared {id}. Reboot when ready to use the new system.");
-                    return Ok(());
-                }
-                Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
-                    eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
-                    drop(held);
-                    return unattended_upgrade(options, force_rollout, true, no_stage);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        println!("Upgrade payloads would be fetched without applying or staging.");
+        return Ok(());
     }
+    let fetched = match system.fetch(held, &change) {
+        Ok(count) => count,
+        Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
+            eprintln!(
+                "Warning: {error:#}. Fetching upgrade payloads with distribution publishers only."
+            );
+            system.set_base_only(true);
+            let base_change = system.plan(Request::Update, false)?;
+            if base_change.is_empty() {
+                system::disarm_restage();
+                println!("Nothing to do.");
+                return Ok(());
+            }
+            system.fetch(held, &base_change)?
+        }
+        Err(error) => return Err(error),
+    };
+    system::disarm_restage();
+    if fetched == 0 {
+        println!("Upgrade payloads are already cached.");
+    } else {
+        println!("Fetched {fetched} payload(s).");
+    }
+    Ok(())
+}
 
-    // Re-plan against the cached catalogs (without refreshing again) to
-    // auto-stage (or pre-fetch with --no-stage) any remaining staged upgrade.
-    let mut staged_system = system.with_live_only(false);
-    let staged_change = match staged_system.plan(Request::Update, false) {
+fn unattended_live_pass(
+    system: &mut System,
+    held: &system::EnvironmentsLock,
+    options: &ChangeOptions,
+) -> Result<LivePassOutcome> {
+    system.set_live_only(true);
+    let live_change = match system.plan(Request::Update, false) {
         Ok(change) => change,
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
@@ -796,7 +901,101 @@ fn unattended_upgrade(
                 if !options.dry_run {
                     system::disarm_restage();
                 }
-                return Ok(());
+                return Ok(LivePassOutcome::Done);
+            }
+            return Err(error);
+        }
+    };
+    if live_change.is_empty() {
+        return Ok(LivePassOutcome::Applied(false));
+    }
+    if live_change.packages().is_empty() {
+        println!("{}", live_change.summary());
+    } else {
+        print_package_changes(live_change.packages());
+    }
+    for effect in live_change.service_effects() {
+        println!("{effect}");
+    }
+    if options.dry_run {
+        if let Some(trial) = system.pending_auto_staged_trial()? {
+            println!("Pending auto-staged trial {trial} would be discarded.");
+        }
+        println!("Live changes would take effect on the running system.");
+        return Ok(LivePassOutcome::Applied(true));
+    }
+    let live_options = system::ApplyOptions {
+        auto_staged: false,
+        restage_on_discard: false,
+    };
+    match system.apply_with_options(held, &live_change, live_options) {
+        Ok(None) => {
+            println!("Live changes are available now.");
+            Ok(LivePassOutcome::Applied(true))
+        }
+        Ok(Some(id)) => {
+            println!("Prepared {id}. Reboot when ready to use the new system.");
+            Ok(LivePassOutcome::Done)
+        }
+        Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
+            Ok(LivePassOutcome::RetryBaseOnly(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn unattended_autoremove_pass(
+    system: &mut System,
+    held: &system::EnvironmentsLock,
+    options: &ChangeOptions,
+) -> Result<bool> {
+    system.set_live_only(false);
+    let cleanup = system.plan(Request::Autoremove, false)?;
+    if cleanup.is_empty() {
+        return Ok(false);
+    }
+    if let Some(reason) = cleanup.boot_reason() {
+        println!("Skipping unattended autoremove: reboot required because {reason}.");
+        return Ok(false);
+    }
+    if cleanup.packages().is_empty() {
+        println!("{}", cleanup.summary());
+    } else {
+        print_package_changes(cleanup.packages());
+    }
+    for effect in cleanup.service_effects() {
+        println!("{effect}");
+    }
+    if options.dry_run {
+        println!("Unused automatic packages would be removed on the running system.");
+        return Ok(true);
+    }
+    let live_options = system::ApplyOptions {
+        auto_staged: false,
+        restage_on_discard: false,
+    };
+    system.apply_with_options(held, &cleanup, live_options)?;
+    println!("Removed unused automatic packages.");
+    Ok(true)
+}
+
+fn unattended_staged_pass(
+    system: &mut System,
+    held: &system::EnvironmentsLock,
+    options: &ChangeOptions,
+    had_live: bool,
+    stage: bool,
+) -> Result<StagedPassOutcome> {
+    system.set_live_only(false);
+    let staged_change = match system.plan(Request::Update, false) {
+        Ok(change) => change,
+        Err(error) => {
+            if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
+                println!("{deferred}");
+                if !options.dry_run {
+                    system::disarm_restage();
+                }
+                return Ok(StagedPassOutcome::None);
             }
             return Err(error);
         }
@@ -807,7 +1006,7 @@ fn unattended_upgrade(
         let matching = if had_live && !options.dry_run {
             None
         } else {
-            staged_system.matching_auto_staged_trial(staged_change.saved_plan())?
+            system.matching_auto_staged_trial(staged_change.saved_plan())?
         };
         if let Some(trial) = matching {
             if !options.dry_run {
@@ -816,9 +1015,13 @@ fn unattended_upgrade(
             println!(
                 "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
             );
-            return Ok(());
+            return Ok(if stage {
+                StagedPassOutcome::TrialReady
+            } else {
+                StagedPassOutcome::None
+            });
         }
-        if no_stage {
+        if !stage {
             if options.dry_run {
                 if !had_live {
                     print_package_changes(staged_change.packages());
@@ -826,21 +1029,21 @@ fn unattended_upgrade(
                 println!(
                     "Staged upgrade payloads would be fetched without creating a trial (reboot required because {reason})."
                 );
-                return Ok(());
+                return Ok(StagedPassOutcome::None);
             }
-            let fetched = match staged_system.fetch(&held, &staged_change) {
+            let fetched = match system.fetch(held, &staged_change) {
                 Ok(count) => count,
                 Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                     eprintln!(
                         "Warning: {error:#}. Pre-fetching staged upgrade with distribution publishers only."
                     );
-                    staged_system = staged_system.with_base_only(true);
-                    let base_staged = staged_system.plan(Request::Update, false)?;
+                    system.set_base_only(true);
+                    let base_staged = system.plan(Request::Update, false)?;
                     if base_staged.is_empty() || base_staged.boot_reason().is_none() {
                         system::disarm_restage();
-                        return Ok(());
+                        return Ok(StagedPassOutcome::None);
                     }
-                    staged_system.fetch(&held, &base_staged)?
+                    system.fetch(held, &base_staged)?
                 }
                 Err(error) => return Err(error),
             };
@@ -854,19 +1057,19 @@ fn unattended_upgrade(
                     "Fetched {fetched} payload(s) for staged upgrade (reboot required because {reason}). Run `cps upgrade` when ready to stage."
                 );
             }
-            return Ok(());
+            return Ok(StagedPassOutcome::None);
         }
         if options.dry_run {
             if !had_live {
                 print_package_changes(staged_change.packages());
             }
-            if let Some(trial) = staged_system.pending_auto_staged_trial()? {
+            if let Some(trial) = system.pending_auto_staged_trial()? {
                 println!("Pending auto-staged trial {trial} would be replaced.");
             }
             println!(
                 "Upgrade would be auto-staged in a trial boot environment (reboot required because {reason})."
             );
-            return Ok(());
+            return Ok(StagedPassOutcome::TrialReady);
         }
         if !had_live {
             if staged_change.packages().is_empty() {
@@ -882,49 +1085,50 @@ fn unattended_upgrade(
             auto_staged: true,
             restage_on_discard: false,
         };
-        let staged = match staged_system.apply_with_options(&held, &staged_change, stage_options) {
+        let staged = match system.apply_with_options(held, &staged_change, stage_options) {
             Ok(id) => (id, reason.to_owned()),
             Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                 eprintln!(
                     "Warning: {error:#}. Auto-staging upgrade with distribution publishers only."
                 );
-                staged_system = staged_system.with_base_only(true);
-                let base_staged = staged_system.plan(Request::Update, false)?;
+                system.set_base_only(true);
+                let base_staged = system.plan(Request::Update, false)?;
                 let Some(base_reason) = base_staged.boot_reason().map(str::to_owned) else {
                     system::disarm_restage();
-                    return Ok(());
+                    return Ok(StagedPassOutcome::None);
                 };
                 if base_staged.is_empty() {
                     system::disarm_restage();
-                    return Ok(());
+                    return Ok(StagedPassOutcome::None);
                 }
-                if let Some(trial) =
-                    staged_system.matching_auto_staged_trial(base_staged.saved_plan())?
-                {
+                if let Some(trial) = system.matching_auto_staged_trial(base_staged.saved_plan())? {
                     system::disarm_restage();
                     println!(
                         "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
                     );
-                    return Ok(());
+                    return Ok(StagedPassOutcome::TrialReady);
                 }
                 (
-                    staged_system.apply_with_options(&held, &base_staged, stage_options)?,
+                    system.apply_with_options(held, &base_staged, stage_options)?,
                     base_reason,
                 )
             }
             Err(error) => return Err(error),
         };
         match staged {
-            (Some(id), reason) => println!(
-                "Auto-staged {id} (reboot required because {reason}). Reboot when ready to use the new system."
-            ),
+            (Some(id), reason) => {
+                println!(
+                    "Auto-staged {id} (reboot required because {reason}). Reboot when ready to use the new system."
+                );
+                return Ok(StagedPassOutcome::TrialReady);
+            }
             (None, _) => println!("Changes are available now."),
         }
     } else {
         if !options.dry_run {
             if !had_live && staged_change.saved_plan().deferred_publishers().is_empty() {
-                let _ = staged_system.discard_pending_auto_staged(
-                    &held,
+                let _ = system.discard_pending_auto_staged(
+                    held,
                     "because the running system is up to date",
                 )?;
             }
@@ -934,7 +1138,74 @@ fn unattended_upgrade(
             println!("Nothing to do.");
         }
     }
-    Ok(())
+    Ok(StagedPassOutcome::None)
+}
+
+/// Check whether `reboot-window` or `reboot-with-users` defers an automatic
+/// reboot/handover, returning a human-readable reason when deferred.
+pub(super) fn check_reboot_guards(
+    policy: &UnattendedUpgradeConfig,
+    now: jiff::civil::Time,
+    active_users: impl FnOnce() -> Result<bool>,
+) -> Option<String> {
+    if let Some(window) = policy.reboot_window
+        && !window.contains(now)
+    {
+        return Some(format!(
+            "current local time {:02}:{:02} is outside reboot-window {window}",
+            now.hour(),
+            now.minute()
+        ));
+    }
+    if !policy.reboot_with_users {
+        match active_users() {
+            Ok(true) => {
+                return Some(
+                    "interactive user session(s) are active (reboot-with-users is #false)".into(),
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return Some(format!("could not check active user sessions ({error:#})"));
+            }
+        }
+    }
+    None
+}
+
+fn maybe_trigger_unattended_reboot(
+    system: &System,
+    held: &system::EnvironmentsLock,
+    policy: &UnattendedUpgradeConfig,
+    reboot: UnattendedReboot,
+    dry_run: bool,
+) -> Result<()> {
+    let action = match reboot {
+        UnattendedReboot::Never => return Ok(()),
+        UnattendedReboot::Reboot => "reboot",
+        UnattendedReboot::Handover => "kernel handover",
+    };
+    if let Some(reason) = check_reboot_guards(
+        policy,
+        crate::clock::local_time(),
+        system::has_active_user_sessions,
+    ) {
+        if dry_run {
+            println!("Would defer automatic {action}: {reason}.");
+        } else {
+            println!("Deferring automatic {action}: {reason}.");
+        }
+        return Ok(());
+    }
+    if dry_run {
+        println!("Would request automatic {action} into the auto-staged trial.");
+        return Ok(());
+    }
+    match reboot {
+        UnattendedReboot::Never => Ok(()),
+        UnattendedReboot::Reboot => system.reboot(held),
+        UnattendedReboot::Handover => system.handover(held),
+    }
 }
 
 /// Refuse a plan saved on the running system for an image `--root` names.

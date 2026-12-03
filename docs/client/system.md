@@ -13,6 +13,7 @@ journaled transaction model.
 - [Search, install, and upgrade](#search-install-and-upgrade)
 - [Check updates and diagnose held packages](#check-updates-and-diagnose-held-packages)
 - [Live-only and unattended upgrades](#live-only-and-unattended-upgrades)
+  - [Configure unattended upgrades](#configure-unattended-upgrades)
 - [Remove packages and select publishers](#remove-packages-and-select-publishers)
 - [Freeze packages and change settings](#freeze-packages-and-change-settings)
 - [How live changes apply](#how-live-changes-apply)
@@ -102,14 +103,16 @@ sudo cps upgrade --unattended --no-stage
   reboot report `deferred` (exit `0`) rather than `blocked`.
 - `--fetch-only` plans the upgrade and downloads verified payloads into the
   shared repository cache without modifying `/` or creating a trial.
-- `--unattended` applies live-safe updates immediately, then auto-stages any
-  remaining reboot-requiring upgrade into a **replaceable auto-staged trial**
-  (pass `--no-stage` to pre-fetch payloads without creating a trial). If a
-  manual trial or non-running boot selection is pending, `--unattended` skips
-  cleanly. If an auto-staged trial is already pending, `--unattended` compares
-  plans against it: an identical plan is a no-op, newer staged updates replace
-  the trial, and new live updates discard the trial, land live on `/`, and
-  re-stage from the updated root. Enable `cps-upgrade.timer` to run it daily.
+- `--unattended` follows the optional `unattended-upgrade` block in
+  `/etc/cps/image.kdl` (defaulting to `mode "stage"`): it applies live-safe
+  updates immediately, then auto-stages any remaining reboot-requiring upgrade
+  into a **replaceable auto-staged trial** (pass `--no-stage` to override
+  `stage` mode and pre-fetch payloads without creating a trial). If a manual
+  trial or non-running boot selection is pending, `--unattended` skips cleanly.
+  If an auto-staged trial is already pending, `--unattended` compares plans
+  against it: an identical plan is a no-op, newer staged updates replace the
+  trial, and new live updates discard the trial, land live on `/`, and re-stage
+  from the updated root. Enable `cps-upgrade.timer` to run it daily.
 
 Unlike manually staged trials, a pending auto-staged trial yields to everyday
 live commands (`install`, `remove`, `freeze`, `upgrade --live-only`, publisher
@@ -119,6 +122,43 @@ re-stages from cached catalogs after a 5-minute quiet window. `cps upgrade
 --check` also plans against `/` while an auto-staged trial is pending and
 reports up to date (exit `0`) with `staged_trial` when the planned upgrade
 already matches the pending trial.
+
+### Configure unattended upgrades
+
+Add an optional `unattended-upgrade` block to `/etc/cps/image.kdl` to tailor
+`cps upgrade --unattended` (and `cps-upgrade.service` / `cps-restage.service`)
+per host:
+
+```kdl
+unattended-upgrade {
+    mode "stage"                 // "fetch-only" | "live-only" | "live-and-fetch" | "stage"
+    base-only #false             // restrict to distribution publishers
+    advisories-only #false       // only upgrade when a signed profile advisory matches
+    exclude "database/*"         // skip matching packages during unattended runs
+    autoremove #false            // run live-safe autoremove after live upgrades
+    reboot "never"               // "never" | "reboot" | "handover" (requires mode "stage")
+    reboot-window "02:00-05:00"  // local-time window for automatic reboot or handover
+    reboot-with-users #false     // defer automatic reboot while interactive sessions are active
+    only-on-ac-power #false      // skip unattended runs on battery power
+}
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"stage"` | `"fetch-only"` downloads verified payloads only; `"live-only"` applies live-safe updates only; `"live-and-fetch"` applies live updates and pre-fetches staged payloads; `"stage"` applies live updates and auto-stages remaining reboot upgrades. |
+| `base-only` | `#false` | Upgrade only distribution publishers (same as `--base-only`). |
+| `advisories-only` | `#false` | Skip the unattended run unless a signed `ReleaseAdvisory` on the image's release profile affects an installed package. |
+| `exclude` | None | Repeatable exact package name or `prefix/*` pattern held back during unattended upgrades and autoremove. Signed release profiles stay atomic: excluding a package changed by a profile holds the profile rather than splitting it. |
+| `autoremove` | `#false` | Run live-safe `autoremove` after live updates (skipped in `fetch-only` mode or when removal would require a reboot). |
+| `reboot` | `"never"` | With `mode "stage"`, automatically trigger a systemd `reboot` or KHO `handover` when an auto-staged trial is ready. |
+| `reboot-window` | None | Daily local-time `HH:MM-HH:MM` interval (may cross midnight, e.g. `"23:00-04:00"`) during which automatic reboot or handover may proceed. |
+| `reboot-with-users` | `#false` | When `#false`, defer automatic reboot or handover while `systemd-logind` reports active interactive user sessions. |
+| `only-on-ac-power` | `#false` | Skip the unattended run when the host is running on battery power. |
+
+Explicit CLI flags (`--base-only`, `--no-stage`, `--dry-run`, `--no-refresh`,
+`--no-recommends`, `--force-rollout`) override `image.kdl` defaults. Timer
+scheduling (`OnCalendar`, `RandomizedDelaySec`) stays in `cps-upgrade.timer`
+via standard systemd drop-ins.
 
 ## Remove packages and select publishers
 
