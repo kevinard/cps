@@ -67,7 +67,11 @@ jobs:
           }
           image="cps-rehearsal:$GITHUB_RUN_ID"
           run_ci "$image" cargo fetch --locked
-          run_ci --network none --env CPS_REHEARSAL_REPO --env CPS_REHEARSAL_CASES --env CPS_REHEARSAL_VM_GATE \
+          # Trigger handlers run in unprivileged Bubblewrap sandboxes, which
+          # Docker's default seccomp and AppArmor profiles refuse.
+          run_ci --network none --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            --security-opt systempaths=unconfined \
+            --env CPS_REHEARSAL_REPO --env CPS_REHEARSAL_CASES --env CPS_REHEARSAL_VM_GATE \
             --env CPS_RELEASE_PUBLISHER --env CPS_REQUEST --env CPS_CANDIDATE --env CPS_BASE \
             --volume "$data:$data:ro" "$image" bash -euc '
               cargo build --frozen --release

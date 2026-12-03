@@ -92,7 +92,9 @@ For `ci/deploy-mirror.sh` mirror variables, see
 3. **Rehearse on the self-hosted runner:** Trigger the **`Release rehearsal`**
    workflow on `main` with the request name and both digests (leave base empty
    for an initial release). It runs preflight and rehearsal on a self-hosted
-   x86-64 Linux runner labeled `cps-rehearsal` with Docker.
+   x86-64 Linux runner labeled `cps-rehearsal` with Docker. Profiles with
+   trigger handlers need unprivileged user namespaces on that host, so on
+   Ubuntu 24.04 and later set `kernel.apparmor_restrict_unprivileged_userns=0`.
 
 4. **Promote on the signing host:** Once preflight and rehearsal pass, promote
    with the recorded candidate digest:
