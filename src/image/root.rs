@@ -952,8 +952,6 @@ impl Root {
         Ok(())
     }
 
-    /// Remove a private staging entry and, for a directory, everything
-    /// beneath it, without following symlinks or crossing a mount.
     /// Move the file at `path` beneath this root to the staging entry `name`
     /// of `stage`, unless that entry exists already.
     pub(crate) fn keep_in(&self, path: &str, stage: &Root, name: &str) -> Result<()> {
@@ -965,6 +963,8 @@ impl Root {
         }
     }
 
+    /// Remove a private staging entry and, for a directory, everything
+    /// beneath it, without following symlinks or crossing a mount.
     pub(crate) fn remove_staged(&self, name: &str) -> Result<bool> {
         remove_entry(&self.file, name)
     }

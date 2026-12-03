@@ -460,6 +460,41 @@ fn replacing_a_directory_refuses_to_discard_unmanaged_or_local_content() -> Resu
 }
 
 #[test]
+fn abort_restores_local_edits_a_transition_displaced_before_it_kept_them() -> Result<()> {
+    let f = Fixture::new()?;
+    f.package(
+        "app/keep",
+        "1.0.0-0",
+        f.file("etc/keep/vendor.txt", "vendor", "0644", "")?,
+    )?;
+    f.create()?;
+    install_all(&f.root, &["app/keep"])?;
+    fs::remove_dir_all(f.proto.join("etc"))?;
+    f.package(
+        "app/keep",
+        "2.0.0-0",
+        f.file("etc/keep", "single file", "0644", "")?,
+    )?;
+    fs::write(f.root.join("etc/keep/vendor.txt"), "local vendor edit")?;
+    // Each step leaves the old tree only under a staging name.
+    for (step, fallback) in [
+        ("exchanged", false),
+        ("displaced", true),
+        ("published", true),
+    ] {
+        let update = plan(&f.root, Request::Update)?;
+        interrupt_step(&f, &update, step, fallback, false)?;
+        assert_eq!(abort_transaction(&f.root, false)?, Some(1), "{step}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("etc/keep/vendor.txt"))?,
+            "local vendor edit",
+            "{step}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn replacing_a_file_with_a_directory_keeps_local_configuration() -> Result<()> {
     let f = Fixture::new()?;
     f.package(
