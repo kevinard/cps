@@ -496,6 +496,7 @@ impl Activation {
             options: self.options.clone(),
             tries: 1,
             known_good: true,
+            auto_staged: false,
         };
         systemd_boot::register_backup(root, esp, &activation, &volume, mode, name)
     }
@@ -537,10 +538,11 @@ pub(crate) fn with_running_environment<T>(
     volume: &Path,
     esp: &Path,
     partuuid: Option<&str>,
+    trial_policy: systemd_boot::TrialPolicy,
     action: impl FnOnce(Root, &str, u64) -> Result<T>,
 ) -> Result<T> {
     let volume = BtrfsVolume::open(volume)?;
-    systemd_boot::with_running_environment(&volume, esp, partuuid, action)
+    systemd_boot::with_running_environment(&volume, esp, partuuid, trial_policy, action)
 }
 
 pub(crate) fn pending_trial(

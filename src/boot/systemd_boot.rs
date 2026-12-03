@@ -14,7 +14,8 @@ pub(crate) use manage::{
     mount_boot_environment, rename_boot_environment, unmount_boot_environment,
 };
 pub(crate) use prune::{
-    BootPruneReport, BootRemoval, TrialDiscard, discard_btrfs_trial, prune_btrfs_boot_environments,
+    BootPruneReport, BootRemoval, TrialDiscard, discard_auto_staged_btrfs_trial,
+    discard_btrfs_trial, prune_btrfs_boot_environments,
 };
 
 use std::{
@@ -60,6 +61,7 @@ pub(crate) struct BootEnvironment {
     pub root_partuuid: String,
     pub root_uuid: Option<String>,
     pub tries_left: Option<u32>,
+    pub auto_staged: bool,
     pub is_default: bool,
     pub is_retiring: bool,
     /// Why the entry cannot be read. CPS never selects an invalid entry.
@@ -117,25 +119,30 @@ pub(crate) fn list_boot_environments(esp: &Path) -> Result<Vec<BootEnvironment>>
         root_partuuid: String::new(),
         root_uuid: None,
         tries_left: None,
+        auto_staged: false,
         is_default: false,
         is_retiring: false,
         invalid: Some(entry.error),
     });
     Ok(all
         .into_iter()
-        .map(|(entry, is_retiring)| BootEnvironment {
-            is_default: selected.as_deref() == Some(&entry.id),
-            id: entry.id,
-            name: entry.name,
-            title: entry.title,
-            root_partuuid: entry.root.partuuid().unwrap_or_default().to_owned(),
-            root_uuid: match entry.root {
-                BootRoot::Btrfs(uuid) => Some(uuid),
-                BootRoot::Partition(_) => None,
-            },
-            tries_left: entry.tries,
-            is_retiring,
-            invalid: None,
+        .map(|(entry, is_retiring)| {
+            let auto_staged = entry.is_auto_staged_trial();
+            BootEnvironment {
+                is_default: selected.as_deref() == Some(&entry.id),
+                id: entry.id,
+                name: entry.name,
+                title: entry.title,
+                root_partuuid: entry.root.partuuid().unwrap_or_default().to_owned(),
+                root_uuid: match entry.root {
+                    BootRoot::Btrfs(uuid) => Some(uuid),
+                    BootRoot::Partition(_) => None,
+                },
+                tries_left: entry.tries,
+                auto_staged,
+                is_retiring,
+                invalid: None,
+            }
         })
         .chain(unreadable)
         .collect())
@@ -404,10 +411,56 @@ pub(super) fn bless_uefi(esp: &Path, volume: &BtrfsVolume) -> Result<Option<Stri
     Ok(Some(trial.id.clone()))
 }
 
+/// Whether a pending auto-staged trial may stand beside an operation on `/`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TrialPolicy {
+    /// Refuse when any trial or `BootNext` option is scheduled.
+    Strict,
+    /// Allow a pending auto-staged trial whose fallback is the running root;
+    /// manual trials, unblessed running trials, and unrelated `BootNext`
+    /// selections are still refused.
+    AllowAutoStaged,
+}
+
+/// Choose the known-good entry that must match the running root.
+fn running_target<'a>(
+    policy: &LoaderPolicy,
+    entries: &'a [BootEntry],
+    firmware_has_next: bool,
+    trial_policy: TrialPolicy,
+) -> Result<&'a BootEntry> {
+    let selected = policy
+        .selected(entries)
+        .context("no known-good CPS boot environment is selected")?;
+    if selected.tries.is_some() {
+        if trial_policy == TrialPolicy::AllowAutoStaged
+            && selected.is_auto_staged_trial()
+            && selected.tries.is_some_and(|tries| tries > 0)
+            && selected.parent.as_deref() == Some(policy.default.as_str())
+            && policy.preferred.as_deref() == Some(selected.id.as_str())
+        {
+            return find_known_good(entries, &policy.default)
+                .context("the auto-staged trial's fallback is unavailable");
+        }
+        bail!(
+            "a trial is pending ({}); boot it, or cancel it with `cps boot discard-trial`, \
+             before making more package changes",
+            selected.id
+        );
+    }
+    ensure!(
+        !firmware_has_next,
+        "a firmware boot is already scheduled; boot the scheduled trial, or cancel it with \
+         `cps boot discard-trial`, before making more package changes"
+    );
+    Ok(selected)
+}
+
 pub(super) fn with_running_environment<T>(
     volume: &BtrfsVolume,
     esp: &Path,
     partuuid: Option<&str>,
+    trial_policy: TrialPolicy,
     action: impl FnOnce(Root, &str, u64) -> Result<T>,
 ) -> Result<T> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
@@ -420,23 +473,17 @@ pub(super) fn with_running_environment<T>(
         invalid,
         firmware,
     } = session.inventory(false)?;
-    if let Some(firmware) = &firmware {
-        firmware.require_no_next().context(
-            "boot the scheduled trial, or cancel it with `cps boot discard-trial`, before \
-             making more package changes",
-        )?;
-    }
     let policy = policy.context(NO_SELECTION)?;
     require_valid(&invalid, &policy.default)?;
-    let selected = policy
-        .selected(&entries)
-        .context("no known-good CPS boot environment is selected")?;
-    ensure!(
-        selected.tries.is_none(),
-        "a trial is pending ({}); boot it, or cancel it with `cps boot discard-trial`, \
-         before making more package changes",
-        selected.id
-    );
+    if let Some(preferred) = &policy.preferred {
+        require_valid(&invalid, preferred)?;
+    }
+    let selected = running_target(
+        &policy,
+        &entries,
+        firmware.as_ref().is_some_and(uefi::Firmware::has_next),
+        trial_policy,
+    )?;
     if let (BootRoot::Partition(expected), BootRoot::Partition(selected)) = (&root, &selected.root)
     {
         ensure!(
@@ -462,6 +509,7 @@ pub(crate) struct PendingTrial {
     pub id: String,
     pub parent: String,
     pub root: Root,
+    pub auto_staged: bool,
 }
 
 /// The trial that the next boot starts in place of the running root, if any.
@@ -482,6 +530,7 @@ pub(super) fn pending_trial(
     } = session.inventory(false)?;
     let Some(trial) = policy
         .as_ref()
+        .filter(|policy| policy.default == running)
         .and_then(|policy| policy.selected(&entries))
         .filter(|entry| entry.tries.is_some_and(|tries| tries > 0))
     else {
@@ -502,9 +551,11 @@ pub(super) fn pending_trial(
         id: trial.id.clone(),
         parent: running,
         root: trial_root,
+        auto_staged: trial.is_auto_staged_trial(),
     }))
 }
 
+#[derive(Clone)]
 pub(crate) struct Activation {
     /// Boot the root by this GPT partition instead of the Btrfs filesystem UUID.
     pub root_partuuid: Option<String>,
@@ -513,6 +564,8 @@ pub(crate) struct Activation {
     pub options: String,
     pub tries: u32,
     pub known_good: bool,
+    /// Mark a trial as auto-staged so subsequent live changes or newer upgrades may replace it.
+    pub auto_staged: bool,
 }
 
 impl Activation {
@@ -623,6 +676,7 @@ pub(super) fn bootstrap_offline(
         id,
         revision,
         parent: None,
+        auto_staged: false,
         cmdline: &cmdline,
         btrfs: record,
         linux_sha256: &files.linux_sha256,
@@ -702,6 +756,7 @@ struct Entry<'a> {
     cmdline: &'a str,
     btrfs: &'a BtrfsRecord,
     parent: Option<&'a str>,
+    auto_staged: bool,
     linux_sha256: &'a str,
     initrd_sha256: Option<&'a str>,
     uki_sha256: Option<&'a str>,
@@ -717,6 +772,7 @@ impl Entry<'_> {
             cmdline,
             btrfs,
             parent,
+            auto_staged,
             linux_sha256,
             initrd_sha256,
             uki_sha256,
@@ -740,6 +796,9 @@ impl Entry<'_> {
         }
         if let Some(parent) = parent {
             entry.push_str(&format!("# cps-parent {parent}\n"));
+        }
+        if *auto_staged {
+            entry.push_str(&format!("{}true\n", policy::AUTO_STAGED_FIELD));
         }
         if let Some(sha256) = uki_sha256 {
             entry.push_str(&format!("{}{sha256}\n", uki::HASH));
@@ -961,6 +1020,7 @@ mod tests {
             name: None,
             revision,
             tries,
+            auto_staged: false,
             description: String::new(),
             title: String::new(),
             root: BootRoot::Btrfs("11111111-1111-4111-8111-111111111111".into()),
@@ -1044,6 +1104,7 @@ mod tests {
                 cmdline: "root=UUID=x rw",
                 btrfs: &record,
                 parent: None,
+                auto_staged: false,
                 linux_sha256: "a",
                 initrd_sha256: None,
                 uki_sha256: None,
@@ -1094,6 +1155,136 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "signature rejected");
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn running_target_allows_only_auto_staged_trials_matching_the_default_fallback()
+    -> anyhow::Result<()> {
+        let base_id = "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-4";
+        let other_id = "cps-11111111-1111-4111-8111-111111111111-3";
+        let trial_id = "cps-0f6a2c1e-3b1d-4c9e-8a55-2d0e4c3b9f10-5";
+        let base = entry(base_id, 4, None, 256);
+        let pinned = LoaderPolicy::pinned(base_id);
+        let with_trial = LoaderPolicy::trial(base_id, trial_id);
+
+        // Known-good default with no BootNext works under both policies.
+        for policy in [
+            super::TrialPolicy::Strict,
+            super::TrialPolicy::AllowAutoStaged,
+        ] {
+            let target =
+                super::running_target(&pinned, std::slice::from_ref(&base), false, policy)?;
+            assert_eq!(target.id, base_id);
+            // An unrelated firmware BootNext always blocks.
+            assert!(
+                super::running_target(&pinned, std::slice::from_ref(&base), true, policy).is_err()
+            );
+        }
+
+        // A manual trial always blocks.
+        let mut manual = entry(trial_id, 5, Some(2), 257);
+        manual.parent = Some(base_id.into());
+        let manual_entries = [entry(base_id, 4, None, 256), manual];
+        for policy in [
+            super::TrialPolicy::Strict,
+            super::TrialPolicy::AllowAutoStaged,
+        ] {
+            assert!(super::running_target(&with_trial, &manual_entries, false, policy).is_err());
+        }
+
+        // An auto-staged trial whose parent is the default blocks under Strict
+        // and yields the known-good default under AllowAutoStaged (both split/UKI
+        // and direct UEFI where firmware_has_next is true).
+        let mut auto = entry(trial_id, 5, Some(2), 257);
+        auto.parent = Some(base_id.into());
+        auto.auto_staged = true;
+        let auto_entries = [entry(base_id, 4, None, 256), auto];
+        assert!(
+            super::running_target(
+                &with_trial,
+                &auto_entries,
+                false,
+                super::TrialPolicy::Strict
+            )
+            .is_err()
+        );
+        for firmware_next in [false, true] {
+            let target = super::running_target(
+                &with_trial,
+                &auto_entries,
+                firmware_next,
+                super::TrialPolicy::AllowAutoStaged,
+            )?;
+            assert_eq!(target.id, base_id);
+        }
+
+        // An auto-staged trial whose parent differs from default is refused.
+        let mut mismatched = entry(trial_id, 5, Some(2), 257);
+        mismatched.parent = Some(other_id.into());
+        mismatched.auto_staged = true;
+        let mismatched_entries = [entry(base_id, 4, None, 256), mismatched];
+        assert!(
+            super::running_target(
+                &with_trial,
+                &mismatched_entries,
+                false,
+                super::TrialPolicy::AllowAutoStaged
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn list_boot_environments_reports_auto_staged_only_for_unblessed_trials() -> anyhow::Result<()>
+    {
+        use std::fs;
+        let esp = tempfile::tempdir()?;
+        let entries_dir = esp.path().join("loader/entries");
+        fs::create_dir_all(&entries_dir)?;
+        let base_id = "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-4";
+        let trial_id = "cps-0f6a2c1e-3b1d-4c9e-8a55-2d0e4c3b9f10-5";
+        let blessed_id = "cps-5713ac62-4310-4ad4-8272-4825bb09a546-3";
+        let render = |id: &str, rev: u64, parent: Option<&str>, auto_staged: bool, subvol: u64| {
+            let rec = record(subvol);
+            Entry {
+                id,
+                revision: rev,
+                cmdline: &format!(
+                    "root=PARTUUID=3f93dbde-d29d-4c3f-9a3b-3d165490c830 rootfstype=btrfs rootflags=subvolid={subvol}"
+                ),
+                btrfs: &rec,
+                parent,
+                auto_staged,
+                linux_sha256: &"a".repeat(64),
+                initrd_sha256: None,
+                uki_sha256: None,
+                kernel_release: None,
+                backup: false,
+            }
+            .render()
+        };
+        fs::write(
+            entries_dir.join(format!("{blessed_id}.conf")),
+            render(blessed_id, 3, Some(base_id), true, 255),
+        )?;
+        fs::write(
+            entries_dir.join(format!("{base_id}.conf")),
+            render(base_id, 4, None, false, 256),
+        )?;
+        fs::write(
+            entries_dir.join(format!("{trial_id}+2.conf")),
+            render(trial_id, 5, Some(base_id), true, 257),
+        )?;
+        LoaderPolicy::trial(base_id, trial_id).write(&esp.path().join("loader/loader.conf"))?;
+        let envs = super::list_boot_environments(esp.path())?;
+        let by_id = |id: &str| envs.iter().find(|e| e.id == id).unwrap();
+        assert!(by_id(trial_id).auto_staged);
+        assert!(by_id(trial_id).is_default);
+        assert_eq!(by_id(trial_id).tries_left, Some(2));
+        assert!(!by_id(base_id).auto_staged);
+        assert!(!by_id(blessed_id).auto_staged);
         Ok(())
     }
 }

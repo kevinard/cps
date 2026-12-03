@@ -76,21 +76,22 @@ why an upgrade held a package back.
 - `status`: `up_to_date`, `updates_available`, `deferred`, or `blocked`.
 - `changes`, `advisories`, `phased_update`: Planned changes, matching profile advisories, and phased rollout cohort details.
 - `held_back` and `blockers`: Newer versions that could not be selected (with freeze reasons) and errors blocking a plan.
-- `deferred_publishers`, `publisher_freshness`, `reboot_required`, `reboot_reason`: Mirror freshness/deferral state and reboot requirement.
+- `deferred_publishers`, `publisher_freshness`, `reboot_required`, `reboot_reason`, `staged_trial`: Mirror freshness/deferral state, reboot requirement, and the matching auto-staged trial ID when the planned upgrade is already staged.
 
 </details>
 
 ## Live-only and unattended upgrades
 
-To apply only updates that can land live on `/` without staging a trial, or to
-download verified payloads ahead of time without touching `/` or locking out
-package commands:
+To apply only updates that can land live on `/` without staging a trial,
+pre-fetch verified payloads ahead of time, or run unattended upgrades that keep
+a replaceable trial ready for zero-delay reboots:
 
 ```sh
 sudo cps upgrade --check --live-only
 sudo cps upgrade --live-only
 sudo cps upgrade --fetch-only
 sudo cps upgrade --unattended
+sudo cps upgrade --unattended --no-stage
 ```
 
 - `--live-only` holds back any package (and anything depending on it) that would
@@ -101,10 +102,23 @@ sudo cps upgrade --unattended
   reboot report `deferred` (exit `0`) rather than `blocked`.
 - `--fetch-only` plans the upgrade and downloads verified payloads into the
   shared repository cache without modifying `/` or creating a trial.
-- `--unattended` combines both: it skips cleanly if a trial or boot switch is
-  already pending, applies live-safe updates immediately, and pre-fetches
-  payloads for any remaining staged upgrade without locking `/`. Enable
-  `cps-upgrade.timer` to run it daily.
+- `--unattended` applies live-safe updates immediately, then auto-stages any
+  remaining reboot-requiring upgrade into a **replaceable auto-staged trial**
+  (pass `--no-stage` to pre-fetch payloads without creating a trial). If a
+  manual trial or non-running boot selection is pending, `--unattended` skips
+  cleanly. If an auto-staged trial is already pending, `--unattended` compares
+  plans against it: an identical plan is a no-op, newer staged updates replace
+  the trial, and new live updates discard the trial, land live on `/`, and
+  re-stage from the updated root. Enable `cps-upgrade.timer` to run it daily.
+
+Unlike manually staged trials, a pending auto-staged trial yields to everyday
+live commands (`install`, `remove`, `freeze`, `upgrade --live-only`, publisher
+edits): CPS prints a notice, discards the stale auto-staged trial, applies the
+live change to `/`, and resets `cps-restage.timer` so `cps-restage.service`
+re-stages from cached catalogs after a 5-minute quiet window. `cps upgrade
+--check` also plans against `/` while an auto-staged trial is pending and
+reports up to date (exit `0`) with `staged_trial` when the planned upgrade
+already matches the pending trial.
 
 ## Remove packages and select publishers
 
@@ -185,9 +199,11 @@ sudo cps install --stage --yes apps/htop
 sudo cps upgrade --stage --dry-run
 ```
 
-While a trial is waiting for reboot, package commands refuse to change `/` so
-roots never diverge. Reboot cleanly to test and bless the trial, or cancel it
-with `sudo cps boot discard-trial`.
+While a manually staged trial is waiting for reboot, package commands refuse to
+change `/` so roots never diverge. Reboot cleanly to test and bless the trial,
+or cancel it with `sudo cps boot discard-trial`. Auto-staged trials created by
+`cps upgrade --unattended` yield automatically to subsequent live changes or
+newer upgrades instead of blocking them.
 
 ### Local changes before the reboot
 

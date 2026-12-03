@@ -366,10 +366,11 @@ fn print_image_status(root: &Path, json: bool) -> Result<()> {
 fn print_system_status(system: &System, json: bool) -> Result<()> {
     let (running, entries) = system.boot_status()?;
     let status = transaction_status(Path::new("/"))?;
-    let next_boot = entries
+    let next_entry = entries
         .iter()
-        .find(|entry| entry.is_default && entry.id != running)
-        .map(|entry| entry.id.clone());
+        .find(|entry| entry.is_default && entry.id != running);
+    let next_boot = next_entry.map(|entry| entry.id.clone());
+    let next_boot_auto_staged = next_entry.is_some_and(|entry| entry.auto_staged);
     let trial = entries
         .iter()
         .any(|entry| entry.id == running && entry.tries_left.is_some());
@@ -383,6 +384,7 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             transaction: &'a crate::apply::TransactionStatus,
             running: &'a str,
             next_boot: Option<String>,
+            next_boot_auto_staged: bool,
             trial: bool,
             publishers: Vec<crate::repo::release::PublisherFreshness>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,6 +398,7 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             transaction: &status,
             running: &running,
             next_boot,
+            next_boot_auto_staged,
             trial,
             publishers,
             publisher_error,
@@ -416,7 +419,11 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
         }
     }
     if let Some(next) = next_boot {
-        println!("Reboot pending into {next}.");
+        if next_boot_auto_staged {
+            println!("Reboot pending into {next} (auto-staged).");
+        } else {
+            println!("Reboot pending into {next}.");
+        }
     } else if trial {
         println!("This system is running as a trial.");
     } else {

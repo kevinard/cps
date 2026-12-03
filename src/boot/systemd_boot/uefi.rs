@@ -166,6 +166,10 @@ impl Firmware {
         Ok(is_trial(entry) && self.armed_boot(Some(entry))? == self.boot_id)
     }
 
+    pub(super) fn has_next(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub(super) fn require_no_next(&self) -> Result<()> {
         ensure!(self.next.is_none(), "a firmware boot is already scheduled");
         Ok(())
@@ -852,6 +856,7 @@ mod tests {
             name: None,
             revision: if trial { 2 } else { 1 },
             tries: trial.then_some(1),
+            auto_staged: false,
             description: if trial {
                 format!("{ARMED}{FIRST_BOOT}\n")
             } else {
@@ -1433,6 +1438,56 @@ mod tests {
         firmware.next = Some(42);
         assert!(firmware.check_next(&entries, false).is_err());
         assert!(firmware.check_next(&entries, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_staged_direct_uefi_trial_becomes_known_good_on_promotion() -> Result<()> {
+        let mut firmware = Firmware {
+            _lock: Held::new(Level::Efivars, tempfile::tempfile()?),
+            device: device(),
+            order: vec![1],
+            next: Some(2),
+            current: Some(1),
+            options: BTreeMap::from([
+                (1, load_option(&device(), BASE)?),
+                (2, load_option(&device(), TRIAL)?),
+            ]),
+            boot_id: FIRST_BOOT.into(),
+        };
+        let mut trial = entry(TRIAL, true);
+        trial.auto_staged = true;
+        let mut entries = [entry(BASE, false), trial];
+        let policy = firmware
+            .inventory(&mut entries)?
+            .context("missing policy")?;
+        assert_eq!(policy.default, BASE);
+        assert_eq!(policy.preferred.as_deref(), Some(TRIAL));
+        assert_eq!(entries[1].tries, Some(1));
+        assert!(entries[1].is_auto_staged_trial());
+
+        // After verification (+0-1.conf) and final rename ({TRIAL}.conf), the
+        // entry body still carries the marker, but tries is cleared so it is a
+        // normal known-good environment.
+        firmware.next = None;
+        firmware.order.insert(0, 2);
+        entries[1].path = PathBuf::from(format!("{TRIAL}+0-1.conf"));
+        let policy = firmware
+            .inventory(&mut entries)?
+            .context("missing policy")?;
+        assert_eq!(policy.default, TRIAL);
+        assert!(policy.preferred.is_none());
+        assert!(entries[1].tries.is_none());
+        assert!(!entries[1].is_auto_staged_trial());
+
+        entries[1].path = PathBuf::from(format!("{TRIAL}.conf"));
+        let policy = firmware
+            .inventory(&mut entries)?
+            .context("missing policy")?;
+        assert_eq!(policy.default, TRIAL);
+        assert!(policy.preferred.is_none());
+        assert!(entries[1].tries.is_none());
+        assert!(!entries[1].is_auto_staged_trial());
         Ok(())
     }
 }

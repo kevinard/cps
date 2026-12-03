@@ -135,7 +135,8 @@ another ID.
 a line feed: `title`, `sort-key cps`, `version REVISION`,
 `# cps-boot-entry-version 1`, then `linux /EFI/cps/ID/vmlinuz.efi` or
 `uki /EFI/cps/ID/uki.efi`, `# cps-parent ID` naming the known-good fallback
-of a trial, and the artifact digests: `# cps-uki-sha256 HEX`, or
+of a trial, `# cps-auto-staged true` on an auto-staged trial (kept in place
+if the entry is later blessed), and the artifact digests: `# cps-uki-sha256 HEX`, or
 `# cps-linux-sha256 HEX` followed, with an initramfs, by
 `initrd /EFI/cps/ID/initramfs.img` and `# cps-initrd-sha256 HEX`. The root's
 Btrfs identity follows as `# cps-btrfs-fsid`, `# cps-btrfs-uuid`,

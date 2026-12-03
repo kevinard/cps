@@ -278,6 +278,9 @@ pub(super) enum BootCommand {
         tries: Option<u32>,
         #[arg(long, requires = "root")]
         known_good: bool,
+        /// Tag the trial as auto-staged so subsequent live changes or newer upgrades may replace it
+        #[arg(long, requires = "root", conflicts_with = "known_good")]
+        auto_staged: bool,
     },
     /// Capture a running CPS Btrfs root as a directory with a read-only root/
     Capture {
@@ -654,6 +657,9 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
                         match environment.tries_left {
                             None => "known-good".to_owned(),
                             Some(0) => "exhausted".to_owned(),
+                            Some(tries) if environment.auto_staged => {
+                                format!("auto-trial ({tries} left)")
+                            }
                             Some(tries) => format!("trial ({tries} left)"),
                         }
                     };
@@ -750,6 +756,7 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
             options,
             tries,
             known_good,
+            auto_staged,
             ..
         } => {
             let (esp, btrfs_volume) = location.resolve()?;
@@ -761,6 +768,7 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
                 options,
                 tries: tries.unwrap_or(if uefi { 1 } else { 2 }),
                 known_good,
+                auto_staged,
             };
             let id = if uefi {
                 activation.activate_btrfs_uefi(&root, &btrfs_volume, &esp)?

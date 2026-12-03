@@ -67,6 +67,7 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
         options: spec.options,
         tries: 1,
         known_good: true,
+        auto_staged: false,
     };
     activation.check()?;
     let volume = fs::canonicalize(spec.volume).context("opening the volume directory")?;

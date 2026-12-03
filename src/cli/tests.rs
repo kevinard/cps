@@ -260,6 +260,9 @@ fn boot_activate_takes_one_artifact_mode() {
     let error = parse(&[&activate[..], &["--uki", "--uefi"]].concat());
     assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
     parse(&[&activate[..], &["--uefi"]].concat()).unwrap();
+    parse(&[&activate[..], &["--auto-staged"]].concat()).unwrap();
+    let error = parse(&[&activate[..], &["--known-good", "--auto-staged"]].concat());
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
 }
 
 #[test]
@@ -297,14 +300,20 @@ fn live_only_options_reject_an_offline_image() {
     parse(&["upgrade", "--fetch-only", "--live-only"]).unwrap();
     parse(&["upgrade", "--fetch-only", "--root", "img"]).unwrap();
     parse(&["upgrade", "--unattended"]).unwrap();
+    parse(&["upgrade", "--unattended", "--no-stage"]).unwrap();
     parse(&[
         "upgrade",
         "--unattended",
+        "--no-stage",
         "--dry-run",
         "--no-refresh",
         "--base-only",
     ])
     .unwrap();
+    assert_eq!(
+        parse(&["upgrade", "--no-stage"]).unwrap_err().kind(),
+        ErrorKind::MissingRequiredArgument
+    );
     for args in [
         ["upgrade", "--root", "img", "--live-only"].as_slice(),
         &["upgrade", "--live-only", "--stage"],

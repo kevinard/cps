@@ -405,6 +405,7 @@ mod tests {
             name: None,
             revision,
             tries,
+            auto_staged: false,
             description: String::new(),
             title: String::new(),
             root: policy::BootRoot::Partition("7adff456-af50-498f-b39a-dcf87cb4a7c1".into()),

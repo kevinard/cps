@@ -28,8 +28,8 @@ cps boot list
 ```
 
 Environments appear newest first, marking the next-boot entry with `*`, showing
-its status (`known-good`, `trial (N left)`, `exhausted`, `retiring`, or
-`invalid`), ID (`cps-IMAGE-REVISION`), root identifier (`ROOT PARTUUID`, or
+its status (`known-good`, `trial (N left)`, `auto-trial (N left)`, `exhausted`,
+`retiring`, or `invalid`), ID (`cps-IMAGE-REVISION`), root identifier (`ROOT PARTUUID`, or
 `ROOT` with `UUID=` / `PARTUUID=` prefixes if any entry boots by filesystem
 UUID), title (`Canopa backup` for live-change backups), and optional user name.
 
@@ -79,8 +79,11 @@ Once boot reaches `boot-complete.target`, `cps-boot-health.service` runs
 or `cps-handover-bless.service` runs `cps boot bless` (after a
 [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)).
 Otherwise the machine automatically returns to its previous known-good root.
-While a trial is pending, system package commands refuse to change `/` until
-you reboot or cancel it with `sudo cps boot discard-trial`.
+While a manually staged trial is pending, system package commands refuse to
+change `/` until you reboot or cancel it with `sudo cps boot discard-trial`.
+Auto-staged trials created by `cps upgrade --unattended` show as `auto-trial`
+in `cps boot list` and `(auto-staged)` in `cps status`, and yield automatically
+to subsequent live changes or newer upgrades.
 
 ## Roll back
 

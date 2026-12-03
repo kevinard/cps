@@ -58,7 +58,8 @@ Examples:
   cps upgrade                              Upgrade the running system
   cps upgrade --live-only                  Apply only updates that do not require a reboot
   cps upgrade --fetch-only                 Download verified upgrade payloads without applying
-  cps upgrade --unattended                 Apply live updates and pre-fetch any staged update
+  cps upgrade --unattended                 Apply live updates and auto-stage any reboot upgrade
+  cps upgrade --unattended --no-stage      Apply live updates and only pre-fetch staged payloads
   cps upgrade --stage                      Stage the upgrade in a trial boot environment
   cps upgrade --root image -y              Upgrade an offline image";
 
@@ -186,12 +187,15 @@ pub(super) enum ChangeCommand {
         /// Plan the upgrade and download verified payloads without applying or staging
         #[arg(long, conflicts_with_all = ["check", "dry_run", "yes", "stage", "unattended"])]
         fetch_only: bool,
-        /// Apply live-safe upgrades and pre-fetch any remaining staged upgrade without creating a trial
+        /// Apply live-safe upgrades and auto-stage any remaining reboot-requiring upgrade
         #[arg(
             long,
             conflicts_with_all = ["root", "check", "stage", "yes", "save_plan", "live_only", "fetch_only"]
         )]
         unattended: bool,
+        /// With --unattended, pre-fetch staged upgrade payloads without creating a trial
+        #[arg(long, requires = "unattended")]
+        no_stage: bool,
     },
     /// Restore damaged managed files
     Repair {
@@ -304,6 +308,7 @@ pub(super) fn run(command: ChangeCommand) -> Result<Exit> {
             live_only,
             fetch_only,
             unattended,
+            no_stage,
         } => {
             options.no_refresh = no_refresh;
             if check {
@@ -317,7 +322,7 @@ pub(super) fn run(command: ChangeCommand) -> Result<Exit> {
                 );
             }
             if unattended {
-                unattended_upgrade(options, force_rollout, base_only)?;
+                unattended_upgrade(options, force_rollout, base_only, no_stage)?;
                 return Ok(Exit::Ok);
             }
             change_with_flags(
@@ -537,7 +542,7 @@ fn change_system(
     let mut added_publisher = None;
     if let Some((url, reference, signatures)) = git {
         let Some(install) =
-            system.prepare_git_install(url, reference, signatures, &mut approve_git)?
+            system.prepare_git_install(&held, url, reference, signatures, &mut approve_git)?
         else {
             return Ok(());
         };
@@ -599,6 +604,16 @@ fn change_system(
         }
         return Ok(());
     }
+    if !options.stage
+        && !flags.fetch_only
+        && change.boot_reason().is_some()
+        && let Some(trial) = system.matching_auto_staged_trial(change.saved_plan())?
+    {
+        println!(
+            "Upgrade is already staged in auto-staged trial {trial}. Reboot when ready to use the new system."
+        );
+        return Ok(());
+    }
     // Recovery and settings changes are described by their plan summary.
     if recovery || change.packages().is_empty() {
         println!("{}", change.summary());
@@ -615,6 +630,17 @@ fn change_system(
         println!("A reboot will be required because {reason}.");
     } else {
         println!("Changes will take effect on the running system.");
+    }
+    if !flags.fetch_only
+        && let Some(trial) = system.pending_auto_staged_trial()?
+    {
+        let verb = if options.dry_run { "would" } else { "will" };
+        let action = if change.boot_reason().is_some() {
+            "replaced"
+        } else {
+            "discarded"
+        };
+        println!("Pending auto-staged trial {trial} {verb} be {action}.");
     }
     if options.dry_run {
         return Ok(());
@@ -676,9 +702,14 @@ fn change_system(
     Ok(())
 }
 
-/// Apply live-safe upgrades immediately, then pre-fetch payloads for any
-/// remaining staged upgrade without creating a trial boot environment.
-fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bool) -> Result<()> {
+/// Apply live-safe upgrades immediately, then auto-stage (or with `--no-stage`,
+/// pre-fetch payloads for) any remaining reboot-requiring upgrade.
+fn unattended_upgrade(
+    options: ChangeOptions,
+    force_rollout: bool,
+    base_only: bool,
+    no_stage: bool,
+) -> Result<()> {
     let system = System::load(&options.target.config)?
         .with_install_recommends(!options.no_recommends)
         .with_force_phased_update(force_rollout)
@@ -687,6 +718,9 @@ fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bo
     let held = system.lock()?;
     if let Some(reason) = system.pending_boot_switch()? {
         println!("Skipping unattended upgrade: {reason}.");
+        if !options.dry_run {
+            system::disarm_restage();
+        }
         return Ok(());
     }
     let refresh = !options.no_refresh;
@@ -695,6 +729,9 @@ fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bo
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
+                if !options.dry_run {
+                    system::disarm_restage();
+                }
                 return Ok(());
             }
             return Err(error);
@@ -723,9 +760,16 @@ fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bo
             println!("{effect}");
         }
         if options.dry_run {
+            if let Some(trial) = system.pending_auto_staged_trial()? {
+                println!("Pending auto-staged trial {trial} would be discarded.");
+            }
             println!("Live changes would take effect on the running system.");
         } else {
-            match system.apply(&held, &live_change) {
+            let live_options = system::ApplyOptions {
+                auto_staged: false,
+                restage_on_discard: false,
+            };
+            match system.apply_with_options(&held, &live_change, live_options) {
                 Ok(None) => println!("Live changes are available now."),
                 Ok(Some(id)) => {
                     println!("Prepared {id}. Reboot when ready to use the new system.");
@@ -734,7 +778,7 @@ fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bo
                 Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                     eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
                     drop(held);
-                    return unattended_upgrade(options, force_rollout, true);
+                    return unattended_upgrade(options, force_rollout, true, no_stage);
                 }
                 Err(error) => return Err(error),
             }
@@ -742,13 +786,16 @@ fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bo
     }
 
     // Re-plan against the cached catalogs (without refreshing again) to
-    // pre-fetch any remaining staged upgrade payloads without locking `/`.
+    // auto-stage (or pre-fetch with --no-stage) any remaining staged upgrade.
     let mut staged_system = system.with_live_only(false);
     let staged_change = match staged_system.plan(Request::Update, false) {
         Ok(change) => change,
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
+                if !options.dry_run {
+                    system::disarm_restage();
+                }
                 return Ok(());
             }
             return Err(error);
@@ -757,41 +804,135 @@ fn unattended_upgrade(options: ChangeOptions, force_rollout: bool, base_only: bo
     if !staged_change.is_empty()
         && let Some(reason) = staged_change.boot_reason()
     {
+        let matching = if had_live && !options.dry_run {
+            None
+        } else {
+            staged_system.matching_auto_staged_trial(staged_change.saved_plan())?
+        };
+        if let Some(trial) = matching {
+            if !options.dry_run {
+                system::disarm_restage();
+            }
+            println!(
+                "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
+            );
+            return Ok(());
+        }
+        if no_stage {
+            if options.dry_run {
+                if !had_live {
+                    print_package_changes(staged_change.packages());
+                }
+                println!(
+                    "Staged upgrade payloads would be fetched without creating a trial (reboot required because {reason})."
+                );
+                return Ok(());
+            }
+            let fetched = match staged_system.fetch(&held, &staged_change) {
+                Ok(count) => count,
+                Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
+                    eprintln!(
+                        "Warning: {error:#}. Pre-fetching staged upgrade with distribution publishers only."
+                    );
+                    staged_system = staged_system.with_base_only(true);
+                    let base_staged = staged_system.plan(Request::Update, false)?;
+                    if base_staged.is_empty() || base_staged.boot_reason().is_none() {
+                        system::disarm_restage();
+                        return Ok(());
+                    }
+                    staged_system.fetch(&held, &base_staged)?
+                }
+                Err(error) => return Err(error),
+            };
+            system::disarm_restage();
+            if fetched == 0 {
+                println!(
+                    "Staged upgrade payloads are already cached (reboot required because {reason}). Run `cps upgrade` when ready to stage."
+                );
+            } else {
+                println!(
+                    "Fetched {fetched} payload(s) for staged upgrade (reboot required because {reason}). Run `cps upgrade` when ready to stage."
+                );
+            }
+            return Ok(());
+        }
         if options.dry_run {
             if !had_live {
                 print_package_changes(staged_change.packages());
             }
+            if let Some(trial) = staged_system.pending_auto_staged_trial()? {
+                println!("Pending auto-staged trial {trial} would be replaced.");
+            }
             println!(
-                "Staged upgrade payloads would be fetched without creating a trial (reboot required because {reason})."
+                "Upgrade would be auto-staged in a trial boot environment (reboot required because {reason})."
             );
             return Ok(());
         }
-        let fetched = match staged_system.fetch(&held, &staged_change) {
-            Ok(count) => count,
+        if !had_live {
+            if staged_change.packages().is_empty() {
+                println!("{}", staged_change.summary());
+            } else {
+                print_package_changes(staged_change.packages());
+            }
+            for effect in staged_change.service_effects() {
+                println!("{effect}");
+            }
+        }
+        let stage_options = system::ApplyOptions {
+            auto_staged: true,
+            restage_on_discard: false,
+        };
+        let staged = match staged_system.apply_with_options(&held, &staged_change, stage_options) {
+            Ok(id) => (id, reason.to_owned()),
             Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                 eprintln!(
-                    "Warning: {error:#}. Pre-fetching staged upgrade with distribution publishers only."
+                    "Warning: {error:#}. Auto-staging upgrade with distribution publishers only."
                 );
                 staged_system = staged_system.with_base_only(true);
                 let base_staged = staged_system.plan(Request::Update, false)?;
-                if base_staged.is_empty() || base_staged.boot_reason().is_none() {
+                let Some(base_reason) = base_staged.boot_reason().map(str::to_owned) else {
+                    system::disarm_restage();
+                    return Ok(());
+                };
+                if base_staged.is_empty() {
+                    system::disarm_restage();
                     return Ok(());
                 }
-                staged_system.fetch(&held, &base_staged)?
+                if let Some(trial) =
+                    staged_system.matching_auto_staged_trial(base_staged.saved_plan())?
+                {
+                    system::disarm_restage();
+                    println!(
+                        "Auto-staged trial {trial} is already up to date. Reboot when ready to use the new system."
+                    );
+                    return Ok(());
+                }
+                (
+                    staged_system.apply_with_options(&held, &base_staged, stage_options)?,
+                    base_reason,
+                )
             }
             Err(error) => return Err(error),
         };
-        if fetched == 0 {
-            println!(
-                "Staged upgrade payloads are already cached (reboot required because {reason}). Run `cps upgrade` when ready to stage."
-            );
-        } else {
-            println!(
-                "Fetched {fetched} payload(s) for staged upgrade (reboot required because {reason}). Run `cps upgrade` when ready to stage."
-            );
+        match staged {
+            (Some(id), reason) => println!(
+                "Auto-staged {id} (reboot required because {reason}). Reboot when ready to use the new system."
+            ),
+            (None, _) => println!("Changes are available now."),
         }
-    } else if !had_live {
-        println!("Nothing to do.");
+    } else {
+        if !options.dry_run {
+            if !had_live && staged_change.saved_plan().deferred_publishers().is_empty() {
+                let _ = staged_system.discard_pending_auto_staged(
+                    &held,
+                    "because the running system is up to date",
+                )?;
+            }
+            system::disarm_restage();
+        }
+        if !had_live {
+            println!("Nothing to do.");
+        }
     }
     Ok(())
 }
@@ -811,7 +952,9 @@ fn check_system_updates(
         serde_json::to_writer_pretty(&mut out, &report)?;
         writeln!(out)?;
     } else {
-        if report.status == UpdateStatus::UpToDate {
+        if let Some(trial) = &report.staged_trial {
+            println!("Upgrade is already staged in auto-staged trial {trial}.");
+        } else if report.status == UpdateStatus::UpToDate {
             println!("Up to date.");
         }
         if !report.deferred_publishers.is_empty() {

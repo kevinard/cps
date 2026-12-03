@@ -57,6 +57,10 @@ fn activate_as(
         !backup || activation.known_good,
         "a backup is a known-good Btrfs environment"
     );
+    ensure!(
+        !activation.auto_staged || (!activation.known_good && !backup),
+        "only a trial boot environment can be auto-staged"
+    );
     let sign_uki = mode != BootMode::Split;
     let direct = mode == BootMode::Uefi;
     let boot_root = volume.boot_root(activation.root_partuuid.as_deref())?;
@@ -168,6 +172,7 @@ fn activate_as(
         id: &id,
         revision: boot_revision,
         parent: fallback.as_deref(),
+        auto_staged: activation.auto_staged,
         cmdline: &artifacts.cmdline,
         btrfs: &btrfs,
         linux_sha256: &artifacts.files.linux_sha256,

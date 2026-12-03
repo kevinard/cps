@@ -53,7 +53,10 @@
 \&Plan the upgrade and download verified payloads without applying or staging
 .TP
 .B \&\-\-unattended
-\&Apply live\-safe upgrades and pre\-fetch any remaining staged upgrade without creating a trial
+\&Apply live\-safe upgrades and auto\-stage any remaining reboot\-requiring upgrade
+.TP
+.B \&\-\-no\-stage
+\&With \-\-unattended, pre\-fetch staged upgrade payloads without creating a trial
 .TP
 .B \&\-h, \-\-help
 \&Print help
@@ -72,7 +75,10 @@
 \&Download verified upgrade payloads without applying
 .TP
 .B \&cps upgrade \-\-unattended
-\&Apply live updates and pre\-fetch any staged update
+\&Apply live updates and auto\-stage any reboot upgrade
+.TP
+.B \&cps upgrade \-\-unattended \-\-no\-stage
+\&Apply live updates and only pre\-fetch staged payloads
 .TP
 .B \&cps upgrade \-\-stage
 \&Stage the upgrade in a trial boot environment
