@@ -1013,7 +1013,16 @@ reject() {
 $bb chown 0:0 /volume/@environments
 $bb chmod 0755 /volume/@environments
 # The host built the base root without privileges; root adopts it once.
+# A set-user-ID file the creator placed outside any package stays unprivileged.
+$bb touch /volume/@/planted
+$bb chown "$($bb stat -c %u:%g /volume/@/usr)" /volume/@/planted
+$bb chmod 4755 /volume/@/planted
 cps image adopt --root /volume/@
+if [ "$($bb stat -c %u:%a /volume/@/planted)" != 0:755 ]; then
+    echo 'CPS_VM_RESCUE: adoption kept an unmanaged set-user-ID bit'
+    exit 1
+fi
+$bb rm /volume/@/planted
 cps boot list --esp /efi
 if [ "$mode" = rollback ]; then
     # Pin the base, so the trial is selected with `preferred`.

@@ -431,6 +431,18 @@ fn replacing_a_directory_refuses_to_discard_unmanaged_or_local_content() -> Resu
         fs::read_to_string(f.root.join("etc/keep/vendor.txt"))?,
         "vendor"
     );
+    // A locally edited file that leaves with the old tree comes back on
+    // abort once the transition has finished, though no payload holds it.
+    fs::write(f.root.join("etc/keep/vendor.txt"), "local vendor edit")?;
+    let update = plan(&f.root, Request::Update)?;
+    let saved = f.dir.path().join("update.json");
+    interrupt_apply_at(&f.root, &saved, &update, "etc/keep")?;
+    assert_eq!(fs::read_to_string(f.root.join("etc/keep"))?, "single file");
+    assert_eq!(abort_transaction(&f.root, false)?, Some(1));
+    assert_eq!(
+        fs::read_to_string(f.root.join("etc/keep/vendor.txt"))?,
+        "local vendor edit"
+    );
     let update = plan(&f.root, Request::Update)?;
     assert_eq!(apply(&f.root, &update)?, 2);
     assert_eq!(fs::read_to_string(f.root.join("etc/keep"))?, "single file");
@@ -444,6 +456,69 @@ fn replacing_a_directory_refuses_to_discard_unmanaged_or_local_content() -> Resu
         findings.iter().all(|finding| !finding.is_error),
         "{findings:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn abort_restores_local_edits_that_an_interrupted_transition_displaced() -> Result<()> {
+    let f = Fixture::new()?;
+    f.package(
+        "app/keep",
+        "1.0.0-0",
+        f.file("etc/keep/vendor.txt", "vendor", "0644", "")?,
+    )?;
+    f.create()?;
+    install_all(&f.root, &["app/keep"])?;
+    fs::remove_dir_all(f.proto.join("etc"))?;
+    f.package(
+        "app/keep",
+        "2.0.0-0",
+        f.file("etc/keep", "single file", "0644", "")?,
+    )?;
+    fs::write(f.root.join("etc/keep/vendor.txt"), "local vendor edit")?;
+    // Each step leaves the old object only under a staging name.
+    let steps = [
+        ("exchanged", false),
+        ("displaced", true),
+        ("published", true),
+    ];
+    for (step, fallback) in steps {
+        let update = plan(&f.root, Request::Update)?;
+        interrupt_step(&f, &update, step, fallback, false)?;
+        assert_eq!(abort_transaction(&f.root, false)?, Some(1), "{step}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("etc/keep/vendor.txt"))?,
+            "local vendor edit",
+            "{step}"
+        );
+    }
+
+    // The same holds for a file that a directory replaces.
+    let f = Fixture::new()?;
+    f.package(
+        "app/keep",
+        "1.0.0-0",
+        f.file("etc/keep", "single file", "0644", "")?,
+    )?;
+    f.create()?;
+    install_all(&f.root, &["app/keep"])?;
+    fs::remove_file(f.proto.join("etc/keep"))?;
+    f.package(
+        "app/keep",
+        "2.0.0-0",
+        f.file("etc/keep/vendor.txt", "vendor", "0644", "")?,
+    )?;
+    fs::write(f.root.join("etc/keep"), "local file edit")?;
+    for (step, fallback) in steps {
+        let update = plan(&f.root, Request::Update)?;
+        interrupt_step(&f, &update, step, fallback, false)?;
+        assert_eq!(abort_transaction(&f.root, false)?, Some(1), "{step}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("etc/keep"))?,
+            "local file edit",
+            "{step}"
+        );
+    }
     Ok(())
 }
 
@@ -637,6 +712,18 @@ fn abort_restores_replaced_contents_without_the_repository() -> Result<()> {
         fs::read_to_string(f.root.join(CONFIG))?,
         "administrator edit"
     );
+    // So does one that the interruption left under a staging name, before
+    // the transaction kept it under its digest.
+    let stage = f.root.join("usr/lib/sysimage/cps/stage");
+    for name in [crate::image::root::WRITING, crate::image::root::RETIRED] {
+        interrupt_apply_at(&f.root, &saved, &revert, CONFIG)?;
+        fs::rename(stage.join(digest(b"administrator edit")), stage.join(name))?;
+        assert_eq!(abort_transaction(&f.root, false)?, Some(1), "{name}");
+        assert_eq!(
+            fs::read_to_string(f.root.join(CONFIG))?,
+            "administrator edit"
+        );
+    }
     Ok(())
 }
 

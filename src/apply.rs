@@ -871,6 +871,7 @@ fn resume_pending(
         image.update_pending(&pending.progress)?;
     }
     let stage = image.stage()?;
+    keep_interrupted_replacement(&stage, &pending.recorded_plan()?.writes)?;
     let transaction = Transaction {
         base: state,
         next: &next,
@@ -953,6 +954,8 @@ fn abort_pending(
         .context("rebuilding the pending state from the committed revision")?;
     let inverse = plan.inverse(base, &next)?;
     let stage = image.stage()?;
+    keep_interrupted_replacement(&stage, &plan.writes)?;
+    keep_displaced_by(&stage, &plan.writes)?;
     let mut payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
     if fetch && !payloads.missing.is_empty() {
         fetch_abort_payloads(&image.root, &payloads.missing)?;
@@ -1101,6 +1104,129 @@ struct MissingPayload<'a> {
     node: &'a Node,
     /// The committed package that declares these contents, if any.
     owner: Option<(&'a Publisher, String)>,
+}
+
+/// The staging entries of the transition at `path`: where its new object is
+/// built, which holds the old object once exchanged, and where the fallback
+/// without RENAME_EXCHANGE moves the old object.
+fn transition_names(path: &str) -> [String; 2] {
+    let id = &crate::model::digest(path.as_bytes())[..32];
+    [format!("swap-{id}"), format!("old-{id}")]
+}
+
+/// How [`keep_displaced`] keeps a displaced file under its digest.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// Move it, once the transition is complete and the object goes anyway.
+    Move,
+    /// Copy it, leaving the object intact for an unfinished transition,
+    /// which can still publish it.
+    Copy,
+}
+
+/// If the staging entry `name` holds the object that the transition `write`
+/// displaced, keep the files it holds staged under their digests, so an
+/// abort restores them without a repository, even local edits. Returns
+/// whether it held that object.
+fn keep_displaced(
+    stage: &Root,
+    write: &Write,
+    children: &[&Write],
+    name: &str,
+    how: Keep,
+) -> Result<bool> {
+    let Some(before) = &write.before else {
+        return Ok(false);
+    };
+    if stage.inspect(name)?.as_ref() != Some(before) {
+        return Ok(false);
+    }
+    match before {
+        Node::File { .. } => keep_file(stage, name, before, stage, how)?,
+        Node::Dir { .. } => {
+            let tree = stage.subdir(name)?;
+            for child in children {
+                let relative = &child.path[write.path.len() + 1..];
+                if let Some(node @ Node::File { .. }) = &child.before
+                    && tree.inspect(relative)?.as_ref() == Some(node)
+                {
+                    keep_file(&tree, relative, node, stage, how)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Keep the file `node` at `path` beneath `from` as the staging entry named
+/// by its digest.
+fn keep_file(from: &Root, path: &str, node: &Node, stage: &Root, how: Keep) -> Result<()> {
+    let Node::File { sha256, size, .. } = node else {
+        unreachable!("only files are kept");
+    };
+    match how {
+        Keep::Move => from.keep_in(path, stage, sha256),
+        Keep::Copy if stage.exists(sha256)? => Ok(()),
+        Keep::Copy => {
+            let dir = Root::fd_path(stage.as_file());
+            let source = from.file(path)?;
+            let mut file = NamedTempFile::new_in(&dir)?;
+            // A reflink shares the displaced file's blocks, so keeping a
+            // large tree on Btrfs takes no space. Either copy is checked.
+            if rustix::fs::ioctl_ficlone(file.as_file(), &source).is_ok() {
+                ensure!(
+                    file.as_file().metadata()?.len() == *size
+                        && digest_reader(file.as_file_mut())? == *sha256,
+                    "the displaced contents of {path} changed"
+                );
+            } else {
+                copy_payload(&source, node, file.as_file_mut())
+                    .with_context(|| format!("keeping the displaced contents of {path}"))?;
+            }
+            file.as_file().sync_all()?;
+            file.persist_noclobber(dir.join(sha256))?;
+            Ok(())
+        }
+    }
+}
+
+/// Keep the files of objects that interrupted transitions displaced, which
+/// sit under the transitions' staging names until they finish.
+fn keep_displaced_by(stage: &Root, writes: &[Write]) -> Result<()> {
+    let mut kept = false;
+    for write in writes.iter().filter(|write| write.transition().is_some()) {
+        let children: Vec<&Write> = writes
+            .iter()
+            .filter(|child| child.beneath(&write.path))
+            .collect();
+        for name in transition_names(&write.path) {
+            kept |= keep_displaced(stage, write, &children, &name, Keep::Copy)?;
+        }
+    }
+    if kept {
+        stage.as_file().sync_all()?;
+    }
+    Ok(())
+}
+
+/// Keep a file that an interrupted write left under a staging name under
+/// its digest instead, if it holds contents that a write of `writes`
+/// replaced. Between exchanging a path and keeping what it replaced, the
+/// only copy of a replaced local edit is there, and the next write would
+/// reuse the name. Anything else there, such as a partly built new object,
+/// is left for that write to replace. Recovery runs this before any write.
+fn keep_interrupted_replacement(stage: &Root, writes: &[Write]) -> Result<()> {
+    for name in [root::WRITING, root::RETIRED] {
+        if let Some(Node::File { sha256, .. }) = stage.inspect(name)?
+            && writes.iter().any(|write| {
+                matches!(&write.before, Some(Node::File { sha256: replaced, .. }) if *replaced == sha256)
+            })
+        {
+            stage.keep_staged(name, Some(&sha256))?;
+        }
+    }
+    Ok(())
 }
 
 struct AbortPayloads<'a> {
@@ -1882,7 +2008,8 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
     /// - The path is in its old state: anything under the staging names is
     ///   an incomplete replacement, which is rebuilt.
     /// - The path is in its new state: the staging names hold the old
-    ///   object, which is removed.
+    ///   object. The files in it are kept under their digests until the
+    ///   transaction commits, and the rest is removed.
     /// - The path is absent after the fallback for filesystems without
     ///   RENAME_EXCHANGE moved the old object aside: whichever object the
     ///   write wants is renamed into place.
@@ -1890,8 +2017,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
         let (root, stage) = (self.root, self.stage);
         let path = write.path.as_str();
         let into_directory = write.transition() == Some(true);
-        let id = &crate::model::digest(path.as_bytes())[..32];
-        let (swap, old) = (format!("swap-{id}"), format!("old-{id}"));
+        let [swap, old] = transition_names(path);
         let observed = root.inspect(path)?;
         let mut changed = true;
         if observed == write.after {
@@ -1924,7 +2050,8 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             anyhow::bail!("unexpected state at {path}; pending transaction retained");
         }
         for name in [&swap, &old] {
-            if stage.remove_staged(name)? {
+            let kept = keep_displaced(stage, write, &children, name, Keep::Move)?;
+            if stage.remove_staged(name)? || kept {
                 self.syncs.mark_staging();
             }
         }

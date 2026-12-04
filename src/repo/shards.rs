@@ -105,8 +105,19 @@ fn is_zero(value: &u64) -> bool {
 
 impl Root {
     pub(super) fn decode(payload: &[u8]) -> Result<Self> {
+        // The format is read on its own first, so a catalog in a later
+        // format is reported as one, not as a field this CPS does not know.
+        #[derive(Deserialize)]
+        struct Format {
+            format: u32,
+        }
+        let Format { format } = serde_json::from_slice(payload).context("invalid catalog root")?;
+        ensure!(
+            format <= ROOT_FORMAT,
+            "catalog format {format} requires a newer cps; this cps reads format {ROOT_FORMAT}"
+        );
+        ensure!(format == ROOT_FORMAT, "unsupported catalog format {format}");
         let root: Self = serde_json::from_slice(payload).context("invalid catalog root")?;
-        ensure!(root.format == ROOT_FORMAT, "unsupported catalog format");
         // One signed byte string must mean one thing: duplicate keys, other
         // spellings, and reordered maps are rejected, not reinterpreted.
         ensure!(
@@ -403,6 +414,17 @@ mod tests {
         std::fs::write(second.path().join(SHARD_OBJECTS).join(&hash), b"{}")?;
         assert!(read_shard(second.path(), &hash).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn later_catalog_formats_ask_for_a_newer_cps() {
+        let error = Root::decode(br#"{"format":2,"publisher":"canopa","added":true}"#).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("catalog format 2 requires a newer cps"),
+            "{error:#}"
+        );
     }
 
     #[test]

@@ -1017,7 +1017,7 @@ fn initialize_cache(
     let origin = format!(
         "{CACHE_FORMAT}{}\n{publisher}\n{}\n",
         digest(anchor),
-        hex::encode(key)
+        crate::repo::trust_root_genesis(key)?
     );
     let published = path_present(&repo.join("current"))?;
     if !path_present(&state)? {
@@ -1511,8 +1511,11 @@ pub(in crate::repo) fn fetch_source_archives(
     })
 }
 
+/// Require the cache to belong to `publisher` and the trust root history of
+/// `key`. The cache records the history's genesis, not the pin itself, so it
+/// stays usable as the pin advances through trust root rotations.
 fn check_cache_origin(directory: &Root, publisher: &str, key: &[u8]) -> Result<()> {
-    let identity = format!("\n{publisher}\n{}\n", hex::encode(key));
+    let identity = format!("\n{publisher}\n{}\n", crate::repo::trust_root_genesis(key)?);
     let origin = String::from_utf8(read_limited(
         directory.file("origin")?,
         (CACHE_FORMAT.len() + 64 + identity.len()) as u64,

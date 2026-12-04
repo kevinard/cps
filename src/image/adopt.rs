@@ -11,6 +11,12 @@
 //! root, creates the accounts the packages name, gives each package path the
 //! owner its manifest names, and records root as the image's owner.
 //!
+//! Handing a file to root clears its set-ID bits and file capabilities, and
+//! only package paths whose manifests declare them get them back. A file the
+//! creator placed outside any package never becomes privileged. Each directory
+//! is handed over before its entries are read, so the creator cannot swap an
+//! entry while root works on it.
+//!
 //! The ownership changes cannot be one atomic step. The image records its
 //! new owner only once every file has it, so an interrupted adoption leaves
 //! the image the creator's, and running the command again finishes it.
@@ -19,16 +25,13 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
-    os::unix::fs::MetadataExt,
+    os::fd::AsRawFd,
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{
-        AtFlags, FileType, Mode, OFlags, Stat, XattrFlags, chmodat, chownat, fstat, lgetxattr,
-        lsetxattr, openat, statat,
-    },
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, chownat, fchmod, fchown, fstat, openat, statat},
     io::Errno,
     process::{Gid, Uid, geteuid},
 };
@@ -39,8 +42,6 @@ use super::{
     root::{Root, settle},
 };
 use crate::model::Node;
-
-const CAPABILITY: &str = "security.capability";
 
 /// Adopt the image at `path` for root. Returns the UID it belonged to.
 pub(crate) fn adopt_image(path: &Path) -> Result<u32> {
@@ -65,11 +66,11 @@ pub(crate) fn adopt_image(path: &Path) -> Result<u32> {
     let records = image.file_records(None)?;
 
     // Every step below can run again: an owner that is already root's or
-    // already the one a manifest names is left as it is.
-    let device = image.root.as_file().metadata()?.dev();
-    hand_over_tree(image.root.as_file(), creator, device)?;
+    // already the one a manifest names is left as it is, except on files
+    // with set-ID bits or capabilities, which are taken back and checked again.
     let info = fstat(image.root.as_file())?;
     hand_over_entry(image.root.as_file(), None, &info, creator)?;
+    hand_over_tree(image.root.as_file(), creator, info.st_dev)?;
 
     let mut adopted = state.clone();
     adopted.settings.uid = 0;
@@ -121,8 +122,8 @@ pub(crate) fn adopt_image(path: &Path) -> Result<u32> {
 }
 
 /// Hand every entry below `directory` on the image's filesystem that the
-/// creator owns to root. Mount points and nested subvolumes are other
-/// filesystems and stay as they are.
+/// creator owns to root. `directory` itself is already root's. Mount points
+/// and nested subvolumes are other filesystems and stay as they are.
 fn hand_over_tree(directory: &File, creator: (u32, u32), device: u64) -> Result<()> {
     for entry in fs::read_dir(Root::fd_path(directory))? {
         let name = entry?.file_name();
@@ -134,23 +135,32 @@ fn hand_over_tree(directory: &File, creator: (u32, u32), device: u64) -> Result<
         if info.st_dev != device {
             continue;
         }
-        if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
-            let child: File = openat(
-                directory,
-                &name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?
-            .into();
-            hand_over_tree(&child, creator, device)?;
+        if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
+            hand_over_entry(directory, Some(&name), &info, creator)?;
+            continue;
         }
-        hand_over_entry(directory, Some(&name), &info, creator)?;
+        let child: File = openat(
+            directory,
+            &name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        // The directory that was opened, which is the one handed over.
+        let info = fstat(&child)?;
+        if info.st_dev != device {
+            continue;
+        }
+        hand_over_entry(&child, None, &info, creator)?;
+        hand_over_tree(&child, creator, device)?;
     }
     Ok(())
 }
 
-/// Give one entry root's IDs in place of the creator's. Changing a file's
-/// owner clears its set-ID bits and file capabilities, so they are restored.
+/// Give one entry root's IDs in place of the creator's. The kernel clears
+/// a file's set-ID bits and file capabilities as its owner changes, and they
+/// stay cleared: [`set_owner`] restores them on package paths that declare
+/// them.
 fn hand_over_entry(
     directory: &File,
     name: Option<&OsStr>,
@@ -163,13 +173,6 @@ fn hand_over_entry(
         return Ok(());
     }
     let name = name.unwrap_or(OsStr::new("."));
-    let regular = FileType::from_raw_mode(info.st_mode) == FileType::RegularFile;
-    let path = Root::fd_path(directory).join(name);
-    let capability = if regular {
-        read_capability(&path)?
-    } else {
-        None
-    };
     chownat(
         directory,
         name,
@@ -178,43 +181,48 @@ fn hand_over_entry(
         AtFlags::SYMLINK_NOFOLLOW,
     )
     .with_context(|| format!("changing the owner of {name:?}"))?;
-    if regular && info.st_mode & 0o6000 != 0 {
-        chmodat(
-            directory,
-            name,
-            Mode::from_raw_mode(info.st_mode & 0o7777),
-            AtFlags::empty(),
-        )?;
-    }
-    if let Some(value) = capability {
-        lsetxattr(&path, CAPABILITY, &value, XattrFlags::empty())?;
-    }
     Ok(())
 }
 
-fn read_capability(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut value = vec![0; 64];
-    match lgetxattr(path, CAPABILITY, &mut value[..]) {
-        Ok(size) => {
-            value.truncate(size);
-            Ok(Some(value))
-        }
-        Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Give a package path the owner, group and mode its manifest names, and
-/// the file capabilities it declares.
+/// the set-ID bits and file capabilities it declares. Those privileges go
+/// only to a file that nobody else can change and that holds the package's
+/// contents, since the final check runs after this.
 fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
     match node {
         Node::File {
+            sha256,
+            mode,
             owner,
             group,
             capabilities,
             ..
-        } if owner != ROOT || group != ROOT || capabilities.is_some() => {
-            root.set_file_metadata(&root.file(path)?, node)
+        } if owner != ROOT || group != ROOT || mode & 0o6000 != 0 || capabilities.is_some() => {
+            let mut file = root.file(path)?;
+            if mode & 0o6000 != 0 || capabilities.is_some() {
+                // An adoption that runs again finds the owner it gave the
+                // file the first time.
+                let (uid, _) = root.accounts().ids(owner, group)?;
+                let current = fstat(&file)?.st_uid;
+                ensure!(
+                    current == 0 || current == uid,
+                    "/{path} belongs to neither root nor {owner}"
+                );
+                fchown(&file, Some(Uid::ROOT), None)?;
+                fchmod(&file, Mode::from_raw_mode(0o600))?;
+                require_no_writers(&file).with_context(|| format!("checking /{path}"))?;
+                ensure!(
+                    crate::model::digest_reader(&mut file)? == *sha256,
+                    "/{path} does not hold its package's contents"
+                );
+                // An access ACL that the creator set would apply again once
+                // the file has its mode.
+                ensure!(
+                    !Root::has_xattrs(&file, capabilities.is_some())?,
+                    "/{path} has unexpected extended attributes"
+                );
+            }
+            root.set_file_metadata(&file, node)
         }
         Node::Dir { owner, group, .. } if owner != ROOT || group != ROOT => {
             let directory = root.dir(path)?;
@@ -225,5 +233,51 @@ fn set_owner(root: &Root, path: &str, node: &Node) -> Result<()> {
             root.set_link_owner(path, uid, gid)
         }
         _ => Ok(()),
+    }
+}
+
+/// Fail if any process holds `file` open for writing. A descriptor that the
+/// creator opened before the handover stays writable after root takes the
+/// file, and the kernel refuses a read lease while such a descriptor exists.
+fn require_no_writers(file: &File) -> Result<()> {
+    // SAFETY: F_SETLEASE takes an integer argument and accesses no memory.
+    let lease =
+        |kind: libc::c_int| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, kind) };
+    if lease(libc::F_RDLCK) == -1 {
+        let error = std::io::Error::last_os_error();
+        ensure!(
+            error.raw_os_error() != Some(libc::EAGAIN),
+            "a process has it open for writing"
+        );
+        return Err(error).context("taking a read lease");
+    }
+    if lease(libc::F_UNLCK) == -1 {
+        return Err(std::io::Error::last_os_error()).context("releasing a read lease");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_writers_are_detected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file");
+        let writer = File::create(&path)?;
+        let reader = File::open(&path)?;
+        let error = require_no_writers(&reader).unwrap_err();
+        assert!(error.to_string().contains("open for writing"), "{error:#}");
+        drop(writer);
+        // A child that another test forks meanwhile holds a copy of the
+        // writer until it executes its program.
+        for _ in 0..100 {
+            if require_no_writers(&reader).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        require_no_writers(&reader)
     }
 }

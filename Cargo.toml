@@ -3,7 +3,7 @@ name = "cps"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Canopa Package System prototype"
+description = "Canopa Package System"
 license = "MIT"
 
 [profile.dev.package.sha2]

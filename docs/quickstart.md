@@ -63,16 +63,17 @@ If a live update stops partway through (for example after a power cut or a
 failing service), finish it with `sudo cps resume` or revert cleanly with
 `sudo cps abort`.
 
-To roll back a completed update, list your registered boot environments and
-switch back to the previous known-good root:
+To roll back a completed live update, boot the `Canopa backup` environment
+that CPS saved before it:
 
 ```sh
 cps boot list
-sudo cps boot rollback
+sudo cps boot activate BACKUP_ID
 ```
 
-You can also pick a specific environment with `sudo cps boot activate` or cancel
-a pending trial with `sudo cps boot discard-trial`.
+To roll back a staged update, such as a kernel upgrade, return to the
+environment it replaced with `sudo cps boot rollback`. Cancel a pending trial
+with `sudo cps boot discard-trial`.
 
 ## Where to go next
 
