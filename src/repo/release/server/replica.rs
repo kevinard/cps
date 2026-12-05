@@ -21,7 +21,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use rustix::fs::{FlockOperation, RenameFlags, flock, renameat_with};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,7 @@ use super::{
 use crate::{
     model::digest_reader,
     repo::{lock_file, read_limited},
-    transport::{TransferBudget, TransferLimits, https_client},
+    transport::{self, TransferBudget, TransferLimits, https_client},
 };
 
 const DOWNLOADS: usize = 8;
@@ -85,7 +85,7 @@ impl Source {
         let result = match self {
             Self::Local(path) => read_optional(&path.join(name), limit),
             Self::Remote(client, base, budget) => {
-                get_metered(client, base.join(name)?, limit, budget).await
+                Ok(transport::get_bytes(client, base.join(name)?, limit, Some(budget)).await?)
             }
         };
         result.with_context(|| format!("reading {name} from {}", self.describe()))
@@ -116,21 +116,10 @@ impl Source {
                 }
             }
             Self::Remote(client, base, budget) => {
-                let response =
-                    tokio::time::timeout(budget.remaining()?, client.get(base.join(name)?).send())
-                        .await
-                        .map_err(|_| past_deadline(budget))??;
-                ensure!(
-                    response.status() == StatusCode::OK,
-                    "HTTP status {} for {name}",
-                    response.status()
-                );
-                let mut meter = budget.meter();
-                let mut chunks = response.bytes_stream();
-                while let Some(chunk) = chunks.try_next().await? {
-                    meter.record(chunk.len())?;
-                    write(&chunk)?;
-                }
+                let response = transport::get_ok(client, base.join(name)?, Some(budget))
+                    .await
+                    .with_context(|| format!("fetching {name}"))?;
+                transport::stream_body(response, Some(budget), None, write).await?;
             }
         }
         ensure!(
@@ -140,44 +129,6 @@ impl Source {
         file.sync_all()?;
         Ok(())
     }
-}
-
-/// The error for a request that outlived the transfer deadline.
-fn past_deadline(budget: &TransferBudget) -> anyhow::Error {
-    match budget.remaining() {
-        Err(error) => error.into(),
-        Ok(_) => anyhow::anyhow!("the replica transfer exceeded its deadline"),
-    }
-}
-
-/// A small remote file within the transfer budget, or `None` when the
-/// source does not have it.
-async fn get_metered(
-    client: &Client,
-    url: Url,
-    limit: u64,
-    budget: &TransferBudget,
-) -> Result<Option<Vec<u8>>> {
-    let response = tokio::time::timeout(budget.remaining()?, client.get(url).send())
-        .await
-        .map_err(|_| past_deadline(budget))??;
-    match response.status() {
-        StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
-        StatusCode::OK => {}
-        status => anyhow::bail!("HTTP status {status}"),
-    }
-    let mut meter = budget.meter();
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.try_next().await? {
-        meter.record(chunk.len())?;
-        ensure!(
-            body.len() + chunk.len() <= limit as usize,
-            "the file exceeds the {limit}-byte limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Some(body))
 }
 
 /// A small local file, or `None` when it does not exist.

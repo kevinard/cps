@@ -1,10 +1,13 @@
 use std::{
     ffi::OsStr,
+    fmt, io,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, ClientBuilder, redirect::Policy};
+use futures_util::TryStreamExt;
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, redirect::Policy};
+use url::Url;
 
 const DEADLINE_VARIABLE: &str = "CPS_TRANSFER_DEADLINE_SECONDS";
 const MIN_RATE_VARIABLE: &str = "CPS_TRANSFER_MIN_BYTES_PER_SECOND";
@@ -177,6 +180,152 @@ impl RateMeter {
     }
 }
 
+/// Failure while sending an HTTPS request or streaming its response body.
+#[derive(Debug)]
+pub(crate) enum TransferError {
+    /// The operation deadline expired or throughput fell below the floor.
+    Limit(io::Error),
+    /// The HTTP client failed while connecting, sending, or reading the body.
+    Http(reqwest::Error),
+    /// The server returned an unexpected HTTP status.
+    Status(StatusCode),
+    /// The response body exceeded the caller's byte cap.
+    TooLarge(u64),
+}
+
+impl fmt::Display for TransferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Limit(err) => err.fmt(f),
+            Self::Http(err) => err.fmt(f),
+            Self::Status(status) => write!(f, "HTTP status {status}"),
+            Self::TooLarge(limit) => write!(f, "the file exceeds the {limit}-byte limit"),
+        }
+    }
+}
+
+impl std::error::Error for TransferError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Limit(err) => Some(err),
+            Self::Http(err) => Some(err),
+            Self::Status(_) | Self::TooLarge(_) => None,
+        }
+    }
+}
+
+/// Attribute a client timeout to the operation deadline once that deadline has passed.
+pub(crate) fn classify_timeout(
+    err: reqwest::Error,
+    budget: Option<&TransferBudget>,
+) -> TransferError {
+    if err.is_timeout()
+        && let Some(budget) = budget
+        && let Err(limit) = budget.remaining()
+    {
+        return TransferError::Limit(limit);
+    }
+    TransferError::Http(err)
+}
+
+/// Send `request`, bounding the whole exchange by `budget` when one is active.
+pub(crate) async fn send(
+    request: RequestBuilder,
+    budget: Option<&TransferBudget>,
+) -> std::result::Result<Response, TransferError> {
+    let request = match budget {
+        Some(budget) => request.timeout(budget.remaining().map_err(TransferError::Limit)?),
+        None => request,
+    };
+    request
+        .send()
+        .await
+        .map_err(|err| classify_timeout(err, budget))
+}
+
+/// Send a GET request that must succeed with HTTP 200.
+pub(crate) async fn get_ok(
+    client: &Client,
+    url: Url,
+    budget: Option<&TransferBudget>,
+) -> std::result::Result<Response, TransferError> {
+    let response = send(client.get(url), budget).await?;
+    match response.status() {
+        StatusCode::OK => Ok(response),
+        status => Err(TransferError::Status(status)),
+    }
+}
+
+/// Send a GET request, returning `Ok(None)` on 404 or 410 and requiring 200 otherwise.
+pub(crate) async fn get_optional(
+    client: &Client,
+    url: Url,
+    budget: Option<&TransferBudget>,
+) -> std::result::Result<Option<Response>, TransferError> {
+    let response = send(client.get(url), budget).await?;
+    match response.status() {
+        StatusCode::NOT_FOUND | StatusCode::GONE => Ok(None),
+        StatusCode::OK => Ok(Some(response)),
+        status => Err(TransferError::Status(status)),
+    }
+}
+
+/// Stream `response` into `on_chunk`, enforcing an optional transfer budget and byte limit.
+pub(crate) async fn stream_body<E>(
+    response: Response,
+    budget: Option<&TransferBudget>,
+    limit: Option<u64>,
+    mut on_chunk: impl FnMut(&[u8]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E>
+where
+    E: From<TransferError>,
+{
+    if let Some(limit) = limit
+        && response.content_length().is_some_and(|len| len > limit)
+    {
+        return Err(TransferError::TooLarge(limit).into());
+    }
+    let mut meter = budget.map(TransferBudget::meter);
+    let mut total = 0u64;
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks
+        .try_next()
+        .await
+        .map_err(|err| classify_timeout(err, budget))?
+    {
+        if let Some(meter) = &mut meter {
+            meter.record(chunk.len()).map_err(TransferError::Limit)?;
+        }
+        if let Some(limit) = limit {
+            total = total
+                .checked_add(chunk.len() as u64)
+                .filter(|&n| n <= limit)
+                .ok_or(TransferError::TooLarge(limit))?;
+        }
+        on_chunk(&chunk)?;
+    }
+    Ok(())
+}
+
+/// Fetch a small file into memory, returning `Ok(None)` on 404 or 410.
+pub(crate) async fn get_bytes(
+    client: &Client,
+    url: Url,
+    limit: u64,
+    budget: Option<&TransferBudget>,
+) -> std::result::Result<Option<Vec<u8>>, TransferError> {
+    let Some(response) = get_optional(client, url, budget).await? else {
+        return Ok(None);
+    };
+    let mut body = Vec::new();
+    stream_body::<TransferError>(response, budget, Some(limit), |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
+    Ok(Some(body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +382,83 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("deadline"));
         assert!(budget.remaining().is_ok());
+    }
+
+    fn serve_once(response: &'static [u8]) -> (Url, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response);
+            let _ = stream.flush();
+        });
+        (Url::parse(&format!("http://{addr}/item")).unwrap(), handle)
+    }
+
+    #[test]
+    fn get_bytes_and_get_ok_handle_status_and_size_limits() -> Result<()> {
+        let rt = runtime()?;
+        let client = Client::new();
+
+        // 200 OK within limit
+        let (url, server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        let body = rt.block_on(get_bytes(&client, url, 5, None))?;
+        server.join().unwrap();
+        assert_eq!(body.as_deref(), Some(b"hello".as_slice()));
+
+        // 404 and 410 map to Ok(None) for get_bytes, but Status for get_ok
+        for raw in [
+            &b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n"[..],
+        ] {
+            let (url, server) = serve_once(raw);
+            let body = rt.block_on(get_bytes(&client, url, 16, None))?;
+            server.join().unwrap();
+            assert_eq!(body, None);
+        }
+
+        let (url, server) = serve_once(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        let err = rt.block_on(get_ok(&client, url, None)).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, TransferError::Status(StatusCode::NOT_FOUND)));
+
+        // Unexpected 5xx status
+        let (url, server) = serve_once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        let err = rt.block_on(get_bytes(&client, url, 16, None)).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(
+            err,
+            TransferError::Status(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+
+        // Oversized response rejected via Content-Length
+        let (url, server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello!");
+        let err = rt.block_on(get_bytes(&client, url, 5, None)).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, TransferError::TooLarge(5)));
+
+        // Oversized chunked response rejected mid-stream without Content-Length
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+        );
+        let err = rt.block_on(get_bytes(&client, url, 5, None)).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, TransferError::TooLarge(5)));
+
+        // Expired transfer budget fails with TransferError::Limit before connecting
+        let expired = TransferBudget {
+            deadline: Instant::now() - Duration::from_secs(1),
+            limits: TransferLimits::default(),
+        };
+        let url = Url::parse("http://127.0.0.1:1/never").unwrap();
+        let err = rt
+            .block_on(get_bytes(&client, url, 16, Some(&expired)))
+            .unwrap_err();
+        assert!(matches!(err, TransferError::Limit(_)));
+
+        Ok(())
     }
 }

@@ -20,15 +20,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, TryStreamExt, stream};
-use reqwest::{Client, StatusCode};
+use futures_util::{StreamExt, stream};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tough::schema::{Root as TufRoot, Signed, Timestamp};
 use url::Url;
 
 use crate::{
     kdl_format::mirror_list::{MIRROR_LIST_LIMIT, MirrorList, MirrorListKind, parse_mirror_list},
-    transport::https_client,
+    transport::{self, https_client},
 };
 
 use super::{ARCHIVE, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS, lock_repo, open_state, unix_now};
@@ -857,27 +857,7 @@ async fn fetch_metadata(
         };
     }
     let client = client.context("missing HTTPS client")?;
-    get_limited(client, url, limit).await
-}
-
-/// Fetch a small file over HTTPS, or `None` when the server does not have it.
-pub(super) async fn get_limited(client: &Client, url: Url, limit: u64) -> Result<Option<Vec<u8>>> {
-    let response = client.get(url).send().await?;
-    match response.status() {
-        StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
-        StatusCode::OK => {}
-        status => anyhow::bail!("HTTP status {status}"),
-    }
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.try_next().await? {
-        ensure!(
-            body.len() + chunk.len() <= limit as usize,
-            "the file exceeds the {limit}-byte limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Some(body))
+    Ok(transport::get_bytes(client, url, limit, None).await?)
 }
 
 #[cfg(test)]

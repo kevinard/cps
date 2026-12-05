@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, ensure};
-use futures_util::TryStreamExt;
 use jiff::Timestamp;
 use reqwest::{
     Client, StatusCode,
@@ -26,7 +25,7 @@ use crate::{
     image::root::Root,
     kdl_format::build::{self, Source},
     model::{FileDigest, digest_reader},
-    transport::{TransferBudget, TransferLimits, https_client},
+    transport::{self, TransferBudget, TransferError, TransferLimits, https_client},
 };
 
 pub(crate) const OBJECTS: &str = "sha256";
@@ -281,6 +280,21 @@ fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> 
     }
 }
 
+impl From<TransferError> for DownloadError {
+    fn from(error: TransferError) -> Self {
+        match error {
+            TransferError::Http(err) => classify_reqwest(err),
+            TransferError::Limit(err) => Self::Permanent(err.into()),
+            TransferError::TooLarge(_) => {
+                Self::Permanent(anyhow!("source exceeded its pinned size"))
+            }
+            TransferError::Status(status) => {
+                Self::Permanent(anyhow!("expected HTTP 200, received {status}"))
+            }
+        }
+    }
+}
+
 async fn download(
     client: &Client,
     budget: TransferBudget,
@@ -288,17 +302,11 @@ async fn download(
     file: &mut File,
     pin: &FileDigest,
 ) -> std::result::Result<(), DownloadError> {
-    let response = client
-        .get(url.clone())
-        .timeout(
-            budget
-                .remaining()
-                .map_err(|err| DownloadError::Permanent(err.into()))?,
-        )
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(classify_reqwest)?;
+    let response = transport::send(
+        client.get(url.clone()).header(ACCEPT_ENCODING, "identity"),
+        Some(&budget),
+    )
+    .await?;
     let status = response.status();
     if status != StatusCode::OK {
         let error = anyhow!("expected HTTP 200, received {status}");
@@ -320,22 +328,17 @@ async fn download(
             "source Content-Length differs from its pin"
         )));
     }
-    let mut body = response.bytes_stream();
     let mut hasher = Sha256::new();
-    let mut remaining = pin.size;
-    let mut meter = budget.meter();
-    while let Some(chunk) = body.try_next().await.map_err(classify_reqwest)? {
-        meter
-            .record(chunk.len())
+    let mut written = 0u64;
+    transport::stream_body::<DownloadError>(response, Some(&budget), Some(pin.size), |chunk| {
+        file.write_all(chunk)
             .map_err(|err| DownloadError::Permanent(err.into()))?;
-        remaining = remaining
-            .checked_sub(chunk.len() as u64)
-            .ok_or_else(|| DownloadError::Permanent(anyhow!("source exceeded its pinned size")))?;
-        file.write_all(&chunk)
-            .map_err(|err| DownloadError::Permanent(err.into()))?;
-        hasher.update(&chunk);
-    }
-    if remaining != 0 {
+        hasher.update(chunk);
+        written += chunk.len() as u64;
+        Ok(())
+    })
+    .await?;
+    if written != pin.size {
         return Err(DownloadError::Permanent(anyhow!(
             "source is shorter than its pinned size"
         )));

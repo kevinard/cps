@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, pin_mut, stream};
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use rustix::fs::{RenameFlags, renameat_with};
 use rustix::process::geteuid;
 use tempfile::{NamedTempFile, TempDir};
@@ -23,7 +23,7 @@ use crate::{
     build::sources::publish_verified,
     image::{Image, Publisher, State},
     model::{FileDigest, digest, digest_reader, validate_digest, validate_publisher},
-    transport::{TransferBudget, TransferLimits, https_client},
+    transport::{self, TransferBudget, TransferLimits, https_client},
 };
 
 use crate::repo::{
@@ -107,10 +107,10 @@ impl MirrorTransport {
     }
 
     async fn open(&self, url: Url) -> std::result::Result<TransportStream, TransportError> {
-        let remaining = self.budget.remaining().map_err(|err| {
-            TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
-        })?;
         if url.scheme() == "file" {
+            self.budget.remaining().map_err(|err| {
+                TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
+            })?;
             return FilesystemTransport.fetch(url).await;
         }
         let error = |kind| TransportError::new(kind, url.as_str());
@@ -119,30 +119,19 @@ impl MirrorTransport {
             .as_ref()
             .filter(|_| url.scheme() == "https")
             .ok_or_else(|| error(TransportErrorKind::UnsupportedUrlScheme))?;
-        // The request timeout bounds a stalled body that the throughput check cannot observe.
-        let response = client
-            .get(url.clone())
-            .timeout(remaining)
-            .send()
+        let response = transport::get_optional(client, url.clone(), Some(&self.budget))
             .await
             .map_err(|err| {
                 TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
-            })?;
-        match response.status() {
-            StatusCode::NOT_FOUND | StatusCode::GONE => {
-                return Err(error(TransportErrorKind::FileNotFound));
-            }
-            StatusCode::OK => {}
-            status => {
-                return Err(TransportError::new_with_cause(
-                    TransportErrorKind::Other,
-                    url.as_str(),
-                    std::io::Error::other(format!("HTTP status {status}")),
-                ));
-            }
-        }
+            })?
+            .ok_or_else(|| error(TransportErrorKind::FileNotFound))?;
+        let budget = self.budget;
         Ok(Box::pin(response.bytes_stream().map_err(move |err| {
-            TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
+            TransportError::new_with_cause(
+                TransportErrorKind::Other,
+                url.as_str(),
+                transport::classify_timeout(err, Some(&budget)),
+            )
         })))
     }
 }
