@@ -310,10 +310,18 @@ fn activate_as(
             Some(_) => format!("{id}+{}.conf", if direct { 1 } else { activation.tries }),
         };
         install_text(&entries.join(&file), &description)?;
-        // The first environment becomes the default once its entry is durable.
-        if fallback.is_none() && !direct && !backup {
-            LoaderPolicy::pinned(&id).write(&config_path)?;
-        }
+    }
+    // The first environment becomes the default once its entry is durable,
+    // including when retrying a bootstrap that stopped before loader.conf.
+    if should_pin_bootstrap_default(
+        fallback.as_deref(),
+        direct,
+        backup,
+        policy.as_ref(),
+        &existing,
+        &id,
+    ) {
+        LoaderPolicy::pinned(&id).write(&config_path)?;
     }
     if let Some(firmware) = firmware {
         if !backup && (fallback.is_none() || select_trial) {
@@ -325,6 +333,24 @@ fn activate_as(
     }
 
     Ok(id)
+}
+
+/// Whether a bootstrap activation should write `loader/loader.conf` pointing at
+/// `id`: either for a brand-new first entry, or when retrying an interrupted
+/// bootstrap whose matching entry exists without any loader policy yet.
+pub(super) fn should_pin_bootstrap_default(
+    fallback: Option<&str>,
+    direct: bool,
+    backup: bool,
+    policy: Option<&LoaderPolicy>,
+    existing: &[BootEntry],
+    id: &str,
+) -> bool {
+    fallback.is_none()
+        && !direct
+        && !backup
+        && policy.is_none()
+        && existing.iter().all(|entry| entry.id == id)
 }
 
 /// Check that a new backup can join `existing` without changing the next
