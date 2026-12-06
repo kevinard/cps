@@ -519,6 +519,20 @@ fn abort_restores_local_edits_that_an_interrupted_transition_displaced() -> Resu
             "{step}"
         );
     }
+
+    // If a staged copy under the same digest was modified (for example by a
+    // process still writing to an earlier retired file with identical contents),
+    // keeping the intact displaced copy replaces the corrupted entry so abort
+    // restores the local contents.
+    let update = plan(&f.root, Request::Update)?;
+    interrupt_step(&f, &update, "exchanged", false, false)?;
+    let hash = crate::model::digest(b"local file edit");
+    fs::write(
+        f.root.join("usr/lib/sysimage/cps/stage").join(&hash),
+        "mutated while open",
+    )?;
+    assert_eq!(abort_transaction(&f.root, false)?, Some(1));
+    assert_eq!(fs::read_to_string(f.root.join("etc/keep"))?, "local file edit");
     Ok(())
 }
 

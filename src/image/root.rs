@@ -829,20 +829,43 @@ impl Root {
         Ok(())
     }
 
-    /// Keep the staging entry `retired` as `name`, unless an entry with that
-    /// name exists already, or drop it when `name` is `None`.
-    pub(crate) fn keep_staged(&self, retired: &str, name: Option<&str>) -> Result<()> {
-        if let Some(name) = name {
+    /// Whether `path` beneath this root is a regular file with `size` bytes and
+    /// SHA-256 `sha256`.
+    pub(crate) fn matches_file(&self, path: &str, sha256: &str, size: u64) -> Result<bool> {
+        validate_path(path)?;
+        let mut file = match self.open_relative(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        ) {
+            Ok(file) => file,
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::ISDIR) => return Ok(false),
+            Err(error) => return Err(error).with_context(|| format!("checking {path}")),
+        };
+        let metadata = file.metadata()?;
+        Ok(metadata.is_file() && metadata.len() == size && digest_reader(&mut file)? == sha256)
+    }
+
+    /// Keep the staging entry `retired` as `sha256`, unless an intact entry
+    /// with that digest and `size` exists already, or drop it when `expected`
+    /// is `None`.
+    pub(crate) fn keep_staged(&self, retired: &str, expected: Option<(&str, u64)>) -> Result<()> {
+        if let Some((sha256, size)) = expected {
             match renameat_with(
                 &self.file,
                 retired,
                 &self.file,
-                name,
+                sha256,
                 RenameFlags::NOREPLACE,
             ) {
-                Ok(()) => return Ok(()),
-                Err(Errno::EXIST) => {}
-                Err(Errno::NOENT) => return Ok(()),
+                Ok(()) | Err(Errno::NOENT) => return Ok(()),
+                Err(Errno::EXIST) => {
+                    if !self.matches_file(sha256, sha256, size)?
+                        && self.matches_file(retired, sha256, size)?
+                    {
+                        renameat(&self.file, retired, &self.file, sha256)?;
+                        return Ok(());
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -952,13 +975,29 @@ impl Root {
         Ok(())
     }
 
-    /// Move the file at `path` beneath this root to the staging entry `name`
-    /// of `stage`, unless that entry exists already.
-    pub(crate) fn keep_in(&self, path: &str, stage: &Root, name: &str) -> Result<()> {
+    /// Move the file at `path` beneath this root to the staging entry `sha256`
+    /// of `stage`, unless an intact entry with that digest and `size` exists
+    /// already.
+    pub(crate) fn keep_in(
+        &self,
+        path: &str,
+        stage: &Root,
+        sha256: &str,
+        size: u64,
+    ) -> Result<()> {
         validate_path(path)?;
         let (parent, leaf) = self.parent(path)?;
-        match renameat_with(&parent, leaf, &stage.file, name, RenameFlags::NOREPLACE) {
-            Ok(()) | Err(Errno::EXIST) => Ok(()),
+        match renameat_with(&parent, leaf, &stage.file, sha256, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            Err(Errno::EXIST) => {
+                if !stage.matches_file(sha256, sha256, size)?
+                    && self.matches_file(path, sha256, size)?
+                {
+                    renameat(&parent, leaf, &stage.file, sha256)
+                        .with_context(|| format!("keeping {path}"))?;
+                }
+                Ok(())
+            }
             Err(error) => Err(error).with_context(|| format!("keeping {path}")),
         }
     }
@@ -1515,11 +1554,43 @@ mod tests {
             fs::read_to_string(temp.path().join("stage/retired"))?,
             "edited"
         );
-        stage.keep_staged("retired", Some("kept"))?;
+        let edited_hash = crate::model::digest(b"edited");
+        stage.keep_staged("retired", Some((&edited_hash, b"edited".len() as u64)))?;
         assert_eq!(
-            fs::read_to_string(temp.path().join("stage/kept"))?,
+            fs::read_to_string(temp.path().join("stage").join(&edited_hash))?,
             "edited"
         );
+
+        // If an existing kept copy was modified (for example through an open
+        // descriptor), a later intact retired copy replaces it.
+        fs::write(temp.path().join("stage").join(&edited_hash), "corrupted")?;
+        fs::write(temp.path().join("stage/retired"), "edited")?;
+        stage.keep_staged("retired", Some((&edited_hash, b"edited".len() as u64)))?;
+        assert_eq!(
+            fs::read_to_string(temp.path().join("stage").join(&edited_hash))?,
+            "edited"
+        );
+        assert!(!stage.exists("retired")?);
+
+        // An intact existing copy is preserved and the duplicate retired entry
+        // is discarded.
+        fs::write(temp.path().join("stage/retired"), "corrupted")?;
+        stage.keep_staged("retired", Some((&edited_hash, b"edited".len() as u64)))?;
+        assert_eq!(
+            fs::read_to_string(temp.path().join("stage").join(&edited_hash))?,
+            "edited"
+        );
+        assert!(!stage.exists("retired")?);
+
+        // `keep_in` likewise replaces a corrupted staged entry with an intact file.
+        fs::write(temp.path().join("stage").join(&edited_hash), "corrupted")?;
+        fs::write(temp.path().join("displaced"), "edited")?;
+        root.keep_in("displaced", &stage, &edited_hash, b"edited".len() as u64)?;
+        assert_eq!(
+            fs::read_to_string(temp.path().join("stage").join(&edited_hash))?,
+            "edited"
+        );
+        assert!(!root.exists("displaced")?);
 
         // A removal refuses an object that replaced the inspected one.
         let inspected = root.identity("file")?.unwrap();
