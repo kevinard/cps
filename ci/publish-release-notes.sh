@@ -4,16 +4,36 @@ umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-[[ $# == 2 && $1 =~ ^[a-z0-9][a-z0-9._-]*$ && $2 =~ ^[0-9a-f]{64}$ ]] ||
-    fail 'Expected PUBLISHER CATALOG_SHA256'
+[[ ($# == 1 || $# == 2) && $1 =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+    fail 'Expected PUBLISHER [CATALOG_SHA256]'
 publisher=$1
-catalog=$2
+if [[ $# == 2 ]]; then
+    [[ $2 =~ ^[0-9a-f]{64}$ ]] || fail 'Expected a 64-hex CATALOG_SHA256'
+    expected_catalog=$2
+else
+    expected_catalog=
+fi
 mirror_url=${CPS_MIRROR_URL:?Set CPS_MIRROR_URL to the public HTTPS mirror URL}
 invalid_url_chars='[[:space:][:cntrl:]`?#@]'
 [[ $mirror_url =~ ^https://[^/]+(/.*)?$ && ! $mirror_url =~ $invalid_url_chars ]] ||
     fail 'Expected a public HTTPS mirror URL'
 [[ $mirror_url == */ ]] || mirror_url+=/
 mirror=$(realpath -e -- "${CPS_MIRROR_DIR:?Set CPS_MIRROR_DIR to the deployed mirror directory}")
+repo=$(realpath -e -- "${CPS_RELEASE_REPO:?Set CPS_RELEASE_REPO to the publishing repository}")
+[[ -d $repo && $repo != "$mirror" && $repo != "$mirror/"* ]] ||
+    fail 'Keep the publishing repository outside the public mirror'
+deployed_record=$repo/.ci-deployed-catalog
+[[ -f $deployed_record && ! -L $deployed_record ]] ||
+    fail 'Missing completed deployment record (.ci-deployed-catalog) in CPS_RELEASE_REPO'
+catalog=$(cat "$deployed_record")
+[[ $catalog =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid deployed catalog record (.ci-deployed-catalog)'
+if [[ -n $expected_catalog && $expected_catalog != "$catalog" ]]; then
+    fail "Catalog $expected_catalog does not match the deployed catalog $catalog"
+fi
+[[ -f $repo/catalogs/$catalog && ! -L $repo/catalogs/$catalog ]] ||
+    fail "Deployed catalog $catalog is missing from $repo/catalogs"
+printf '%s  %s\n' "$catalog" "$repo/catalogs/$catalog" | sha256sum --check --status ||
+    fail "Deployed catalog $catalog failed integrity check in $repo/catalogs"
 root=$(realpath -e -- "${CPS_MIRROR_TUF_ROOT:?Set CPS_MIRROR_TUF_ROOT to the trusted root JSON}")
 key=$(realpath -e -- "${CPS_MIRROR_TRUST_ROOT:?Set CPS_MIRROR_TRUST_ROOT to the trusted publisher trust root}")
 signer=$(realpath -e -- "${CPS_RELEASE_NOTES_SIGNING_KEY:?Set CPS_RELEASE_NOTES_SIGNING_KEY to the OpenSSH signing key}")
