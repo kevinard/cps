@@ -13,12 +13,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Seek, Write as _},
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::io::Errno;
+use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -161,9 +162,63 @@ pub(crate) fn create_accounts(
     )
 }
 
-/// Create every account that the image's sysusers.d configuration declares.
-pub(crate) fn create_all_accounts(path: &Path, live: bool) -> Result<()> {
-    run_tool(&mut command("systemd-sysusers", path), "sysusers", live)
+/// Create every account declared by the image's managed `usr/lib/sysusers.d`
+/// files against the already-opened `root`.
+///
+/// Each file is read from `root` and verified against its manifest before
+/// being fed on stdin (`-- -`), so unmanaged `etc/sysusers.d` entries are
+/// ignored. Offline runs pass `/proc/self/fd/N` for the opened root so a
+/// parent-directory swap cannot redirect `systemd-sysusers` to another tree.
+pub(crate) fn create_adopted_accounts(root: &Root, state: &State, live: bool) -> Result<()> {
+    let mut configs = Vec::new();
+    for (action, expected) in active_actions(&state.installed, &state.paths) {
+        if !matches!(action, Action::Sysusers(_)) {
+            continue;
+        }
+        action.validate()?;
+        let vendor_path = action.path();
+        let Node::File { sha256, size, .. } = expected else {
+            bail!("systemd input {vendor_path} is not a regular file");
+        };
+        let bytes = root
+            .read_file(&vendor_path)
+            .with_context(|| format!("reading {vendor_path}"))?;
+        ensure!(
+            bytes.len() as u64 == *size && crate::model::digest(&bytes) == *sha256,
+            "systemd input differs from its manifest at {vendor_path}"
+        );
+        configs.extend_from_slice(&bytes);
+        if !bytes.ends_with(b"\n") {
+            configs.push(b'\n');
+        }
+    }
+    if configs.is_empty() {
+        return Ok(());
+    }
+    let mut rules = tempfile::tempfile()?;
+    rules.write_all(&configs)?;
+    rules.rewind()?;
+    let mut tool = if live {
+        command("systemd-sysusers", Path::new("/"))
+    } else {
+        let root_fd = root.as_file().try_clone()?;
+        let fd_path = format!("/proc/self/fd/{}", root_fd.as_raw_fd());
+        let mut tool = command("systemd-sysusers", Path::new(&fd_path));
+        // SAFETY: the closure runs between fork and exec and only clears
+        // close-on-exec on the inherited root directory descriptor.
+        unsafe {
+            tool.pre_exec(move || {
+                fcntl_setfd(&root_fd, FdFlags::empty())?;
+                Ok(())
+            });
+        }
+        tool
+    };
+    run_tool(
+        tool.args(["--", "-"]).stdin(Stdio::from(rules)),
+        "sysusers",
+        live,
+    )
 }
 
 pub(crate) fn run(
@@ -481,4 +536,81 @@ fn run_tool(command: &mut Command, action: &str, live: bool) -> Result<()> {
         "{phase} systemd {action} failed with {status}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Request, apply,
+        image::Image,
+        plan,
+        test_support::Fixture,
+    };
+
+    #[test]
+    fn adopted_accounts_use_opened_root_and_managed_sysusers_only() -> Result<()> {
+        if !Path::new("/usr/bin/systemd-sysusers").is_file()
+            && Command::new("systemd-sysusers").arg("--version").output().is_err()
+        {
+            eprintln!("Skipping: systemd-sysusers is not available");
+            return Ok(());
+        }
+        let f = Fixture::new()?;
+        f.package(
+            "core/accounts",
+            "1.0.0-0",
+            f.file(
+                "usr/lib/sysusers.d/demo.conf",
+                "u managed-user - \"Managed user\"\n",
+                "0644",
+                "",
+            )? + "    sysusers \"demo.conf\"\n",
+        )?;
+        f.create()?;
+        apply(&f.root, &plan(&f.root, Request::Install {
+            packages: vec!["core/accounts".into()],
+        })?)?;
+
+        // Drop an unmanaged etc/sysusers.d entry and remove etc/passwd so we
+        // observe only what `create_adopted_accounts` creates.
+        let etc_sysusers = f.root.join("etc/sysusers.d");
+        fs::create_dir_all(&etc_sysusers)?;
+        fs::write(
+            etc_sysusers.join("evil.conf"),
+            "u evil-user - \"Unmanaged user\"\n",
+        )?;
+        for db in ["passwd", "group", "shadow", "gshadow"] {
+            let _ = fs::remove_file(f.root.join("etc").join(db));
+        }
+
+        // Open the image, then swap its directory path with a decoy before
+        // running `create_adopted_accounts`.
+        let image = Image::open_query(&f.root)?;
+        let state = image.state()?;
+        let moved = f.dir.path().join("moved-root");
+        fs::rename(&f.root, &moved)?;
+        fs::create_dir_all(f.root.join("etc"))?;
+
+        create_adopted_accounts(&image.root, &state, false)?;
+
+        // Accounts were created in the opened (moved) root, not the decoy.
+        assert!(!f.root.join("etc/passwd").exists());
+        let passwd = fs::read_to_string(moved.join("etc/passwd"))?;
+        assert!(passwd.contains("managed-user:"), "{passwd}");
+        assert!(!passwd.contains("evil-user:"), "{passwd}");
+
+        // Tampering with a managed sysusers.d file is rejected before running
+        // systemd-sysusers.
+        fs::write(
+            moved.join("usr/lib/sysusers.d/demo.conf"),
+            "u tampered-user - \"Tampered\"\n",
+        )?;
+        let error = create_adopted_accounts(&image.root, &state, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("differs from its manifest"),
+            "{error:#}"
+        );
+        Ok(())
+    }
 }
