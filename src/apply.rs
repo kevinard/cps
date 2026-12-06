@@ -646,6 +646,9 @@ pub(crate) fn apply_to_image(
     } else {
         AfterFiles::offline(&image.root, &checked)?
     };
+    if triggers::needs_sandbox(&checked.triggers, &next)? {
+        triggers::check_sandbox()?;
+    }
     let staged = prepare(&image.root, &stage, &checked, &next)?;
     let mut learned = Vec::new();
     if check_elf {
@@ -962,6 +965,9 @@ fn abort_pending(
         payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
     }
     payloads.check()?;
+    if triggers::needs_sandbox(&inverse.triggers, base)? {
+        triggers::check_sandbox()?;
+    }
     let services = live.then(|| systemd::LiveServices::plan(&inverse, &next, base));
     match (&services, &pending.progress.abort) {
         (_, None) => {
