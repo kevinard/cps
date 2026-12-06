@@ -2601,8 +2601,8 @@ mod tests {
 
         let image = Image::open_query(&root)?;
         let settings = image.settings()?;
-        let catalogs = current_catalog_pins(&image, &settings)
-            .context("expected current catalog pins")?;
+        let catalogs =
+            current_catalog_pins(&image, &settings).context("expected current catalog pins")?;
         let stage = BTreeSet::new();
         let change = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
         let record = PrefetchedUpgradeRecord::from_change(&change);
@@ -2641,8 +2641,8 @@ mod tests {
 
         // Publishing a newer catalog invalidates the marker once refreshed.
         publish_ver("3.0.0-0", "v3")?;
-        let refreshed_catalogs = current_catalog_pins(&image, &settings)
-            .context("expected refreshed catalog pins")?;
+        let refreshed_catalogs =
+            current_catalog_pins(&image, &settings).context("expected refreshed catalog pins")?;
         assert_ne!(refreshed_catalogs, catalogs);
         assert!(read_prefetched_upgrade_at(&marker, &settings, &refreshed_catalogs).is_none());
 

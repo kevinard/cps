@@ -833,14 +833,12 @@ impl Root {
     /// SHA-256 `sha256`.
     pub(crate) fn matches_file(&self, path: &str, sha256: &str, size: u64) -> Result<bool> {
         validate_path(path)?;
-        let mut file = match self.open_relative(
-            path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-        ) {
-            Ok(file) => file,
-            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::ISDIR) => return Ok(false),
-            Err(error) => return Err(error).with_context(|| format!("checking {path}")),
-        };
+        let mut file =
+            match self.open_relative(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW) {
+                Ok(file) => file,
+                Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::ISDIR) => return Ok(false),
+                Err(error) => return Err(error).with_context(|| format!("checking {path}")),
+            };
         let metadata = file.metadata()?;
         Ok(metadata.is_file() && metadata.len() == size && digest_reader(&mut file)? == sha256)
     }
@@ -978,13 +976,7 @@ impl Root {
     /// Move the file at `path` beneath this root to the staging entry `sha256`
     /// of `stage`, unless an intact entry with that digest and `size` exists
     /// already.
-    pub(crate) fn keep_in(
-        &self,
-        path: &str,
-        stage: &Root,
-        sha256: &str,
-        size: u64,
-    ) -> Result<()> {
+    pub(crate) fn keep_in(&self, path: &str, stage: &Root, sha256: &str, size: u64) -> Result<()> {
         validate_path(path)?;
         let (parent, leaf) = self.parent(path)?;
         match renameat_with(&parent, leaf, &stage.file, sha256, RenameFlags::NOREPLACE) {

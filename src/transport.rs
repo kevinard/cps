@@ -426,7 +426,8 @@ mod tests {
         assert!(matches!(err, TransferError::Status(StatusCode::NOT_FOUND)));
 
         // Unexpected 5xx status
-        let (url, server) = serve_once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        let (url, server) =
+            serve_once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
         let err = rt.block_on(get_bytes(&client, url, 16, None)).unwrap_err();
         server.join().unwrap();
         assert!(matches!(

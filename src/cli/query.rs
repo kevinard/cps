@@ -317,7 +317,11 @@ pub(super) fn run(command: QueryCommand) -> Result<Exit> {
                     }
                 }
                 for publisher in policy.publishers {
-                    writeln!(out, "Publisher {} catalog {}", publisher.name, publisher.catalog)?;
+                    writeln!(
+                        out,
+                        "Publisher {} catalog {}",
+                        publisher.name, publisher.catalog
+                    )?;
                     if publisher.requires_build_trust {
                         writeln!(out, "  Requires build trust")?;
                     }

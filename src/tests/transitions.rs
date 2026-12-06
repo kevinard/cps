@@ -532,7 +532,10 @@ fn abort_restores_local_edits_that_an_interrupted_transition_displaced() -> Resu
         "mutated while open",
     )?;
     assert_eq!(abort_transaction(&f.root, false)?, Some(1));
-    assert_eq!(fs::read_to_string(f.root.join("etc/keep"))?, "local file edit");
+    assert_eq!(
+        fs::read_to_string(f.root.join("etc/keep"))?,
+        "local file edit"
+    );
     Ok(())
 }
 

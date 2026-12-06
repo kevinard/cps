@@ -541,17 +541,15 @@ fn run_tool(command: &mut Command, action: &str, live: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Request, apply,
-        image::Image,
-        plan,
-        test_support::Fixture,
-    };
+    use crate::{Request, apply, image::Image, plan, test_support::Fixture};
 
     #[test]
     fn adopted_accounts_use_opened_root_and_managed_sysusers_only() -> Result<()> {
         if !Path::new("/usr/bin/systemd-sysusers").is_file()
-            && Command::new("systemd-sysusers").arg("--version").output().is_err()
+            && Command::new("systemd-sysusers")
+                .arg("--version")
+                .output()
+                .is_err()
         {
             eprintln!("Skipping: systemd-sysusers is not available");
             return Ok(());
@@ -568,9 +566,15 @@ mod tests {
             )? + "    sysusers \"demo.conf\"\n",
         )?;
         f.create()?;
-        apply(&f.root, &plan(&f.root, Request::Install {
-            packages: vec!["core/accounts".into()],
-        })?)?;
+        apply(
+            &f.root,
+            &plan(
+                &f.root,
+                Request::Install {
+                    packages: vec!["core/accounts".into()],
+                },
+            )?,
+        )?;
 
         // Drop an unmanaged etc/sysusers.d entry and remove etc/passwd so we
         // observe only what `create_adopted_accounts` creates.

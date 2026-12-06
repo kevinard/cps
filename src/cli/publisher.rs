@@ -149,7 +149,12 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                 let mut out = io::stdout().lock();
                 writeln!(out, "PUBLISHER\tREPOSITORY")?;
                 for publisher in publishers {
-                    writeln!(out, "{}\t{}", publisher.name, publisher.repository.display())?;
+                    writeln!(
+                        out,
+                        "{}\t{}",
+                        publisher.name,
+                        publisher.repository.display()
+                    )?;
                 }
             }
         }

@@ -223,7 +223,11 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
                     let mut out = io::stdout().lock();
                     writeln!(out, "REVISION\tPLAN\tOPERATION")?;
                     for entry in history {
-                        writeln!(out, "{}\t{}\t{}", entry.revision, entry.plan_id, entry.operation)?;
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            entry.revision, entry.plan_id, entry.operation
+                        )?;
                     }
                 }
             }
@@ -297,7 +301,10 @@ fn print_history_entry(entry: &crate::HistoryEntry) -> Result<()> {
     let Some(details) = &entry.details else {
         writeln!(out, "Revision {}", entry.revision)?;
         writeln!(out, "Operation {}", entry.operation)?;
-        writeln!(out, "Another CPS version recorded the other details of this transaction")?;
+        writeln!(
+            out,
+            "Another CPS version recorded the other details of this transaction"
+        )?;
         return Ok(());
     };
     writeln!(
@@ -368,7 +375,10 @@ fn print_image_status(root: &Path, json: bool) -> Result<()> {
                 "File writes pending"
             }
         )?;
-        writeln!(out, "Recover with cps resume{option}, or undo with cps abort{option}")?;
+        writeln!(
+            out,
+            "Recover with cps resume{option}, or undo with cps abort{option}"
+        )?;
     }
     Ok(())
 }
@@ -424,7 +434,11 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
         });
     }
     let mut out = io::stdout().lock();
-    writeln!(out, "Running {running}, package revision {}", status.revision)?;
+    writeln!(
+        out,
+        "Running {running}, package revision {}",
+        status.revision
+    )?;
     if let Some(pending) = status.pending {
         if pending.aborting {
             writeln!(

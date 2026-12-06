@@ -1419,7 +1419,10 @@ pub(crate) mod tests {
         let path = dir.path().join("1.json");
         fs::write(&path, sign(&expiring, &keys.signers(&[0])).encode()?)?;
         let shown = describe(&path)?;
-        assert!(shown.contains("Warning: trust root version 1 for canopa expires in"), "{shown}");
+        assert!(
+            shown.contains("Warning: trust root version 1 for canopa expires in"),
+            "{shown}"
+        );
         Ok(())
     }
 }

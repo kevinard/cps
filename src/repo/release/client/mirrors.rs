@@ -1008,7 +1008,9 @@ region "eu"
         use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
         use std::num::NonZeroU64;
         use tough::{
-            schema::{Metafile, Role, RoleKeys, RoleType, Root as TufRoot, Signature, Signed, Timestamp},
+            schema::{
+                Metafile, Role, RoleKeys, RoleType, Root as TufRoot, Signature, Signed, Timestamp,
+            },
             sign::{Sign, parse_keypair},
         };
 

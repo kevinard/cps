@@ -1073,7 +1073,12 @@ mod tests {
 
         // Fresh bootstrap with no existing entries or policy writes loader.conf.
         assert!(should_pin_bootstrap_default(
-            None, false, false, None, &[], &id
+            None,
+            false,
+            false,
+            None,
+            &[],
+            &id
         ));
         // Retrying after the entry was written but before loader.conf also writes it.
         assert!(should_pin_bootstrap_default(
@@ -1110,10 +1115,20 @@ mod tests {
             &id
         ));
         assert!(!should_pin_bootstrap_default(
-            None, true, false, None, &[], &id
+            None,
+            true,
+            false,
+            None,
+            &[],
+            &id
         ));
         assert!(!should_pin_bootstrap_default(
-            None, false, true, None, &[], &id
+            None,
+            false,
+            true,
+            None,
+            &[],
+            &id
         ));
     }
 

@@ -869,10 +869,9 @@ fn sandbox_probe_fails_before_writing_files_or_recording_pending() -> Result<()>
 
     // A plan with a sandboxed handler fails before writing any files or leaving a pending transaction.
     let gen_plan = install_plan(&f.root, &["test/gen"])?;
-    let error = crate::triggers::with_bwrap_override(fake_bwrap.clone(), || {
-        apply(&f.root, &gen_plan)
-    })
-    .unwrap_err();
+    let error =
+        crate::triggers::with_bwrap_override(fake_bwrap.clone(), || apply(&f.root, &gen_plan))
+            .unwrap_err();
     let message = format!("{error:#}");
     assert!(
         message.contains("cannot start Bubblewrap trigger sandbox"),
