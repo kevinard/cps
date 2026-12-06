@@ -756,3 +756,64 @@ fn rejects_old_json_manifests() -> Result<()> {
     assert!(serde_json::from_value::<Published>(old_record).is_err());
     Ok(())
 }
+
+#[test]
+fn ed25519_to_ml_dsa_65_cutover_reuses_objects_and_rejects_retired_keys() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let proto = dir.path().join("proto");
+    fs::create_dir_all(proto.join("usr/bin"))?;
+    fs::write(proto.join("usr/bin/hello"), b"hello")?;
+    let manifest_path = dir.path().join("hello.kdl");
+    fs::write(
+        &manifest_path,
+        "schema-version 1 kind=\"package-manifest\"\npackage \"apps/hello\" publisher=\"canopa\" version=\"1.0.0-1\" {\n    file \"usr/bin/hello\" mode=\"0755\"\n}\n",
+    )?;
+
+    // Start with an Ed25519 trust root and catalog.
+    let old_priv = dir.path().join("old.der");
+    fs::write(&old_priv, generate_ed25519_signing_key()?)?;
+    let v1_path = init_trust(&repo, "canopa", &old_priv, None)?;
+    let pinned_v1 = read_trust_root(&v1_path)?;
+    publish(&repo, &proto, &manifest_path, &old_priv)?;
+    let old_catalog = read_current(&repo)?;
+    let old_shards = catalog_shards(&repo, &old_catalog)?;
+    assert!(!old_shards.is_empty());
+
+    // Rotate to ML-DSA-65 root and catalog keys and re-sign without republishing packages.
+    let new_priv = dir.path().join("new.der");
+    let new_doc = generate_signing_key()?;
+    fs::write(&new_priv, &new_doc)?;
+    let new_pub = dir.path().join("new-pub.der");
+    fs::write(
+        &new_pub,
+        parse_signing_key(&new_doc)?.public_key().spki_der(),
+    )?;
+    let v2_path = rotate_trust(
+        &repo,
+        &TrustDraft {
+            root_keys: std::slice::from_ref(&new_pub),
+            catalog_keys: std::slice::from_ref(&new_pub),
+            ..TrustDraft::default()
+        },
+        &[old_priv.clone(), new_priv.clone()],
+    )?;
+    let pinned_v2 = read_trust_root(&v2_path)?;
+    let new_catalog = resign_catalog(&repo, "canopa", &new_priv, &old_catalog)?;
+    assert_ne!(new_catalog, old_catalog);
+    // Shards are reused untouched.
+    assert_eq!(catalog_shards(&repo, &new_catalog)?, old_shards);
+
+    // Both v1 (upgrading) and v2 (fresh) pins accept the ML-DSA-65 catalog.
+    let (loaded, hash) = read_current_catalog(&repo, "canopa", &pinned_v1)?;
+    assert_eq!(hash, new_catalog);
+    assert!(loaded.is_active("cps://canopa/apps/hello@1.0.0-1"));
+    read_current_catalog(&repo, "canopa", &pinned_v2)?;
+
+    // The rotated v2 trust root rejects the retired Ed25519 catalog, and
+    // publishing with the retired Ed25519 key fails.
+    assert!(read_fresh_catalog(&repo, &old_catalog, "canopa", &pinned_v2).is_err());
+    assert!(read_catalog(&repo, &old_catalog, "canopa", &pinned_v2).is_err());
+    assert!(publish(&repo, &proto, &manifest_path, &old_priv).is_err());
+    Ok(())
+}

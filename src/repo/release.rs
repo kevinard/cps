@@ -58,7 +58,7 @@ const _: () = assert!(TUF_LIMITS.max_snapshot_size == ROLE_LIMIT);
 const PUBLISHER_NAME_TARGET: &str = "publisher";
 /// The bootstrap descriptor at the top of a deployed web root.
 const DESCRIPTOR: &str = "publisher.json";
-const DESCRIPTOR_LIMIT: u64 = 1024 * 1024;
+const DESCRIPTOR_LIMIT: u64 = 2 * 1024 * 1024;
 /// The newest trust root of the current catalog, for publisher discovery.
 const TRUST_ROOT_TARGET: &str = "trust-root.json";
 const PAYLOAD_ZSTD_WINDOW_LOG: u32 = 21;

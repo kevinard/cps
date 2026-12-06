@@ -7,10 +7,6 @@ use std::{
 };
 
 use anyhow::Result;
-use aws_lc_rs::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair},
-};
 use jiff::Timestamp;
 
 use crate::{create_image, publish};
@@ -45,13 +41,10 @@ impl Fixture {
         fs::create_dir(&proto)?;
         let private = path.join("private.der");
         let public = path.join("public.der");
-        let random = SystemRandom::new();
-        let key = Ed25519KeyPair::generate_pkcs8(&random).expect("generate key");
-        fs::write(&private, key.as_ref())?;
-        let key = Ed25519KeyPair::from_pkcs8(key.as_ref()).expect("read generated key");
-        let mut spki = hex::decode("302a300506032b6570032100")?;
-        spki.extend_from_slice(key.public_key().as_ref());
-        fs::write(&public, spki)?;
+        let document = crate::repo::generate_signing_key()?;
+        fs::write(&private, &document)?;
+        let key = crate::repo::parse_signing_key(&document)?;
+        fs::write(&public, key.public_key().spki_der())?;
         let repo = path.join("repo");
         let trust = path.join("trust.json");
         fs::copy(crate::init_trust(&repo, "canopa", &private, None)?, &trust)?;

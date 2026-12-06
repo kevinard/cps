@@ -10,7 +10,7 @@ use crate::{
     repo::{BuildReceipt, CATALOG_LIMIT, Catalog, catalog_bytes, decode_archived_catalog},
 };
 
-const RECEIPT_LIMIT: u64 = 128 * 1024;
+const RECEIPT_LIMIT: u64 = 8 * 1024 * 1024;
 
 pub(super) fn exists(db: &Connection) -> Result<bool> {
     table_exists(db, "build_receipts")

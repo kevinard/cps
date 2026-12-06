@@ -7,15 +7,18 @@
 //! strictly. Every envelope checks its signatures with [`verify_signatures`].
 
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
-use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::signature::{
+    ED25519, Ed25519KeyPair, KeyPair, ML_DSA_65, PqdsaKeyPair, UnparsedPublicKey,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::model::{digest, validate_digest};
 
@@ -23,7 +26,168 @@ pub(crate) mod signer;
 pub(crate) mod trust;
 use signer::{CommandSigner, KeySpec, SignRequest};
 
-pub(crate) type PublicKey = [u8; 32];
+pub(crate) const ED25519_PUBLIC_KEY_LEN: usize = 32;
+pub(crate) const ED25519_SIGNATURE_LEN: usize = 64;
+pub(crate) const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
+pub(crate) const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
+
+/// SubjectPublicKeyInfo DER prefix for Ed25519 (OID 1.3.101.112).
+pub(crate) const ED25519_SPKI_PREFIX: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
+/// SubjectPublicKeyInfo DER prefix for ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18).
+pub(crate) const ML_DSA_65_SPKI_PREFIX: &[u8] =
+    b"\x30\x82\x07\xb2\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x12\x03\x82\x07\xa1\x00";
+
+/// Signature algorithms supported for CPS trust roots, catalogs, and build
+/// attestations.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Algorithm {
+    Ed25519,
+    MlDsa65,
+}
+
+impl Algorithm {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa65 => "ml-dsa-65",
+        }
+    }
+
+    pub(crate) const fn signature_len(self) -> usize {
+        match self {
+            Self::Ed25519 => ED25519_SIGNATURE_LEN,
+            Self::MlDsa65 => ML_DSA_65_SIGNATURE_LEN,
+        }
+    }
+}
+
+/// Whether `len` is the raw byte length of a supported CPS signature.
+pub(crate) const fn is_valid_signature_len(len: usize) -> bool {
+    matches!(len, ED25519_SIGNATURE_LEN | ML_DSA_65_SIGNATURE_LEN)
+}
+
+/// A CPS signing public key (Ed25519 or ML-DSA-65).
+///
+/// Serializes as lowercase hexadecimal of the raw public key bytes: 64 digits
+/// for Ed25519 and 3904 digits for ML-DSA-65. Ordering compares the raw bytes
+/// lexicographically, which matches lowercase hexadecimal string order.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum PublicKey {
+    Ed25519([u8; ED25519_PUBLIC_KEY_LEN]),
+    MlDsa65(Box<[u8; ML_DSA_65_PUBLIC_KEY_LEN]>),
+}
+
+impl PublicKey {
+    pub(crate) fn from_raw(bytes: &[u8]) -> Result<Self> {
+        match bytes.len() {
+            ED25519_PUBLIC_KEY_LEN => Ok(Self::Ed25519(
+                bytes.try_into().expect("Ed25519 public key length"),
+            )),
+            ML_DSA_65_PUBLIC_KEY_LEN => Ok(Self::MlDsa65(Box::new(
+                bytes.try_into().expect("ML-DSA-65 public key length"),
+            ))),
+            _ => bail!("expected an Ed25519 (32-byte) or ML-DSA-65 (1952-byte) raw public key"),
+        }
+    }
+
+    pub(crate) const fn algorithm(&self) -> Algorithm {
+        match self {
+            Self::Ed25519(_) => Algorithm::Ed25519,
+            Self::MlDsa65(_) => Algorithm::MlDsa65,
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Ed25519(bytes) => bytes,
+            Self::MlDsa65(bytes) => bytes.as_slice(),
+        }
+    }
+
+    /// The key ID: the SHA-256 of the raw public key bytes.
+    pub(crate) fn key_id(&self) -> String {
+        digest(self.as_bytes())
+    }
+
+    /// SubjectPublicKeyInfo DER encoding for this public key.
+    #[cfg(test)]
+    pub(crate) fn spki_der(&self) -> Vec<u8> {
+        let prefix = match self {
+            Self::Ed25519(_) => ED25519_SPKI_PREFIX,
+            Self::MlDsa65(_) => ML_DSA_65_SPKI_PREFIX,
+        };
+        [prefix, self.as_bytes()].concat()
+    }
+
+    pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        let expected = self.algorithm().signature_len();
+        ensure!(
+            signature.len() == expected,
+            "invalid {} signature length",
+            self.algorithm().name()
+        );
+        match self {
+            Self::Ed25519(bytes) => UnparsedPublicKey::new(&ED25519, bytes)
+                .verify(message, signature)
+                .map_err(|_| anyhow::anyhow!("signature verification failed")),
+            Self::MlDsa65(bytes) => UnparsedPublicKey::new(&ML_DSA_65, bytes.as_slice())
+                .verify(message, signature)
+                .map_err(|_| anyhow::anyhow!("signature verification failed")),
+        }
+    }
+}
+
+impl Ord for PublicKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl PartialOrd for PublicKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublicKey({}:{})",
+            self.algorithm().name(),
+            self.key_id()
+        )
+    }
+}
+
+impl Serialize for PublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.as_bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err(serde::de::Error::custom("invalid public key encoding"));
+        }
+        match text.len() {
+            len if len == 2 * ED25519_PUBLIC_KEY_LEN => {
+                let mut key = [0; ED25519_PUBLIC_KEY_LEN];
+                hex::decode_to_slice(&text, &mut key).map_err(serde::de::Error::custom)?;
+                Ok(Self::Ed25519(key))
+            }
+            len if len == 2 * ML_DSA_65_PUBLIC_KEY_LEN => {
+                let mut key = Box::new([0; ML_DSA_65_PUBLIC_KEY_LEN]);
+                hex::decode_to_slice(&text, key.as_mut_slice())
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Self::MlDsa65(key))
+            }
+            _ => Err(serde::de::Error::custom("invalid public key length")),
+        }
+    }
+}
 
 /// What a signature is for. External signers receive it as `CPS_SIGNER_CONTEXT`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,35 +207,53 @@ impl Purpose {
     }
 }
 
-/// An Ed25519 signing key, held in a local file or by an external signer.
+/// A CPS signing key (Ed25519 or ML-DSA-65), held in a local file or by an
+/// external signer.
 pub(crate) struct SigningKey {
     public: PublicKey,
     backend: Backend,
 }
 
 enum Backend {
-    File(Ed25519KeyPair),
+    Ed25519(Ed25519KeyPair),
+    MlDsa65(PqdsaKeyPair),
     Command(CommandSigner),
 }
 
 impl fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SigningKey")
-            .field("public", &hex::encode(self.public))
+            .field("public", &self.public)
             .finish_non_exhaustive()
     }
 }
 
 impl From<Ed25519KeyPair> for SigningKey {
     fn from(key: Ed25519KeyPair) -> Self {
-        let public = key
-            .public_key()
-            .as_ref()
-            .try_into()
-            .expect("Ed25519 public key length");
+        let public = PublicKey::Ed25519(
+            key.public_key()
+                .as_ref()
+                .try_into()
+                .expect("Ed25519 public key length"),
+        );
         Self {
             public,
-            backend: Backend::File(key),
+            backend: Backend::Ed25519(key),
+        }
+    }
+}
+
+impl From<PqdsaKeyPair> for SigningKey {
+    fn from(key: PqdsaKeyPair) -> Self {
+        let public = PublicKey::MlDsa65(Box::new(
+            key.public_key()
+                .as_ref()
+                .try_into()
+                .expect("ML-DSA-65 public key length"),
+        ));
+        Self {
+            public,
+            backend: Backend::MlDsa65(key),
         }
     }
 }
@@ -80,13 +262,12 @@ impl SigningKey {
     /// Load `PATH`, `file:PATH`, or `command:DESCRIPTOR`.
     pub(crate) fn open(spec: &Path) -> Result<Self> {
         match KeySpec::parse(spec) {
-            KeySpec::File(path) => Ok(super::read_signing_key(&path)?.into()),
+            KeySpec::File(path) => super::read_signing_key(&path),
             KeySpec::Command(descriptor) => {
                 let signer = CommandSigner::open(&descriptor)?;
-                let public =
-                    signer::ed25519_public_key(&signer.public_key()?).with_context(|| {
-                        format!("reading the public key for {}", descriptor.display())
-                    })?;
+                let public = signer::cps_public_key(&signer.public_key()?).with_context(|| {
+                    format!("reading the public key for {}", descriptor.display())
+                })?;
                 Ok(Self {
                     public,
                     backend: Backend::Command(signer),
@@ -99,40 +280,47 @@ impl SigningKey {
         &self.public
     }
 
-    /// The key ID: the SHA-256 of the raw public key.
+    /// The key ID: the SHA-256 of the raw public key bytes.
     pub(crate) fn key_id(&self) -> String {
-        digest(&self.public)
+        self.public.key_id()
     }
 
     /// Sign with the key. An external signature is checked before it is returned.
-    pub(crate) fn sign(&self, purpose: Purpose, message: &[u8]) -> Result<[u8; 64]> {
+    pub(crate) fn sign(&self, purpose: Purpose, message: &[u8]) -> Result<Vec<u8>> {
         match &self.backend {
-            Backend::File(key) => Ok(key
-                .sign(message)
-                .as_ref()
-                .try_into()
-                .expect("Ed25519 signature length")),
+            Backend::Ed25519(key) => Ok(key.sign(message).as_ref().to_vec()),
+            Backend::MlDsa65(key) => {
+                let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
+                let len = key
+                    .sign(message, &mut signature)
+                    .map_err(|_| anyhow::anyhow!("ML-DSA-65 signing failed"))?;
+                ensure!(
+                    len == ML_DSA_65_SIGNATURE_LEN,
+                    "unexpected ML-DSA-65 signature length {len}"
+                );
+                Ok(signature)
+            }
             Backend::Command(signer) => {
                 let key_id = self.key_id();
+                let algorithm = self.public.algorithm();
                 let signature = signer.run(
                     &SignRequest {
                         context: purpose.context(),
                         key_id: &key_id,
-                        algorithm: "ed25519",
+                        algorithm: algorithm.name(),
                     },
                     message,
                 )?;
-                let signature: [u8; 64] = signature
-                    .as_slice()
-                    .try_into()
-                    .context("external signer returned an invalid Ed25519 signature length")?;
-                UnparsedPublicKey::new(&ED25519, self.public)
-                    .verify(message, &signature)
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "external signer returned a signature that does not verify with its declared public key"
-                        )
-                    })?;
+                ensure!(
+                    signature.len() == algorithm.signature_len(),
+                    "external signer returned an invalid {} signature length",
+                    algorithm.name()
+                );
+                self.public.verify(message, &signature).map_err(|_| {
+                    anyhow::anyhow!(
+                        "external signer returned a signature that does not verify with its declared public key"
+                    )
+                })?;
                 Ok(signature)
             }
         }
@@ -184,8 +372,9 @@ impl Signers {
         let specs = specs.key_specs();
         ensure!(!specs.is_empty(), "at least one signing key is required");
         ensure!(
-            specs.len() <= MAX_SIGNATURES,
-            "at most {MAX_SIGNATURES} signing keys are supported"
+            specs.len() <= 2 * MAX_SIGNATURES,
+            "at most {} signing keys are supported",
+            2 * MAX_SIGNATURES
         );
         let mut keys: Vec<SigningKey> = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -201,7 +390,7 @@ impl Signers {
     }
 
     pub(crate) fn public_keys(&self) -> BTreeSet<PublicKey> {
-        self.0.iter().map(|key| key.public).collect()
+        self.0.iter().map(|key| key.public.clone()).collect()
     }
 
     /// Sign a payload with every key.
@@ -268,8 +457,8 @@ pub(crate) struct Envelope {
     signatures: Vec<EnvelopeSignature>,
 }
 
-/// One signature: the SHA-256 of the raw Ed25519 public key and the
-/// lowercase hexadecimal signature.
+/// One signature: the SHA-256 of the raw public key and the lowercase
+/// hexadecimal signature.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnvelopeSignature {
@@ -278,9 +467,10 @@ pub(crate) struct EnvelopeSignature {
 }
 
 impl EnvelopeSignature {
-    fn new(key: &PublicKey, signature: &[u8; 64]) -> Self {
+    fn new(key: &PublicKey, signature: &[u8]) -> Self {
+        debug_assert_eq!(signature.len(), key.algorithm().signature_len());
         Self {
-            keyid: digest(key),
+            keyid: key.key_id(),
             sig: hex::encode(signature),
         }
     }
@@ -293,7 +483,8 @@ impl EnvelopeSignature {
         validate_digest(&self.keyid)
             .with_context(|| format!("invalid {} signature key ID", domain.what))?;
         ensure!(
-            self.sig.len() == 128
+            self.sig.len().is_multiple_of(2)
+                && is_valid_signature_len(self.sig.len() / 2)
                 && self
                     .sig
                     .bytes()
@@ -304,10 +495,8 @@ impl EnvelopeSignature {
         Ok(())
     }
 
-    fn bytes(&self) -> Result<[u8; 64]> {
-        let mut signature = [0; 64];
-        hex::decode_to_slice(&self.sig, &mut signature)?;
-        Ok(signature)
+    fn bytes(&self) -> Result<Vec<u8>> {
+        Ok(hex::decode(&self.sig)?)
     }
 
     /// Decode a detached signature file in its one accepted byte form.
@@ -426,7 +615,7 @@ impl Envelope {
         verify_signatures(
             domain.what,
             &message,
-            signatures.iter().map(|(id, sig)| (*id, sig)),
+            signatures.iter().map(|(id, sig)| (*id, sig.as_slice())),
             authorized,
             others,
         )
@@ -444,19 +633,19 @@ pub(crate) enum OtherSigners {
 }
 
 /// Verify the signatures of `message` by authorized keys and return those
-/// keys. Each signature names its key by the SHA-256 of the raw Ed25519 public
-/// key. A signature by an authorized key that does not verify rejects the
-/// document, whatever the threshold, so a document never carries a bad
-/// signature by a trusted key.
+/// keys. Each signature names its key by the SHA-256 of the raw public key.
+/// A signature by an authorized key that does not verify rejects the document,
+/// whatever the threshold, so a document never carries a bad signature by a
+/// trusted key.
 pub(crate) fn verify_signatures<'a>(
     what: &str,
     message: &[u8],
-    signatures: impl IntoIterator<Item = (&'a str, &'a [u8; 64])>,
+    signatures: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     authorized: &BTreeSet<PublicKey>,
     others: OtherSigners,
 ) -> Result<BTreeSet<PublicKey>> {
     let by_id: BTreeMap<String, &PublicKey> =
-        authorized.iter().map(|key| (digest(key), key)).collect();
+        authorized.iter().map(|key| (key.key_id(), key)).collect();
     let mut signers = BTreeSet::new();
     for (key_id, signature) in signatures {
         let Some(key) = by_id.get(key_id) else {
@@ -466,10 +655,9 @@ pub(crate) fn verify_signatures<'a>(
             );
             continue;
         };
-        UnparsedPublicKey::new(&ED25519, key)
-            .verify(message, signature)
+        key.verify(message, signature)
             .map_err(|_| anyhow::anyhow!("invalid {what} signature by key {key_id}"))?;
-        signers.insert(**key);
+        signers.insert((*key).clone());
     }
     Ok(signers)
 }
@@ -483,8 +671,15 @@ pub(crate) fn seal(domain: &Domain, payload: &[u8], signers: &Signers) -> Result
 pub(crate) mod tests {
     use super::*;
     use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::ML_DSA_65_SIGNING;
 
     pub(crate) fn key() -> SigningKey {
+        PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .expect("generate ML-DSA-65 key")
+            .into()
+    }
+
+    pub(crate) fn ed25519_key() -> SigningKey {
         let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("generate key");
         Ed25519KeyPair::from_pkcs8(document.as_ref())
             .expect("read generated key")
@@ -497,9 +692,8 @@ pub(crate) mod tests {
     #[test]
     fn ed25519_keys_and_signatures_match_the_golden_fixtures() -> Result<()> {
         let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-        let public: PublicKey = crate::repo::read_key(&golden.join("ed25519-public.der"))?
-            .try_into()
-            .expect("read_key returns 32 bytes");
+        let public = crate::repo::read_key(&golden.join("ed25519-public.der"))?;
+        assert_eq!(public.algorithm(), Algorithm::Ed25519);
         let expected: [u8; 64] = hex::decode(
             std::fs::read_to_string(golden.join("ed25519-catalog-signature.hex"))?.trim(),
         )?
@@ -507,12 +701,14 @@ pub(crate) mod tests {
         .expect("a 64-byte signature");
         let message = CATALOG.message(br#"{"golden":true}"#);
         for name in ["ed25519-pkcs8-v1.der", "ed25519-pkcs8-v2.der"] {
-            let key = SigningKey::from(
-                crate::repo::read_signing_key(&golden.join(name))
-                    .with_context(|| name.to_owned())?,
-            );
+            let key = crate::repo::read_signing_key(&golden.join(name))
+                .with_context(|| name.to_owned())?;
             assert_eq!(key.public_key(), &public, "{name}");
-            assert_eq!(key.sign(Purpose::Catalog, &message)?, expected, "{name}");
+            assert_eq!(
+                key.sign(Purpose::Catalog, &message)?.as_slice(),
+                &expected,
+                "{name}"
+            );
         }
         // Trailing bytes, a public key that does not match the seed, and keys
         // generated by CPS itself.
@@ -521,28 +717,159 @@ pub(crate) mod tests {
         assert!(crate::repo::parse_signing_key(&[v1.as_slice(), &[0]].concat()).is_err());
         *v2.last_mut().expect("a key") ^= 1;
         assert!(crate::repo::parse_signing_key(&v2).is_err());
-        crate::repo::parse_signing_key(&crate::repo::generate_signing_key()?)?;
+        assert_eq!(
+            crate::repo::parse_signing_key(&crate::repo::generate_signing_key()?)?
+                .public_key()
+                .algorithm(),
+            Algorithm::MlDsa65
+        );
+        assert_eq!(
+            crate::repo::parse_signing_key(&crate::repo::generate_ed25519_signing_key()?)?
+                .public_key()
+                .algorithm(),
+            Algorithm::Ed25519
+        );
 
-        let id = digest(&public);
+        let id = public.key_id();
         let signers = verify_signatures(
             "golden",
             &message,
-            [(id.as_str(), &expected)],
-            &BTreeSet::from([public]),
+            [(id.as_str(), expected.as_slice())],
+            &BTreeSet::from([public.clone()]),
             OtherSigners::Reject,
         )?;
-        assert_eq!(signers, BTreeSet::from([public]));
+        assert_eq!(signers, BTreeSet::from([public.clone()]));
         let mut forged = expected;
         forged[0] ^= 1;
         assert!(
             verify_signatures(
                 "golden",
                 &message,
-                [(id.as_str(), &forged)],
+                [(id.as_str(), forged.as_slice())],
                 &BTreeSet::from([public]),
                 OtherSigners::Reject,
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ml_dsa_65_keys_signatures_and_openssl_interoperate() -> Result<()> {
+        let document = crate::repo::generate_signing_key()?;
+        let key = crate::repo::parse_signing_key(&document)?;
+        assert_eq!(key.public_key().algorithm(), Algorithm::MlDsa65);
+        assert_eq!(key.public_key().as_bytes().len(), ML_DSA_65_PUBLIC_KEY_LEN);
+        let spki = key.public_key().spki_der();
+        assert_eq!(crate::repo::parse_public_key(&spki)?, *key.public_key());
+        assert_eq!(signer::cps_public_key(&spki)?, *key.public_key());
+        assert_eq!(
+            signer::cps_public_key(hex::encode(key.public_key().as_bytes()).as_bytes())?,
+            *key.public_key()
+        );
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            STANDARD.encode(&spki)
+        );
+        assert_eq!(signer::cps_public_key(pem.as_bytes())?, *key.public_key());
+
+        // Trailing bytes and wrong key sizes are rejected.
+        assert!(crate::repo::parse_signing_key(&[document.as_slice(), &[0]].concat()).is_err());
+        assert!(crate::repo::parse_public_key(&[spki.as_slice(), &[0]].concat()).is_err());
+        assert!(PublicKey::from_raw(&[0; 33]).is_err());
+
+        // Signing and verification round-trip, and cross-algorithm mismatches fail.
+        let message = CATALOG.message(br#"{"pqc":true}"#);
+        let signature = key.sign(Purpose::Catalog, &message)?;
+        assert_eq!(signature.len(), ML_DSA_65_SIGNATURE_LEN);
+        let id = key.key_id();
+        let verified = verify_signatures(
+            "pqc",
+            &message,
+            [(id.as_str(), signature.as_slice())],
+            &BTreeSet::from([key.public_key().clone()]),
+            OtherSigners::Reject,
+        )?;
+        assert_eq!(verified, BTreeSet::from([key.public_key().clone()]));
+        let mut forged = signature.clone();
+        forged[0] ^= 1;
+        assert!(key.public_key().verify(&message, &forged).is_err());
+        assert!(key.public_key().verify(&message, &[0; 64]).is_err());
+        let ed = ed25519_key();
+        assert!(ed.public_key().verify(&message, &signature).is_err());
+
+        // When OpenSSL supports ML-DSA-65, check bidirectional key and signature
+        // interoperability (OpenSSL's PKCS#8 "both" encoding + SPKI DER + pkeyutl).
+        let supports_mldsa = std::process::Command::new("openssl")
+            .args(["list", "-public-key-algorithms"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains("ML-DSA-65"));
+        if !supports_mldsa {
+            eprintln!("skipping OpenSSL ML-DSA-65 interop: OpenSSL lacks ML-DSA-65");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let ossl_priv = dir.path().join("ossl.der");
+        let ossl_pub = dir.path().join("ossl-pub.der");
+        let msg_path = dir.path().join("msg");
+        let ossl_sig = dir.path().join("ossl.sig");
+        std::fs::write(&msg_path, &message)?;
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "ML-DSA-65",
+                    "-outform",
+                    "DER",
+                    "-out"
+                ])
+                .arg(&ossl_priv)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkey", "-inform", "DER", "-in"])
+                .arg(&ossl_priv)
+                .args(["-pubout", "-outform", "DER", "-out"])
+                .arg(&ossl_pub)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
+                .arg(&ossl_priv)
+                .args(["-keyform", "DER", "-in"])
+                .arg(&msg_path)
+                .args(["-out"])
+                .arg(&ossl_sig)
+                .status()?
+                .success()
+        );
+        let loaded_priv = crate::repo::read_signing_key(&ossl_priv)?;
+        let loaded_pub = crate::repo::read_key(&ossl_pub)?;
+        assert_eq!(loaded_priv.public_key(), &loaded_pub);
+        loaded_pub.verify(&message, &std::fs::read(&ossl_sig)?)?;
+
+        // OpenSSL also verifies CPS's generated key and signature.
+        let cps_pub = dir.path().join("cps-pub.der");
+        let cps_sig = dir.path().join("cps.sig");
+        std::fs::write(&cps_pub, &spki)?;
+        std::fs::write(&cps_sig, &signature)?;
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey"])
+                .arg(&cps_pub)
+                .args(["-keyform", "DER", "-in"])
+                .arg(&msg_path)
+                .args(["-sigfile"])
+                .arg(&cps_sig)
+                .status()?
+                .success()
         );
         Ok(())
     }
@@ -563,12 +890,15 @@ pub(crate) mod tests {
         let private = dir.path().join("builder.der");
         std::fs::write(&private, document.as_ref())?;
         let local = SigningKey::from(Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap());
-        std::fs::write(dir.path().join("builder.pub"), hex::encode(local.public))?;
+        std::fs::write(
+            dir.path().join("builder.pub"),
+            hex::encode(local.public.as_bytes()),
+        )?;
         let script = dir.path().join("sign.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nset -eu\n[ \"$CPS_SIGNER_CONTEXT\" = attestation ] && [ \"$CPS_SIGNER_KEY_ID\" = {} ] || exit 3\nmessage=$(mktemp)\ntrap 'rm -f \"$message\"' EXIT\ncat > \"$message\"\nopenssl pkeyutl -sign -rawin -inkey {} -keyform DER -in \"$message\"\n",
+                "#!/bin/sh\nset -eu\n[ \"$CPS_SIGNER_CONTEXT\" = attestation ] && [ \"$CPS_SIGNER_ALGORITHM\" = ed25519 ] && [ \"$CPS_SIGNER_KEY_ID\" = {} ] || exit 3\nmessage=$(mktemp)\ntrap 'rm -f \"$message\"' EXIT\ncat > \"$message\"\nopenssl pkeyutl -sign -rawin -inkey {} -keyform DER -in \"$message\"\n",
                 local.key_id(),
                 private.display()
             ),
@@ -595,11 +925,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ml_dsa_65_external_signer_signs_and_verifies() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let supports_mldsa = std::process::Command::new("openssl")
+            .args(["list", "-public-key-algorithms"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains("ML-DSA-65"));
+        if !supports_mldsa {
+            eprintln!("skipping: openssl lacks ML-DSA-65");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let private = dir.path().join("pqc.der");
+        let public = dir.path().join("pqc.pub");
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "ML-DSA-65",
+                    "-outform",
+                    "DER",
+                    "-out"
+                ])
+                .arg(&private)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkey", "-inform", "DER", "-in"])
+                .arg(&private)
+                .args(["-pubout", "-outform", "DER", "-out"])
+                .arg(&public)
+                .status()?
+                .success()
+        );
+        let local = crate::repo::read_signing_key(&private)?;
+        let script = dir.path().join("sign.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$CPS_SIGNER_CONTEXT\" = catalog ] && [ \"$CPS_SIGNER_ALGORITHM\" = ml-dsa-65 ] && [ \"$CPS_SIGNER_KEY_ID\" = {} ] || exit 3\nmessage=$(mktemp)\ntrap 'rm -f \"$message\"' EXIT\ncat > \"$message\"\nopenssl pkeyutl -sign -rawin -inkey {} -keyform DER -in \"$message\"\n",
+                local.key_id(),
+                private.display()
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let descriptor = dir.path().join("pqc.signer.kdl");
+        std::fs::write(
+            &descriptor,
+            format!(
+                "schema-version 1 kind=\"signer\"\ncommand \"{}\"\npublic-key \"pqc.pub\"\ntimeout-seconds 5\n",
+                script.display()
+            ),
+        )?;
+        let external = SigningKey::open(Path::new(&format!("command:{}", descriptor.display())))?;
+        assert_eq!(external.public_key(), local.public_key());
+        let sig = external.sign(Purpose::Catalog, b"catalog root")?;
+        assert_eq!(sig.len(), ML_DSA_65_SIGNATURE_LEN);
+        local.public_key().verify(b"catalog root", &sig)?;
+        Ok(())
+    }
+
+    #[test]
     fn envelopes_have_one_byte_form_and_accept_only_authorized_signatures() -> Result<()> {
         let first = key();
-        let second = key();
+        let second = ed25519_key();
         let payload = br#"{"format":1}"#;
-        let signers = Signers::from(vec![key(), key()]);
+        let signers = Signers::from(vec![key(), ed25519_key()]);
         let sealed = seal(&CATALOG, payload, &signers)?.encode()?;
         let envelope = Envelope::decode(&CATALOG, &sealed)?;
         assert_eq!(envelope.validate(&CATALOG)?, payload);
@@ -608,7 +1004,7 @@ pub(crate) mod tests {
             signers.public_keys()
         );
         // A signature by a key outside the authorized set rejects the envelope.
-        let partial = BTreeSet::from([*signers.0[0].public_key()]);
+        let partial = BTreeSet::from([signers.0[0].public_key().clone()]);
         assert!(envelope.verify(&CATALOG, &partial).is_err());
         // Another domain's signature does not verify.
         let other = Envelope::new(&TRUST_ROOT, payload, envelope.signatures.clone())?;
@@ -626,13 +1022,14 @@ pub(crate) mod tests {
         let mut unsorted = envelope.clone();
         unsorted.signatures.reverse();
         assert!(Envelope::decode(&CATALOG, &unsorted.encode()?).is_err());
-        let detached = serde_json::to_vec(&EnvelopeSignature::new(
-            first.public_key(),
-            &first.sign(Purpose::Catalog, b"x")?,
-        ))?;
-        EnvelopeSignature::decode(&CATALOG, &detached)?;
+        for signer in [&first, &second] {
+            let detached = serde_json::to_vec(&EnvelopeSignature::new(
+                signer.public_key(),
+                &signer.sign(Purpose::Catalog, b"x")?,
+            ))?;
+            EnvelopeSignature::decode(&CATALOG, &detached)?;
+        }
         assert!(Signers::open(&Vec::<PathBuf>::new()).is_err());
-        drop(second);
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CatalogCheckpoint, CatalogPin, Published,
+    CatalogCheckpoint, CatalogPin, PublicKey, Published,
     keys::trust::{self, Freshness},
     read_current_catalog, read_object, read_selected_catalog, read_trust_root,
 };
@@ -15,7 +15,7 @@ use crate::{
 
 pub(crate) struct BuildEvidence {
     pub(super) attestations: BTreeMap<String, String>,
-    pub(super) publisher_keys: Vec<[u8; 32]>,
+    pub(super) publisher_keys: Vec<PublicKey>,
     pub(crate) history: CatalogCheckpoint,
 }
 

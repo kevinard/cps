@@ -7,8 +7,9 @@ documents that are signed or digested, and records CPS keeps across
 versions. Golden fixtures under [`tests/golden`](../../tests/golden) pin
 canonical package manifests (`package-manifest.kdl`) and Ed25519
 keys/signatures (`ed25519-*.der`, `ed25519-catalog-signature.hex`), and unit
-tests check that CPS writes them byte for byte. A change to one of these
-fixtures is a format change.
+tests check that CPS writes them byte for byte and interoperates with OpenSSL
+on both Ed25519 and ML-DSA-65. A change to one of these fixtures is a format
+change.
 
 ## On this page
 
@@ -85,13 +86,15 @@ these properties in this order, each only when set: `publisher`, `version`,
 
 ## Signed envelopes
 
-CPS signs documents in two envelopes, both with Ed25519 and both accepted in
-one byte form only. A signature names its key by the lowercase hexadecimal
-SHA-256 of the raw 32-byte public key, and signatures are sorted by unique
-key ID. Readers never skip an entry they cannot decode or reinterpret
-another spelling. Every reader checks signatures with the same rule: a
-signature by an authorized key must verify, or the document is rejected,
-whatever the threshold.
+CPS signs documents in two envelopes using ML-DSA-65 (and verifies legacy
+Ed25519 keys and signatures during rotation and for historical build
+attestations), both accepted in one byte form only. A signature names its key
+by the lowercase hexadecimal SHA-256 of the raw public key bytes (1952 bytes
+for ML-DSA-65, 32 bytes for Ed25519), and signatures are sorted by unique key
+ID. Readers never skip an entry they cannot decode or reinterpret another
+spelling. Every reader checks signatures with the same rule: a signature by an
+authorized key must verify, or the document is rejected, whatever the
+threshold.
 
 | Envelope | Signs | Specification |
 | --- | --- | --- |

@@ -32,8 +32,8 @@ use crate::kdl_format::signer::{SignerDescriptor, read_signer};
 use crate::repo::{parse_public_key, read_limited};
 
 pub(crate) const PROTOCOL_VERSION: &str = "1";
-/// Large enough for an RSA-8192 signature.
-const SIGNATURE_LIMIT: usize = 2048;
+/// Large enough for ML-DSA-65 (3309 bytes) and RSA-8192 (1024 bytes).
+const SIGNATURE_LIMIT: usize = 8192;
 const PUBLIC_KEY_LIMIT: u64 = 16 * 1024;
 
 /// Where a signing key comes from, as given on the command line.
@@ -187,16 +187,16 @@ impl CommandSigner {
 /// Ed25519 DER SubjectPublicKeyInfo as used for CPS trust keys, or the
 /// 64-digit hexadecimal Ed25519 form used in TUF metadata.
 pub(crate) fn tuf_public_key(bytes: &[u8]) -> Result<Key> {
-    if let Ok(key) = parse_public_key(bytes) {
-        return ed25519_tuf_key(key);
+    if let Ok(super::PublicKey::Ed25519(key)) = parse_public_key(bytes) {
+        return ed25519_tuf_key(&key);
     }
     let text = std::str::from_utf8(bytes)
         .context("expected a PEM, DER, or hexadecimal public key")?
         .trim();
     if let Some(der) = pem_public_key(text)?
-        && let Ok(key) = parse_public_key(&der)
+        && let Ok(super::PublicKey::Ed25519(key)) = parse_public_key(&der)
     {
-        return ed25519_tuf_key(key);
+        return ed25519_tuf_key(&key);
     }
     let mut key = Key::from_str(text).map_err(|error| anyhow::anyhow!("{error}"))?;
     // Key IDs hash the encoded text. Re-encode so a PEM file from another
@@ -215,12 +215,20 @@ fn ed25519_tuf_key(key: &[u8]) -> Result<Key> {
     Key::from_str(&hex::encode(key)).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-/// Read an Ed25519 public key in DER, PEM, or hexadecimal form.
-pub(crate) fn ed25519_public_key(bytes: &[u8]) -> Result<[u8; 32]> {
-    match tuf_public_key(bytes)? {
-        Key::Ed25519 { keyval, .. } => Ok(keyval.public.as_ref().try_into()?),
-        _ => bail!("expected an Ed25519 public key"),
+/// Read an Ed25519 or ML-DSA-65 public key in DER, PEM, or hexadecimal form.
+pub(crate) fn cps_public_key(bytes: &[u8]) -> Result<super::PublicKey> {
+    if let Ok(key) = parse_public_key(bytes) {
+        return Ok(key);
     }
+    let text = std::str::from_utf8(bytes)
+        .context("expected an Ed25519 or ML-DSA-65 public key in DER, PEM, or hexadecimal form")?
+        .trim();
+    if let Some(der) = pem_public_key(text)? {
+        return parse_public_key(&der);
+    }
+    let raw = hex::decode(text)
+        .context("expected an Ed25519 or ML-DSA-65 public key in DER, PEM, or hexadecimal form")?;
+    super::PublicKey::from_raw(&raw)
 }
 
 fn pem_public_key(text: &str) -> Result<Option<Vec<u8>>> {

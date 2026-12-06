@@ -80,7 +80,7 @@ and root install scripts.
 Layered cryptography separates package signing, build verification, and mirror
 transport.
 
-- [Signed catalogs and threshold trust roots](publisher/publishing.md) — Publish sharded Ed25519 catalogs under offline root keys with automatic client rotation and recovery.
+- [Signed catalogs and threshold trust roots](publisher/publishing.md) — Publish sharded ML-DSA-65 catalogs under offline root keys with automatic client rotation and recovery.
 - [HSM, PKCS#11, and KMS signers](publisher/mirrors.md#external-signer-protocol) — Keep publisher and mirror signing keys off disk behind a pluggable external signer protocol.
 - [Build attestations and independent rebuilds](publisher/rebuilds.md) — Archive build inputs, verify worker-signed attestations, track reproducibility asynchronously, and enforce client build trust.
 - [TUF mirrors, deltas, replicas, and LAN caches](publisher/mirrors.md) — Serve signed HTTPS origins with payload deltas, full replicas, and NGINX read-through caches.

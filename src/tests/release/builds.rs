@@ -1835,7 +1835,7 @@ build architecture="x86_64" epoch=1700000000 {{
         Some(crate::ReproducibilityState::Reproducible),
     )?;
     assert_eq!(repro.len(), 2);
-    let expected_witness = digest(&crate::repo::read_key(&witness.public)?);
+    let expected_witness = crate::repo::read_key(&witness.public)?.key_id();
     assert!(repro.iter().all(|entry| {
         entry.reason.is_none() && entry.witness_key.as_deref() == Some(expected_witness.as_str())
     }));

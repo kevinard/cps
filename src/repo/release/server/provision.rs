@@ -56,12 +56,15 @@ pub(crate) fn init_publisher(output: &Path, publisher: &str) -> Result<()> {
         let mut keys = std::collections::HashMap::new();
         let mut roles = std::collections::HashMap::new();
         let tuf_root_key = offline.join("tuf-root.der");
-        let root_document = generate(&tuf_root_key)?;
+        let root_document = generate_tuf(&tuf_root_key)?;
         for (role, document) in [
             (RoleType::Root, root_document.clone()),
-            (RoleType::Targets, generate(&tuf.join("targets.der"))?),
-            (RoleType::Snapshot, generate(&tuf.join("snapshot.der"))?),
-            (RoleType::Timestamp, generate(&tuf.join("timestamp.der"))?),
+            (RoleType::Targets, generate_tuf(&tuf.join("targets.der"))?),
+            (RoleType::Snapshot, generate_tuf(&tuf.join("snapshot.der"))?),
+            (
+                RoleType::Timestamp,
+                generate_tuf(&tuf.join("timestamp.der"))?,
+            ),
         ] {
             let key = parse_keypair(&document)?.tuf_key();
             let id = key.key_id()?;
@@ -75,7 +78,7 @@ pub(crate) fn init_publisher(output: &Path, publisher: &str) -> Result<()> {
             );
             keys.insert(id, key);
         }
-        generate(&tuf.join("objects.der"))?;
+        generate_tuf(&tuf.join("objects.der"))?;
         let root = Root {
             spec_version: "1.0.0".to_owned(),
             consistent_snapshot: true,
@@ -104,14 +107,21 @@ pub(crate) fn init_publisher(output: &Path, publisher: &str) -> Result<()> {
 }
 
 fn generate(path: &Path) -> Result<Vec<u8>> {
-    let document = crate::repo::generate_signing_key()?;
+    write_key(path, &crate::repo::generate_signing_key()?)
+}
+
+fn generate_tuf(path: &Path) -> Result<Vec<u8>> {
+    write_key(path, &crate::repo::generate_ed25519_signing_key()?)
+}
+
+fn write_key(path: &Path, document: &[u8]) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(&document)?;
+    file.write_all(document)?;
     file.sync_all()?;
-    Ok(document)
+    Ok(document.to_vec())
 }

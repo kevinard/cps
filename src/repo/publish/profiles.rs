@@ -20,8 +20,8 @@ use crate::{
 };
 
 use crate::repo::{
-    Catalog, CatalogLineage, CatalogPin, Published, ReleaseAdvisory, ReleaseProfile, Snapshot,
-    catalog_snapshot, read_catalog, read_package, read_trust_root, snapshot,
+    Catalog, CatalogLineage, CatalogPin, PublicKey, Published, ReleaseAdvisory, ReleaseProfile,
+    Snapshot, catalog_snapshot, read_catalog, read_package, read_trust_root, snapshot,
 };
 
 type Composition = (BTreeMap<String, Installed>, BTreeMap<String, Managed>);
@@ -39,7 +39,7 @@ impl<'a> CompanionCatalogs<'a> {
     fn load(
         companion: &'a Companion,
         previous: Option<&CatalogPin>,
-        primary_keys: &[[u8; 32]],
+        primary_keys: &[PublicKey],
     ) -> Result<Self> {
         let config = &companion.config;
         let key = read_trust_root(&config.trust_key)?;

@@ -18,7 +18,7 @@ use crate::{
     },
     image::root::Root,
     kdl_format::build,
-    model::{FileDigest, digest, digest_reader, validate_digest, validate_summary},
+    model::{FileDigest, digest_reader, validate_digest, validate_summary},
 };
 
 use crate::repo::{
@@ -383,15 +383,12 @@ fn verify_rebuild_in_catalog(
     let verified_witness = if let Some(witness_key) = witness_key {
         let key = read_key(witness_key)?;
         ensure!(
-            !catalog
-                .publisher_keys()
-                .iter()
-                .any(|publisher| publisher.as_slice() == key),
+            !catalog.publisher_keys().contains(&key),
             "publisher keys cannot serve as rebuild witnesses"
         );
         let envelope = read_limited(bundle.file("attestation.json")?, ATTESTATION_LIMIT)?;
         build.check_witness(&envelope, &key)?;
-        Some(digest(&key))
+        Some(key.key_id())
     } else {
         None
     };
