@@ -89,7 +89,7 @@ with `sudo cps boot discard-trial`.
 Without a CPS-managed machine, you can still try CPS locally from a source
 checkout without root privileges. You need the
 [CPS build prerequisites](developer/README.md#build-cps) and `openssl` with
-Ed25519 support.
+ML-DSA-65 (or Ed25519) support.
 
 From the repository root, this builds `cps`, creates a throwaway signing key and
 local repository, publishes a one-file package, installs it into an empty
@@ -104,7 +104,7 @@ cd "$work"
 mkdir -p proto/usr/share/cps-demo
 printf 'Hello from Canopa\n' > proto/usr/share/cps-demo/hello
 
-openssl genpkey -algorithm ED25519 -outform DER -out private.der
+openssl genpkey -algorithm ML-DSA-65 -outform DER -out private.der
 "$cps" repo trust init --repo repo --publisher canopa --key private.der
 
 cat > hello.kdl <<'MANIFEST'

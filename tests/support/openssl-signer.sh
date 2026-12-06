@@ -13,7 +13,7 @@ message=$(mktemp)
 trap 'rm -f -- "$message"' EXIT
 cat > "$message"
 case ${CPS_SIGNER_ALGORITHM:-} in
-    ed25519) openssl pkeyutl -sign -rawin -inkey "$1" -in "$message" ;;
+    ed25519 | ml-dsa-65) openssl pkeyutl -sign -rawin -inkey "$1" -in "$message" ;;
     rsassa-pss-sha256)
         openssl dgst -sha256 -sign "$1" -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest \
             -binary "$message" ;;

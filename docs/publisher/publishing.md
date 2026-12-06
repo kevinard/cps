@@ -57,11 +57,11 @@ versions expire after one year by default (override with `--expires`).
 
 ### A single-key repository
 
-For local testing, one Ed25519 key acts as both root key and catalog key:
+For local testing, one ML-DSA-65 key acts as both root key and catalog key:
 
 ```sh
 umask 077
-openssl genpkey -algorithm ED25519 -outform DER -out private.der
+openssl genpkey -algorithm ML-DSA-65 -outform DER -out private.der
 cps repo trust init --repo repo --publisher canopa --key private.der
 ```
 
@@ -71,12 +71,12 @@ This writes `repo/trust/1.json` and prints the key's SHA-256 fingerprint.
 
 In production, keep offline root keys separate from online catalog keys and
 require multiple signers (for example, 2-of-3 root keys and 2-of-2 catalog
-keys). Each holder generates an Ed25519 key on their own machine and shares only
+keys). Each holder generates an ML-DSA-65 key on their own machine and shares only
 the `.pub` file:
 
 ```sh
 umask 077
-openssl genpkey -algorithm ED25519 -outform DER -out root-a.der
+openssl genpkey -algorithm ML-DSA-65 -outform DER -out root-a.der
 openssl pkey -inform DER -in root-a.der -pubout -outform DER -out root-a.pub
 ```
 
@@ -375,7 +375,7 @@ The root envelope is canonical compact JSON (padded standard base64, lowercase
 hex, no escapes, signatures sorted by unique key ID):
 
 ```json
-{"signed":"<base64 of the root payload>","signatures":[{"keyid":"<SHA-256 of the Ed25519 public key>","sig":"<128 lowercase hex digits>"}]}
+{"signed":"<base64 of the root payload>","signatures":[{"keyid":"<SHA-256 of the raw public key>","sig":"<lowercase hex signature: 6618 digits for ML-DSA-65, 128 for Ed25519>"}]}
 ```
 
 Each signature covers `cps signed catalog root v1`, a newline, and the decoded

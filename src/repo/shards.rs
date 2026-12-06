@@ -451,7 +451,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let write = |name: &str, key: &crate::repo::keys::SigningKey| -> Result<_> {
             let path = dir.path().join(name);
-            std::fs::write(&path, hex::encode(key.public_key()))?;
+            std::fs::write(&path, hex::encode(key.public_key().as_bytes()))?;
             Ok(path)
         };
         let root_public = [write("root", &root_key)?];

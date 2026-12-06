@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use aws_lc_rs::signature::Ed25519KeyPair;
+use aws_lc_rs::signature::{Ed25519KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -63,7 +63,10 @@ pub(crate) use publish::{publish, publish_bundle, publish_release_default};
 use publish::{rebuild, source_archive};
 
 mod keys;
-pub(crate) use keys::PublicKey;
+pub(crate) use keys::{
+    ED25519_PUBLIC_KEY_LEN, ED25519_SPKI_PREFIX, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SPKI_PREFIX,
+    PublicKey, is_valid_signature_len,
+};
 pub(crate) use keys::{KeySpecs, trust::TrustDraft};
 pub(crate) use keys::{OtherSigners, Purpose, SigningKey, verify_signatures};
 use keys::{
@@ -711,7 +714,7 @@ impl Catalog {
 
     /// Every root and catalog key in the catalog's verified trust history.
     pub(crate) fn publisher_keys(&self) -> Vec<PublicKey> {
-        self.trust_keys.iter().copied().collect()
+        self.trust_keys.iter().cloned().collect()
     }
 
     fn take_build_evidence(&mut self, hash: &str) -> Result<BuildEvidence> {
@@ -1416,16 +1419,18 @@ fn check_catalog_sequence(previous: u64, next: u64) -> Result<()> {
     Ok(())
 }
 
-const PUBLIC_KEY_DER_LEN: u64 = 44;
+const PUBLIC_KEY_DER_LIMIT: u64 = 16 * 1024;
+const SIGNING_KEY_DER_LIMIT: u64 = 16 * 1024;
 
 fn read_key_der(path: &Path) -> Result<Vec<u8>> {
-    (|| read_limited(File::open(path)?, PUBLIC_KEY_DER_LEN))()
+    (|| read_limited(File::open(path)?, PUBLIC_KEY_DER_LIMIT))()
         .with_context(|| format!("reading public key {}", path.display()))
 }
 
-/// Read a raw Ed25519 public key from a DER file, such as a builder key.
-pub(crate) fn read_key(path: &Path) -> Result<Vec<u8>> {
-    parse_public_key(&read_key_der(path)?).map(<[u8]>::to_vec)
+/// Read an Ed25519 or ML-DSA-65 public key from a DER file, such as a builder key.
+pub(crate) fn read_key(path: &Path) -> Result<PublicKey> {
+    parse_public_key(&read_key_der(path)?)
+        .with_context(|| format!("reading public key {}", path.display()))
 }
 
 /// Read a publisher's pinned trust root file. Its signatures are checked
@@ -1475,14 +1480,24 @@ pub(crate) fn repository_publisher(repo: &Path) -> Result<String> {
     Ok(store.verified.current().publisher.clone())
 }
 
-fn parse_public_key(bytes: &[u8]) -> Result<&[u8]> {
-    // SubjectPublicKeyInfo for Ed25519, as emitted by openssl pkey -pubout -outform DER.
-    const PREFIX: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
-    let key = bytes
-        .strip_prefix(PREFIX)
-        .context("expected an Ed25519 DER public key")?;
-    ensure!(key.len() == 32, "invalid Ed25519 public key length");
-    Ok(key)
+fn parse_public_key(bytes: &[u8]) -> Result<PublicKey> {
+    // SubjectPublicKeyInfo for Ed25519 or ML-DSA-65, as emitted by
+    // `openssl pkey -pubout -outform DER`.
+    if let Some(key) = bytes.strip_prefix(ED25519_SPKI_PREFIX) {
+        ensure!(
+            key.len() == ED25519_PUBLIC_KEY_LEN,
+            "invalid Ed25519 public key length"
+        );
+        return PublicKey::from_raw(key);
+    }
+    if let Some(key) = bytes.strip_prefix(ML_DSA_65_SPKI_PREFIX) {
+        ensure!(
+            key.len() == ML_DSA_65_PUBLIC_KEY_LEN,
+            "invalid ML-DSA-65 public key length"
+        );
+        return PublicKey::from_raw(key);
+    }
+    anyhow::bail!("expected an Ed25519 or ML-DSA-65 DER public key")
 }
 
 /// The PKCS#8 v1 prefix of an Ed25519 private key, as OpenSSL writes it; the
@@ -1494,32 +1509,80 @@ const PKCS8_V1: &[u8] = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x
 const PKCS8_V2: &[u8] = b"\x30\x51\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
 const PKCS8_V2_PUBLIC: &[u8] = b"\x81\x21\x00";
 
-/// Read an Ed25519 private key in DER PKCS#8: version 1 as OpenSSL writes it,
-/// or version 2 with a public key that must match the seed. CPS parses these
-/// exact layouts itself, so which keys load does not depend on the crypto
-/// library.
-pub(crate) fn read_signing_key(path: &Path) -> Result<Ed25519KeyPair> {
-    let bytes = read_limited(File::open(path)?, 1024)
+/// Read an Ed25519 or ML-DSA-65 private key in DER PKCS#8.
+///
+/// Ed25519 keys are parsed in their exact v1 and v2 layouts so which keys load
+/// does not depend on the crypto library. ML-DSA-65 keys accept RFC 9881
+/// PKCS#8 encodings (seed, expanded, or both, checked for consistency).
+pub(crate) fn read_signing_key(path: &Path) -> Result<SigningKey> {
+    let bytes = read_limited(File::open(path)?, SIGNING_KEY_DER_LIMIT)
         .with_context(|| format!("reading signing key {}", path.display()))?;
     parse_signing_key(&bytes).with_context(|| format!("reading signing key {}", path.display()))
 }
 
-pub(crate) fn parse_signing_key(bytes: &[u8]) -> Result<Ed25519KeyPair> {
-    let invalid = || anyhow::anyhow!("expected an Ed25519 PKCS#8 private key in DER");
+pub(crate) fn parse_signing_key(bytes: &[u8]) -> Result<SigningKey> {
+    let invalid = || anyhow::anyhow!("expected an Ed25519 or ML-DSA-65 PKCS#8 private key in DER");
     if let Some(seed) = bytes.strip_prefix(PKCS8_V1) {
         ensure!(seed.len() == 32, invalid());
-        return Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| invalid());
+        return Ed25519KeyPair::from_seed_unchecked(seed)
+            .map(SigningKey::from)
+            .map_err(|_| invalid());
     }
-    let rest = bytes.strip_prefix(PKCS8_V2).ok_or_else(invalid)?;
-    let (seed, rest) = rest.split_at_checked(32).ok_or_else(invalid)?;
-    let public = rest.strip_prefix(PKCS8_V2_PUBLIC).ok_or_else(invalid)?;
-    ensure!(public.len() == 32, invalid());
-    Ed25519KeyPair::from_seed_and_public_key(seed, public)
-        .map_err(|_| anyhow::anyhow!("the Ed25519 public key does not match the seed"))
+    if let Some(rest) = bytes.strip_prefix(PKCS8_V2) {
+        let (seed, rest) = rest.split_at_checked(32).ok_or_else(invalid)?;
+        let public = rest.strip_prefix(PKCS8_V2_PUBLIC).ok_or_else(invalid)?;
+        ensure!(public.len() == 32, invalid());
+        return Ed25519KeyPair::from_seed_and_public_key(seed, public)
+            .map(SigningKey::from)
+            .map_err(|_| anyhow::anyhow!("the Ed25519 public key does not match the seed"));
+    }
+    ensure!(has_exact_der_sequence_len(bytes), invalid());
+    PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, bytes)
+        .map(SigningKey::from)
+        .map_err(|_| invalid())
 }
 
-/// A new Ed25519 private key in DER PKCS#8 version 1, the form OpenSSL writes.
+/// Check that `bytes` consists of a single DER SEQUENCE with no trailing bytes.
+fn has_exact_der_sequence_len(bytes: &[u8]) -> bool {
+    let Some((&0x30, rest)) = bytes.split_first() else {
+        return false;
+    };
+    let Some((&tag, tail)) = rest.split_first() else {
+        return false;
+    };
+    let (body_len, body) = match tag {
+        0x00..=0x7f => (usize::from(tag), tail),
+        0x81 => match tail.split_first() {
+            Some((&len, body)) if len >= 0x80 => (usize::from(len), body),
+            _ => return false,
+        },
+        0x82 => match tail.split_first_chunk::<2>() {
+            Some((&[hi, lo], body)) => {
+                let len = usize::from(u16::from_be_bytes([hi, lo]));
+                if len < 0x100 {
+                    return false;
+                }
+                (len, body)
+            }
+            None => return false,
+        },
+        _ => return false,
+    };
+    body.len() == body_len
+}
+
+/// A new ML-DSA-65 private key in DER PKCS#8 version 1 (seed form).
 pub(crate) fn generate_signing_key() -> Result<Vec<u8>> {
+    let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+        .map_err(|_| anyhow::anyhow!("generating an ML-DSA-65 key"))?;
+    let document = key
+        .to_pkcs8v1()
+        .map_err(|_| anyhow::anyhow!("encoding an ML-DSA-65 key"))?;
+    Ok(document.as_ref().to_vec())
+}
+
+/// A new Ed25519 private key in DER PKCS#8 version 1, for TUF mirror roles.
+pub(crate) fn generate_ed25519_signing_key() -> Result<Vec<u8>> {
     let mut seed = [0; 32];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed)
         .map_err(|_| anyhow::anyhow!("generating an Ed25519 key"))?;

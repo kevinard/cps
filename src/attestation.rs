@@ -16,8 +16,8 @@ use crate::{
     },
     model::{Action, FileDigest, Manifest, Version, digest, validate_digest, validate_name},
     repo::{
-        MANIFEST_LIMIT, OtherSigners, PublicKey, Purpose, SigningKey, read_key, read_limited,
-        trust_root_keys, verify_signatures,
+        MANIFEST_LIMIT, OtherSigners, PublicKey, Purpose, SigningKey, is_valid_signature_len,
+        read_key, read_limited, trust_root_keys, verify_signatures,
     },
 };
 
@@ -54,7 +54,7 @@ impl BuildRuns {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BuildTrust {
     minimum_builders: usize,
-    keys: BTreeSet<[u8; 32]>,
+    keys: BTreeSet<PublicKey>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_reproducible: bool,
 }
@@ -67,9 +67,7 @@ impl BuildTrust {
         );
         let mut keys = BTreeSet::new();
         for path in paths {
-            let key = read_key(path)?
-                .try_into()
-                .expect("read_key checks the key length");
+            let key = read_key(path)?;
             ensure!(keys.insert(key), "duplicate builder key {}", path.display());
         }
         let trust = Self {
@@ -95,9 +93,9 @@ impl BuildTrust {
         Ok(())
     }
 
-    pub(crate) fn check_publisher_key(&self, key: &[u8]) -> Result<()> {
+    pub(crate) fn check_publisher_key(&self, key: &PublicKey) -> Result<()> {
         ensure!(
-            !self.keys.iter().any(|builder| builder.as_slice() == key),
+            !self.keys.contains(key),
             "builder and publisher must use distinct keys"
         );
         Ok(())
@@ -121,7 +119,9 @@ impl BuildTrust {
         let valid = verify_signatures(
             "build attestation",
             &pae(&payload),
-            signatures.iter().map(|(id, sig)| (id.as_str(), sig)),
+            signatures
+                .iter()
+                .map(|(id, sig)| (id.as_str(), sig.as_slice())),
             &self.keys,
             OtherSigners::Ignore,
         )?
@@ -179,9 +179,9 @@ struct Envelope {
     signatures: Vec<Signature>,
 }
 
-/// A DSSE signature: `keyid` is the SHA-256 of the raw Ed25519 public key in
-/// lowercase hexadecimal and `sig` the standard padded base64 of the 64-byte
-/// signature.
+/// A DSSE signature: `keyid` is the SHA-256 of the raw public key in
+/// lowercase hexadecimal and `sig` the standard padded base64 of the raw
+/// signature (64 bytes for Ed25519, 3309 bytes for ML-DSA-65).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Signature {
@@ -335,8 +335,8 @@ impl VerifiedBuild {
     pub(crate) fn is_reproducible(&self) -> bool {
         self.identical_runs >= 2 || self.signatures.len() >= 2
     }
-    pub(crate) fn add_witness(&mut self, bytes: &[u8], key: &[u8]) -> Result<()> {
-        let builder = digest(key);
+    pub(crate) fn add_witness(&mut self, bytes: &[u8], key: &PublicKey) -> Result<()> {
+        let builder = key.key_id();
         ensure!(
             !self.signatures.contains_key(&builder),
             "duplicate build signer"
@@ -498,11 +498,12 @@ fn published_manifest_digest(
 }
 
 /// The signatures of a DSSE envelope by key ID, in key ID order.
-type Signatures = Vec<(String, [u8; 64])>;
+type Signatures = Vec<(String, Vec<u8>)>;
 
 /// Decode an attestation envelope in its one accepted byte form: canonical
 /// JSON, standard padded base64, and 1 to MAX_BUILDERS signatures sorted by
-/// unique key ID, each exactly 64 bytes. Nothing is skipped or reinterpreted.
+/// unique key ID, each 64 bytes (Ed25519) or 3309 bytes (ML-DSA-65). Nothing
+/// is skipped or reinterpreted.
 fn decode_envelope(bytes: &[u8]) -> Result<(Vec<u8>, Signatures)> {
     let signed: Envelope = serde_json::from_slice(bytes).context("invalid DSSE envelope")?;
     ensure!(
@@ -527,9 +528,11 @@ fn decode_envelope(bytes: &[u8]) -> Result<(Vec<u8>, Signatures)> {
                 .is_none_or(|(last, _)| *last < entry.keyid),
             "attestation signatures must be sorted by unique key ID"
         );
-        let signature = decode(&entry.sig)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("an attestation signature is 64 bytes"))?;
+        let signature = decode(&entry.sig)?;
+        ensure!(
+            is_valid_signature_len(signature.len()),
+            "invalid attestation signature length"
+        );
         signatures.push((entry.keyid, signature));
     }
     Ok((payload, signatures))
@@ -537,12 +540,9 @@ fn decode_envelope(bytes: &[u8]) -> Result<(Vec<u8>, Signatures)> {
 
 /// Verify the signature of one builder key and return the payload and that
 /// signature.
-fn verify_envelope(bytes: &[u8], builder_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+fn verify_envelope(bytes: &[u8], builder_key: &PublicKey) -> Result<(Vec<u8>, Vec<u8>)> {
     let (payload, signatures) = decode_envelope(bytes)?;
-    let key: PublicKey = builder_key
-        .try_into()
-        .context("a builder key is a raw 32-byte Ed25519 key")?;
-    let id = digest(&key);
+    let id = builder_key.key_id();
     let (_, signature) = signatures
         .iter()
         .find(|(signer, _)| *signer == id)
@@ -552,18 +552,18 @@ fn verify_envelope(bytes: &[u8], builder_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>
     verify_signatures(
         "builder attestation",
         &pae(&payload),
-        [(id.as_str(), signature)],
-        &BTreeSet::from([key]),
+        [(id.as_str(), signature.as_slice())],
+        &BTreeSet::from([builder_key.clone()]),
         OtherSigners::Reject,
     )?;
-    Ok((payload, signature.to_vec()))
+    Ok((payload, signature.clone()))
 }
 
 /// Verify a build bundle against the builder key and the reviewed recipe digest.
 /// Returns the expanded manifest of each output, in recipe order.
 pub(crate) fn verify_bundle(
     bundle: &Root,
-    builder_key: &[u8],
+    builder_key: &PublicKey,
     reviewed_recipe: &str,
 ) -> Result<(Vec<Manifest>, VerifiedBuild)> {
     validate_digest(reviewed_recipe).context("invalid reviewed recipe digest")?;
@@ -587,7 +587,7 @@ pub(crate) fn verify_bundle(
         manifests,
         VerifiedBuild {
             payload,
-            signatures: BTreeMap::from([(digest(builder_key), signature)]),
+            signatures: BTreeMap::from([(builder_key.key_id(), signature)]),
             artifacts,
             recipe_sha256: reviewed_recipe.to_owned(),
             recipe,
@@ -716,15 +716,14 @@ impl RebuildEvidence {
         Ok(claimed_artifacts(&manifests, claimed, &bundle.subdir("proto")?)?.0)
     }
 
-    pub(crate) fn check_witness(&self, envelope: &[u8], key: &[u8]) -> Result<()> {
-        let public: PublicKey = key
-            .try_into()
-            .context("a builder key is a raw 32-byte Ed25519 key")?;
+    pub(crate) fn check_witness(&self, envelope: &[u8], key: &PublicKey) -> Result<()> {
         let signed = verify_signatures(
             "admitted build attestation",
             &pae(&self.payload),
-            self.signatures.iter().map(|(id, sig)| (id.as_str(), sig)),
-            &BTreeSet::from([public]),
+            self.signatures
+                .iter()
+                .map(|(id, sig)| (id.as_str(), sig.as_slice())),
+            &BTreeSet::from([key.clone()]),
             OtherSigners::Ignore,
         )?;
         ensure!(
@@ -824,7 +823,7 @@ fn subjects(input: Vec<Subject>) -> Result<BTreeMap<String, FileDigest>> {
 mod tests {
     use super::*;
     use crate::kdl_format::parse_manifest;
-    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::signature::Ed25519KeyPair;
 
     #[test]
     fn attestation_envelopes_have_one_spelling() -> Result<()> {
@@ -835,7 +834,10 @@ mod tests {
         let good = envelope(b"{}", [(a.as_str(), sa.as_slice()), (b.as_str(), &sb)])?;
         let (payload, signatures) = decode_envelope(&good)?;
         assert_eq!(payload, b"{}");
-        assert_eq!(signatures, [(a.clone(), sa), (b.clone(), sb)]);
+        assert_eq!(
+            signatures,
+            [(a.clone(), sa.to_vec()), (b.clone(), sb.to_vec())]
+        );
 
         let text = String::from_utf8(good)?;
         let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xfb; 64]);
@@ -888,9 +890,11 @@ build architecture="x86_64" epoch=1700000000 {{
         let manifest = parse_manifest(std::str::from_utf8(manifest_bytes)?)?;
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let signing_key = SigningKey::from(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap());
+        let public = signing_key.public_key().clone();
         let proto = tempfile::tempdir()?;
         let bytes = sign(
-            &Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap().into(),
+            &signing_key,
             crate::attestation::BuildStatement {
                 manifests: &[manifest],
                 recipe: &recipe,
@@ -912,7 +916,7 @@ build architecture="x86_64" epoch=1700000000 {{
                 runs: BuildRuns::Reproducible,
             },
         )?;
-        let (payload, _) = verify_envelope(&bytes, key.public_key().as_ref())?;
+        let (payload, _) = verify_envelope(&bytes, &public)?;
         let mut statement = parse_statement(&payload)?;
         assert_eq!(
             statement.predicate_type,
@@ -926,9 +930,9 @@ build architecture="x86_64" epoch=1700000000 {{
             statement.predicate_type = old.into();
             let payload = serde_json::to_vec(&statement)?;
             let signature = key.sign(&pae(&payload));
-            let id = digest(key.public_key().as_ref());
+            let id = public.key_id();
             let bytes = envelope(&payload, [(id.as_str(), signature.as_ref())])?;
-            let (payload, _) = verify_envelope(&bytes, key.public_key().as_ref())?;
+            let (payload, _) = verify_envelope(&bytes, &public)?;
             assert!(parse_statement(&payload).is_err());
         }
         Ok(())
@@ -1036,6 +1040,76 @@ build architecture="x86_64" epoch=1700000000 {{
         // Without an absent request, the statement keeps its earlier encoding.
         let encoded = serde_json::to_string(&toolchain(&["build/compiler"], &[]))?;
         assert!(!encoded.contains("absent_bootstrap_packages"));
+        Ok(())
+    }
+
+    #[test]
+    fn ml_dsa_65_and_ed25519_attestations_verify_under_mixed_build_trust() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hash = digest(b"recipe input");
+        let recipe_bytes = format!(
+            r#"schema-version 1 kind="build-recipe"
+build architecture="x86_64" epoch=1700000000 {{
+    toolchain solver="sat-v2" {{
+        publisher "seed" catalog-sha256="{hash}" key-sha256="{hash}"
+        package "build/compiler"
+    }}
+    manifest "manifest.kdl" sha256="{hash}"
+    script "true"
+}}
+"#
+        );
+        let manifest_bytes = b"schema-version 1 kind=\"package-manifest\"\npackage \"test/compiled\" publisher=\"canopa\" version=\"1.0.0-0\" architecture=\"x86_64\"\n";
+        let recipe = parse(&recipe_bytes)?;
+        let manifest = parse_manifest(std::str::from_utf8(manifest_bytes)?)?;
+        let published = file_digest(manifest_text(&manifest).as_bytes());
+
+        let ed_doc = crate::repo::generate_ed25519_signing_key()?;
+        let pqc_doc = crate::repo::generate_signing_key()?;
+        let ed_key = crate::repo::parse_signing_key(&ed_doc)?;
+        let pqc_key = crate::repo::parse_signing_key(&pqc_doc)?;
+        let ed_pub_path = dir.path().join("ed.der");
+        let pqc_pub_path = dir.path().join("pqc.der");
+        std::fs::write(&ed_pub_path, ed_key.public_key().spki_der())?;
+        std::fs::write(&pqc_pub_path, pqc_key.public_key().spki_der())?;
+
+        let empty_artifacts = BTreeMap::new();
+        let proto = Root::open(dir.path())?;
+        let make_statement = || BuildStatement {
+            manifests: std::slice::from_ref(&manifest),
+            recipe: &recipe,
+            recipe_bytes: recipe_bytes.as_bytes(),
+            toolchain: Toolchain {
+                publishers: recipe.toolchain.clone(),
+                absent_bootstrap_packages: Default::default(),
+                package_manifests: BTreeMap::from([(
+                    "build/compiler".into(),
+                    PinnedPackage {
+                        publisher: "seed".into(),
+                        version: "1.0.0-0".parse().unwrap(),
+                        sha256: hash.clone(),
+                    },
+                )]),
+            },
+            artifacts: &empty_artifacts,
+            proto: &proto,
+            runs: BuildRuns::Single,
+        };
+        let ed_att = sign(&ed_key, make_statement())?;
+        let pqc_att = sign(&pqc_key, make_statement())?;
+
+        // Mixed BuildTrust accepts both legacy Ed25519 and new ML-DSA-65 attestations,
+        // and serializes cleanly via JSON.
+        let mixed = BuildTrust::load(1, &[ed_pub_path.clone(), pqc_pub_path.clone()])?;
+        let round_trip: BuildTrust = serde_json::from_slice(&serde_json::to_vec(&mixed)?)?;
+        assert_eq!(round_trip, mixed);
+        mixed.verify(&ed_att, &manifest, published.clone())?;
+        mixed.verify(&pqc_att, &manifest, published.clone())?;
+
+        // ML-DSA-65-only BuildTrust accepts ML-DSA-65 and rejects Ed25519.
+        let pqc_only = BuildTrust::load(1, &[pqc_pub_path])?;
+        pqc_only.verify(&pqc_att, &manifest, published.clone())?;
+        assert!(pqc_only.verify(&ed_att, &manifest, published).is_err());
         Ok(())
     }
 }

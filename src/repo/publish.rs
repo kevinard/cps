@@ -235,9 +235,9 @@ fn verify_publication(
         witnesses.len() < MAX_BUILDERS,
         "at most {MAX_BUILDERS} build signers are supported"
     );
-    let distinct = |builder: &[u8]| {
+    let distinct = |builder: &PublicKey| {
         ensure!(
-            !publisher_keys.iter().any(|key| key.as_slice() == builder),
+            !publisher_keys.contains(builder),
             "builder and publisher must use distinct keys"
         );
         Ok(())
@@ -627,7 +627,7 @@ fn stage_manifest(
     }
     if let Some(evidence) = evidence {
         for key in &catalog.trust_keys {
-            let publisher = digest(key);
+            let publisher = key.key_id();
             ensure!(
                 evidence.builders().all(|builder| builder != publisher),
                 "a publisher trust root key cannot sign builds"
@@ -885,13 +885,31 @@ fn write_catalog_document(
     prepare_objects(repo)?;
     let root = catalog.commit(repo)?;
     sync_objects(repo)?;
-    let signed = shards::seal(&serde_json::to_vec(&root)?, &key.signers)?;
+    let payload = serde_json::to_vec(&root)?;
+    if let ReleaseMode::RequireCandidate(expected) = mode {
+        validate_digest(expected)?;
+        let candidate = read_object(repo, "catalogs", expected, CATALOG_ROOT_LIMIT)
+            .with_context(|| format!("release candidate differs from tested catalog {expected}"))?;
+        let opened = shards::open(&candidate)?;
+        ensure!(
+            opened.payload == payload,
+            "release candidate differs from tested catalog {expected}"
+        );
+        opened.verify(&verified, expected)?;
+        File::open(repo)?.sync_all()?;
+        write_atomic(
+            &repo.join("current"),
+            format!("{expected}\n").as_bytes(),
+            false,
+        )?;
+        return Ok(expected.to_owned());
+    }
+    let signed = shards::seal(&payload, &key.signers)?;
     ensure!(
         signed.len() as u64 <= CATALOG_ROOT_LIMIT,
         "catalog root exceeds {CATALOG_ROOT_LIMIT} bytes"
     );
     let hash = digest(&signed);
-    mode.check(&hash)?;
     write_atomic(&repo.join("catalogs").join(&hash), &signed, true)?;
     File::open(repo)?.sync_all()?;
     if !matches!(mode, ReleaseMode::Prepare) {
@@ -1012,7 +1030,7 @@ fn read_publish_policy(
     if publishes_bundles {
         for path in policy.builder_keys {
             let key = read_key(&repo.join(path))?;
-            approved.insert(digest(&key));
+            approved.insert(key.key_id());
         }
         ensure!(
             approved.len() >= policy.minimum_builders,

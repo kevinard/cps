@@ -46,10 +46,10 @@ cps publish manifests --repo "$workspace/repo" --key "$workspace/keys/catalog.de
     --proto proto package.kdl
 ```
 
-`cps repo init` creates 1-of-1 Ed25519 keys for the publisher root and catalog
-(`keys/catalog.der`), the TUF root (`tuf-root.json`), and online TUF roles
-(`keys/tuf/`), with 1-year root lifetimes. For threshold signers or separate
-hosts, use the manual workflows below.
+`cps repo init` creates 1-of-1 ML-DSA-65 keys for the publisher root and catalog
+(`keys/catalog.der`) and Ed25519 keys for the TUF root (`tuf-root.json`) and
+online TUF roles (`keys/tuf/`), with 1-year root lifetimes. For threshold
+signers or separate hosts, use the manual workflows below.
 
 > **Warning:** Move `offline/` (both root private keys) off the signing host
 > right after setup, and distribute `tuf-root.json` and `repo/trust/1.json` to
@@ -318,20 +318,20 @@ template, and see
    arguments with its own environment plus:
    - `CPS_SIGNER_PROTOCOL=1`
    - `CPS_SIGNER_CONTEXT`: `tuf`, `catalog`, `trust-root`, or `attestation`
-   - `CPS_SIGNER_KEY_ID`: TUF key ID, or SHA-256 of the Ed25519 public key
-   - `CPS_SIGNER_ALGORITHM`: `ed25519`, `rsassa-pss-sha256`, or
+   - `CPS_SIGNER_KEY_ID`: TUF key ID, or SHA-256 of the raw CPS public key
+   - `CPS_SIGNER_ALGORITHM`: `ml-dsa-65`, `ed25519`, `rsassa-pss-sha256`, or
      `ecdsa-sha2-nistp256`
 2. **Input (`stdin`):** Exact message bytes followed by EOF (canonical TUF role
    JSON, or domain prefix + newline + payload for catalogs/trust roots). Sign
    the message itself (RSA uses PSS with SHA-256 and a 32-byte salt; ECDSA
    outputs DER).
 3. **Output (`stdout` / `stderr`):** Write only the raw signature bytes (at most
-   2048 bytes) to `stdout` and exit `0`; `stderr` is forwarded to the operator.
+   8192 bytes) to `stdout` and exit `0`; `stderr` is forwarded to the operator.
 4. **Failure & timeouts:** Any non-zero exit, signal, invalid/oversized output,
    or timeout (kills the helper's process group) aborts without writing.
 
-Publisher root, catalog, and builder keys must be Ed25519; TUF role keys may be
-Ed25519, RSA, or ECDSA P-256.
+Publisher root, catalog, and builder keys must be ML-DSA-65 or Ed25519; TUF
+role keys may be Ed25519, RSA, or ECDSA P-256.
 
 </details>
 

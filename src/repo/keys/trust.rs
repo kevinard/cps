@@ -28,7 +28,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use jiff::{Span, Timestamp};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::{
     Envelope, EnvelopeSignature, MAX_SIGNATURES, PublicKey, Signers, TRUST_ROOT,
@@ -47,32 +47,16 @@ pub(crate) const CATALOG_VERSIONS: usize = 16;
 const PIN_VERSIONS: usize = 4096;
 /// The repository directory holding `1.json`, `2.json`, and so on.
 pub(crate) const TRUST_DIR: &str = "trust";
-pub(crate) const TRUST_ROOT_LIMIT: u64 = 64 * 1024;
+pub(crate) const TRUST_ROOT_LIMIT: u64 = 512 * 1024;
 const DEFAULT_LIFETIME_DAYS: i64 = 365;
 const EXPIRY_WARNING_DAYS: i64 = 30;
 const KEY_LIMIT: u64 = 16 * 1024;
 
-/// A raw Ed25519 public key, serialized as 64 lowercase hexadecimal digits.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// A public key stored in a trust root, serialized as lowercase hexadecimal of
+/// the raw public key bytes (64 digits for Ed25519, 3904 digits for ML-DSA-65).
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
 pub(crate) struct Key(pub(crate) PublicKey);
-
-impl Serialize for Key {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(self.0))
-    }
-}
-
-impl<'de> Deserialize<'de> for Key {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let mut key = [0; 32];
-        if text.len() != 64 || text.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return Err(serde::de::Error::custom("invalid trust root public key"));
-        }
-        hex::decode_to_slice(&text, &mut key).map_err(serde::de::Error::custom)?;
-        Ok(Self(key))
-    }
-}
 
 /// A trust root version that is no longer valid. A catalog signed under it
 /// cannot become current. A mirror that serves one may only be behind a
@@ -174,11 +158,11 @@ impl TrustRoot {
     }
 
     pub(crate) fn root_keys(&self) -> BTreeSet<PublicKey> {
-        self.root_keys.iter().map(|key| key.0).collect()
+        self.root_keys.iter().map(|key| key.0.clone()).collect()
     }
 
     pub(crate) fn catalog_keys(&self) -> BTreeSet<PublicKey> {
-        self.catalog_keys.iter().map(|key| key.0).collect()
+        self.catalog_keys.iter().map(|key| key.0.clone()).collect()
     }
 
     /// Reject a trust root that has expired.
@@ -409,7 +393,7 @@ impl VerifiedChain {
                     .iter()
                     .chain(&version.root.catalog_keys)
             })
-            .map(|key| key.0)
+            .map(|key| key.0.clone())
             .collect()
     }
 
@@ -707,16 +691,14 @@ pub(crate) struct TrustDraft<'a> {
     pub expires: Option<&'a str>,
 }
 
-/// Read a public key: a DER, PEM, or hexadecimal Ed25519 public key file,
-/// or the declared key of a `command:` signer descriptor.
+/// Read a public key: a DER, PEM, or hexadecimal Ed25519 or ML-DSA-65 public
+/// key file, or the declared key of a `command:` signer descriptor.
 pub(crate) fn read_public_key(spec: &Path) -> Result<PublicKey> {
     (|| match KeySpec::parse(spec) {
         KeySpec::Command(descriptor) => {
-            signer::ed25519_public_key(&CommandSigner::open(&descriptor)?.public_key()?)
+            signer::cps_public_key(&CommandSigner::open(&descriptor)?.public_key()?)
         }
-        KeySpec::File(path) => {
-            signer::ed25519_public_key(&read_limited(File::open(path)?, KEY_LIMIT)?)
-        }
+        KeySpec::File(path) => signer::cps_public_key(&read_limited(File::open(path)?, KEY_LIMIT)?),
     })()
     .with_context(|| format!("reading public key {}", spec.display()))
 }
@@ -883,7 +865,7 @@ pub(crate) fn store(repo: &Path, signed: &SignedTrustRoot) -> Result<PathBuf> {
 
 /// SHA-256 fingerprint of a raw public key, as used for key IDs.
 pub(crate) fn fingerprint(key: &PublicKey) -> String {
-    digest(key)
+    key.key_id()
 }
 
 impl fmt::Display for TrustRoot {
@@ -898,7 +880,12 @@ impl fmt::Display for TrustRoot {
             self.root_keys.len()
         )?;
         for key in &self.root_keys {
-            writeln!(f, "  {}", fingerprint(&key.0))?;
+            writeln!(
+                f,
+                "  {} ({})",
+                fingerprint(&key.0),
+                key.0.algorithm().name()
+            )?;
         }
         writeln!(
             f,
@@ -907,7 +894,12 @@ impl fmt::Display for TrustRoot {
             self.catalog_keys.len()
         )?;
         for key in &self.catalog_keys {
-            writeln!(f, "  {}", fingerprint(&key.0))?;
+            writeln!(
+                f,
+                "  {} ({})",
+                fingerprint(&key.0),
+                key.0.algorithm().name()
+            )?;
         }
         Ok(())
     }
@@ -990,7 +982,7 @@ pub(crate) mod tests {
                     .into();
                 fs::write(
                     dir.path().join(format!("{index}.pub")),
-                    hex::encode(key.public_key()),
+                    hex::encode(key.public_key().as_bytes()),
                 )?;
                 documents.push(document);
             }
@@ -1019,7 +1011,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn key(&self, index: usize) -> Key {
-            Key(*self.signers(&[index]).0[0].public_key())
+            Key(self.signers(&[index]).0[0].public_key().clone())
         }
     }
 
@@ -1423,6 +1415,150 @@ pub(crate) mod tests {
             shown.contains("Warning: trust root version 1 for canopa expires in"),
             "{shown}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ed25519_to_ml_dsa_65_rotation_and_detached_signing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old_doc = crate::repo::generate_ed25519_signing_key()?;
+        let new_root_doc = crate::repo::generate_signing_key()?;
+        let new_cat_doc = crate::repo::generate_signing_key()?;
+        let old_priv = dir.path().join("old.der");
+        let new_root_priv = dir.path().join("new-root.der");
+        let new_root_pub = dir.path().join("new-root.pub");
+        let new_cat_priv = dir.path().join("new-cat.der");
+        let new_cat_pub = dir.path().join("new-cat.pub");
+        fs::write(&old_priv, &old_doc)?;
+        fs::write(&new_root_priv, &new_root_doc)?;
+        fs::write(&new_cat_priv, &new_cat_doc)?;
+        let old_signer = crate::repo::parse_signing_key(&old_doc)?;
+        let new_root_signer = crate::repo::parse_signing_key(&new_root_doc)?;
+        let new_cat_signer = crate::repo::parse_signing_key(&new_cat_doc)?;
+        fs::write(&new_root_pub, new_root_signer.public_key().spki_der())?;
+        fs::write(&new_cat_pub, new_cat_signer.public_key().spki_der())?;
+
+        // Version 1 uses Ed25519 for both root and catalog roles.
+        let v1_root = TrustRoot {
+            publisher: "canopa".to_owned(),
+            version: 1,
+            genesis_sha256: None,
+            expires: "2099-01-01T00:00:00Z".to_owned(),
+            root_keys: BTreeSet::from([Key(old_signer.public_key().clone())]),
+            root_threshold: 1,
+            catalog_keys: BTreeSet::from([Key(old_signer.public_key().clone())]),
+            catalog_threshold: 1,
+        };
+        let v1 = sign(&v1_root, &Signers::from(vec![old_signer]));
+
+        // Draft version 2 with ML-DSA-65 root and catalog keys, and cross-sign
+        // using detached signatures (one Ed25519, one ML-DSA-65).
+        let v2_draft = draft(
+            Some(&v1_root),
+            &TrustDraft {
+                root_keys: &[new_root_pub],
+                catalog_keys: &[new_cat_pub],
+                ..TrustDraft::default()
+            },
+        )?;
+        let payload = v2_draft.encode()?;
+        let old_sig_path = dir.path().join("old.sig");
+        let new_sig_path = dir.path().join("new.sig");
+        fs::write(
+            &old_sig_path,
+            sign_detached(&payload, &Signers::open(&old_priv)?)?,
+        )?;
+        fs::write(
+            &new_sig_path,
+            sign_detached(&payload, &Signers::open(&new_root_priv)?)?,
+        )?;
+        let mut detached = read_detached(&old_sig_path)?;
+        detached.extend(read_detached(&new_sig_path)?);
+        let v2 = combine(Some(&v1_root), &payload, detached, None)?;
+        assert_eq!(v2.0.signatures().len(), 2);
+
+        // Both a client pinning v1 and a client pinning v2 accept the rotated chain.
+        let chain = TrustChain(vec![v1.clone(), v2.clone()]);
+        let verified = verify("canopa", &chain, &v1.encode()?, Freshness::Current)?;
+        assert_eq!(verified.current().version, 2);
+        verify("canopa", &chain, &v2.encode()?, Freshness::Current)?;
+
+        // A catalog signed by the new ML-DSA-65 catalog key verifies under v2,
+        // while a catalog signed only by the retired Ed25519 key is rejected.
+        let catalog_payload = br#"{"format":1}"#;
+        let pqc_catalog = super::super::seal(
+            &super::super::CATALOG,
+            catalog_payload,
+            &Signers::open(&new_cat_priv)?,
+        )?;
+        verified.verify_catalog(&pqc_catalog, "pqc")?;
+        let retired_catalog = super::super::seal(
+            &super::super::CATALOG,
+            catalog_payload,
+            &Signers::open(&old_priv)?,
+        )?;
+        assert!(
+            verified
+                .verify_catalog(&retired_catalog, "retired")
+                .is_err()
+        );
+
+        // Pinning v2 rejects the old v1-only chain outright.
+        assert!(
+            verify(
+                "canopa",
+                &TrustChain(vec![v1]),
+                &v2.encode()?,
+                Freshness::Current
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn max_size_ml_dsa_65_trust_root_rotation_fits_limit() -> Result<()> {
+        let make = || -> Result<Vec<SigningKey>> {
+            (0..MAX_SIGNATURES)
+                .map(|_| crate::repo::parse_signing_key(&crate::repo::generate_signing_key()?))
+                .collect()
+        };
+        let old_roots = make()?;
+        let new_roots = make()?;
+        let new_catalogs = make()?;
+        let to_set = |keys: &[SigningKey]| -> BTreeSet<Key> {
+            keys.iter().map(|k| Key(k.public_key().clone())).collect()
+        };
+        let v1_root = TrustRoot {
+            publisher: "canopa".to_owned(),
+            version: 1,
+            genesis_sha256: None,
+            expires: "2099-01-01T00:00:00Z".to_owned(),
+            root_keys: to_set(&old_roots),
+            root_threshold: MAX_SIGNATURES,
+            catalog_keys: to_set(&new_catalogs),
+            catalog_threshold: MAX_SIGNATURES,
+        };
+        let v2_root = TrustRoot {
+            publisher: "canopa".to_owned(),
+            version: 2,
+            genesis_sha256: Some(v1_root.genesis()?),
+            expires: "2099-01-01T00:00:00Z".to_owned(),
+            root_keys: to_set(&new_roots),
+            root_threshold: MAX_SIGNATURES,
+            catalog_keys: to_set(&new_catalogs),
+            catalog_threshold: MAX_SIGNATURES,
+        };
+        let mut all_signers = old_roots;
+        all_signers.extend(new_roots);
+        let signed = sign(&v2_root, &Signers::from(all_signers));
+        let bytes = signed.encode()?;
+        assert!(
+            bytes.len() as u64 <= TRUST_ROOT_LIMIT,
+            "max ML-DSA-65 rotation ({} bytes) exceeded TRUST_ROOT_LIMIT ({TRUST_ROOT_LIMIT})",
+            bytes.len()
+        );
+        SignedTrustRoot::decode(&bytes)?.verify(Some(&v1_root))?;
         Ok(())
     }
 }
