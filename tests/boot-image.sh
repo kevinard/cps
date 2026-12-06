@@ -4,6 +4,11 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+fail() {
+    echo "boot-image.sh failed: $*" >&2
+    exit 1
+}
+
 project=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cps=$(realpath -- "${CPS_TEST_BINARY:-"$project/target/debug/cps"}")
 efi=$(realpath -- "${CPS_VM_SYSTEMD_BOOT:-/usr/lib/systemd/boot/efi/systemd-bootx64.efi}")
@@ -72,32 +77,54 @@ test "$result" = "Wrote cps-$id-1 to disk.raw"
 test "$(stat -c %a disk.raw)" = 600
 cmp -n 1048576 template.raw disk.raw
 partition disk.raw root.btrfs
-btrfs check --readonly root.btrfs >/dev/null 2>&1
-btrfs inspect-internal dump-super root.btrfs | grep -E "^fsid[[:space:]]+$id$"
+if ! btrfs_check_out=$(btrfs check --readonly root.btrfs 2>&1); then
+    printf '%s\n' "$btrfs_check_out" >&2
+    fail 'btrfs check --readonly root.btrfs failed'
+fi
+btrfs inspect-internal dump-super root.btrfs | grep -E "^fsid[[:space:]]+$id$" ||
+    fail "root.btrfs fsid does not match $id"
 btrfs inspect-internal dump-tree -t root root.btrfs > root-tree.txt
 subvolume_id() {
     awk -v name="$1" '/key \(FS_TREE ROOT_REF/ { id = $6; sub(/\)/, "", id) }
         /root ref key dirid 256/ && $NF == name { print id }' root-tree.txt
 }
 root_id=$(subvolume_id @)
-test -n "$root_id" -a -n "$(subvolume_id @environments)"
+env_id=$(subvolume_id @environments)
+test -n "$root_id" -a -n "$env_id" ||
+    fail "missing subvolume IDs (root_id=$root_id env_id=$env_id)"
 btrfs inspect-internal dump-tree -t "$root_id" root.btrfs > root-fs.txt
-grep -A4 'key (256 XATTR_ITEM' root-fs.txt | grep -Fx "		data cps-$id-1"
+grep -A4 'key (256 XATTR_ITEM' root-fs.txt | grep -Fx "		data cps-$id-1" ||
+    fail "missing boot environment registration xattr cps-$id-1 in root-fs.txt"
 # The registration exists only in the image, never on the source root.
-test -z "$(getfattr --absolute-names --only-values -n user.cps.boot-environment "$root" 2>/dev/null)"
+source_reg=$(getfattr --absolute-names --only-values -n user.cps.boot-environment "$root" 2>/dev/null || true)
+test -z "$source_reg" ||
+    fail "source root unexpectedly carried user.cps.boot-environment=$source_reg"
 mkdir restored
-btrfs restore -S -x -m -r "$root_id" root.btrfs restored >/dev/null 2>&1
-diff -r "$root" restored
-test "$(stat -c %a restored/tmp restored/srv/shared)" = $'1777\n2775'
-test "$(getfattr --only-values -n user.cps restored/local-state)" = kept
+btrfs restore -S -x -m -r "$root_id" root.btrfs restored ||
+    fail "btrfs restore -S -x -m -r $root_id root.btrfs restored failed"
+diff -r "$root" restored ||
+    fail 'diff -r between source root and restored tree failed'
+restored_modes=$(stat -c %a restored/tmp restored/srv/shared)
+test "$restored_modes" = $'1777\n2775' ||
+    fail "unexpected restored directory modes: $(printf '%q' "$restored_modes")"
+restored_xattr=$(getfattr --only-values -n user.cps restored/local-state) ||
+    fail 'getfattr -n user.cps restored/local-state failed'
+test "$restored_xattr" = kept ||
+    fail "unexpected restored user.cps xattr: $(printf '%q' "$restored_xattr")"
 # btrfs restore copies hard links as separate files. The tree keeps one inode.
 inode_of() {
     awk -v name="$1" '/DIR_ITEM/ { getline; split($0, key, /[( ]/); inode = key[4] }
         $1 == "name:" && $2 == name { print inode; exit }' root-fs.txt
 }
-test -n "$(inode_of tool)"
-test "$(inode_of tool)" = "$(inode_of alias)"
-test "$(sha256sum "$root/$state_dir/state.sqlite")" = "$source_state"
+tool_inode=$(inode_of tool)
+alias_inode=$(inode_of alias)
+test -n "$tool_inode" ||
+    fail 'inode_of tool returned empty'
+test "$tool_inode" = "$alias_inode" ||
+    fail "hard link inodes differ: tool=$tool_inode alias=$alias_inode"
+after_state=$(sha256sum "$root/$state_dir/state.sqlite")
+test "$after_state" = "$source_state" ||
+    fail "source state.sqlite changed: before=$source_state after=$after_state"
 
 entry=loader/entries/cps-$id-1.conf
 mcopy -i disk.raw@@1048576 "::/$entry" entry.conf
@@ -214,10 +241,16 @@ reject 'contain only the root, environments, and /var' no-var.raw image no-var.r
 reject 'must differ' same.raw image same.raw template.raw --var volume/@environments
 var_image var.raw >/dev/null
 partition var.raw var.btrfs
-btrfs check --readonly var.btrfs >/dev/null 2>&1
+if ! btrfs_check_out=$(btrfs check --readonly var.btrfs 2>&1); then
+    printf '%s\n' "$btrfs_check_out" >&2
+    fail 'btrfs check --readonly var.btrfs failed'
+fi
 btrfs inspect-internal dump-tree -t root var.btrfs > root-tree.txt
-test -n "$(subvolume_id @var)" -a -n "$(subvolume_id @)" -a -n "$(subvolume_id @environments)"
+test -n "$(subvolume_id @var)" -a -n "$(subvolume_id @)" -a -n "$(subvolume_id @environments)" ||
+    fail 'missing subvolume IDs in var.btrfs'
 mkdir restored-var
-btrfs restore -S -x -m -r "$(subvolume_id @)" var.btrfs restored-var >/dev/null 2>&1
-test -d restored-var/var && test -z "$(ls -A restored-var/var)"
+btrfs restore -S -x -m -r "$(subvolume_id @)" var.btrfs restored-var ||
+    fail 'btrfs restore of var.btrfs failed'
+test -d restored-var/var && test -z "$(ls -A restored-var/var)" ||
+    fail 'restored-var/var is missing or non-empty'
 echo 'Verified the shared /var subvolume beside the root'
