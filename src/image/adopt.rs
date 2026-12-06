@@ -84,7 +84,7 @@ pub(crate) fn adopt_image(path: &Path) -> Result<u32> {
         .filter_map(|managed| managed.node.ownership())
         .any(|(owner, group)| accounts.ids(owner, group).is_err());
     if unresolved {
-        crate::systemd::create_all_accounts(&path, path == Path::new("/"))
+        crate::systemd::create_adopted_accounts(&image.root, &adopted, path == Path::new("/"))
             .context("creating the accounts that the image's packages name")?;
     }
     for (name, managed) in &adopted.paths {

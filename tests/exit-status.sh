@@ -79,6 +79,20 @@ jq -c '. + {system: "live"}' image-plan.json > system-plan.json
 expect 1 "$cps" apply --root image system-plan.json
 grep -F 'saved on the running system' out.log
 
+# Read-only commands exit 0 quietly when the downstream pipe closes early.
+for cmd in \
+    "contents --root image test/tool" \
+    "list --root image" \
+    "list --root image --json" \
+    "status --root image"
+do
+    read -ra args <<< "$cmd"
+    stderr=$("$cps" "${args[@]}" 2>&1 > >(head -0 > /dev/null))
+    test -z "$stderr" || { echo "unexpected stderr on closed pipe ($cmd): $stderr" >&2; exit 1; }
+    "$cps" "${args[@]}" 2> pipe.err | head -0
+    test ! -s pipe.err || { echo "unexpected stderr on closed pipe ($cmd):" >&2; cat pipe.err >&2; exit 1; }
+done
+
 # A declined prompt exits with 4 and changes nothing.
 status=0
 printf 'n\n' | script -qec "$cps upgrade --root image" /dev/null > prompt.log 2>&1 || status=$?

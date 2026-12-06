@@ -317,21 +317,21 @@ impl Esp {
             status.success(),
             "mcopy could not write EFI file {path} ({status})"
         );
-        let verify = tempfile::NamedTempFile::new_in(&self.work)?;
-        let filename = verify
-            .path()
-            .file_name()
-            .context("missing EFI verification filename")?;
+        let verify_dir = tempfile::tempdir_in(&self.work)?;
+        let verify_path = verify_dir.path().join("readback");
+        let relative = verify_path
+            .strip_prefix(&self.work)
+            .context("missing EFI verification path")?;
         let mut read_back = self.fat_command("mcopy", &["-o"])?;
         if self.epoch.is_some() {
             read_back.arg("-m");
         }
-        let status = read_back.arg(&target).arg(filename).status()?;
+        let status = read_back.arg(&target).arg(relative).status()?;
         ensure!(
             status.success(),
             "mcopy could not read back EFI file {path} ({status})"
         );
-        let checked = File::open(verify.path())?;
+        let checked = File::open(&verify_path)?;
         if let Some(epoch) = self.epoch {
             ensure!(
                 checked.metadata()?.mtime() == i64::from(epoch),

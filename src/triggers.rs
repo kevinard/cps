@@ -993,6 +993,110 @@ struct Layer {
     work: PathBuf,
 }
 
+/// Whether any planned trigger invokes a sandboxed handler.
+pub(crate) fn needs_sandbox(runs: &[TriggerRun], next: &State) -> Result<bool> {
+    for planned in runs {
+        if planned.find(&next.installed)?.handler.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BWRAP_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_bwrap_override<T>(path: PathBuf, run: impl FnOnce() -> T) -> T {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BWRAP_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = BWRAP_OVERRIDE.with(|slot| slot.borrow_mut().replace(path));
+    let _guard = Guard(previous);
+    run()
+}
+
+fn bwrap_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = BWRAP_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return path;
+    }
+    PathBuf::from(BWRAP)
+}
+
+/// Verify that Bubblewrap can create the trigger sandbox on this host before a
+/// transaction writes files.
+pub(crate) fn check_sandbox() -> Result<()> {
+    check_sandbox_with(&bwrap_path(), rustix::process::geteuid().is_root())
+}
+
+fn check_sandbox_with(bwrap: &Path, privileged: bool) -> Result<()> {
+    ensure!(
+        bwrap.is_file(),
+        "running triggers requires Bubblewrap at {}",
+        bwrap.display()
+    );
+    let mut command = Command::new(bwrap);
+    command.env_clear().env("PATH", "/usr/bin:/bin").args([
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--die-with-parent",
+        "--new-session",
+        "--hostname",
+        "cps-trigger",
+        "--cap-drop",
+        "ALL",
+    ]);
+    if privileged {
+        for capability in ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"] {
+            command.args(["--cap-add", capability]);
+        }
+    } else {
+        command.args([
+            "--unshare-user",
+            "--disable-userns",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+        ]);
+    }
+    command.args(["--ro-bind", "/", "/"]);
+    if fs::symlink_metadata("/usr").is_ok_and(|metadata| metadata.is_dir()) {
+        command.args(["--ro-bind", "/usr", "/usr"]);
+    }
+    command.args(["--", "true"]).stdin(Stdio::null());
+    let output = command
+        .output()
+        .with_context(|| format!("probing Bubblewrap trigger sandbox at {}", bwrap.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    let hint = if privileged {
+        ""
+    } else {
+        " (unprivileged user namespaces may be restricted by host settings such as \
+         kernel.apparmor_restrict_unprivileged_userns=1 or kernel.unprivileged_userns_clone=0)"
+    };
+    if detail.is_empty() {
+        bail!(
+            "cannot start Bubblewrap trigger sandbox (exited with {}){hint}",
+            output.status
+        );
+    }
+    bail!("cannot start Bubblewrap trigger sandbox: {detail}{hint}");
+}
+
 /// Run one planned trigger against the image and publish its outputs.
 pub(crate) fn run(
     root: &Root,
@@ -1144,14 +1248,16 @@ fn execute(
     handler: &str,
     label: &str,
 ) -> Result<()> {
+    let bwrap = bwrap_path();
     ensure!(
-        Path::new(BWRAP).is_file(),
-        "running trigger {label} requires Bubblewrap at {BWRAP}"
+        bwrap.is_file(),
+        "running trigger {label} requires Bubblewrap at {}",
+        bwrap.display()
     );
     let privileged = rustix::process::geteuid().is_root();
     let filter =
         crate::build::sandbox::trigger_filter().context("creating seccomp trigger policy")?;
-    let mut command = Command::new(BWRAP);
+    let mut command = Command::new(&bwrap);
     command.env_clear().args([
         "--unshare-ipc",
         "--unshare-pid",

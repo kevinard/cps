@@ -646,6 +646,9 @@ pub(crate) fn apply_to_image(
     } else {
         AfterFiles::offline(&image.root, &checked)?
     };
+    if triggers::needs_sandbox(&checked.triggers, &next)? {
+        triggers::check_sandbox()?;
+    }
     let staged = prepare(&image.root, &stage, &checked, &next)?;
     let mut learned = Vec::new();
     if check_elf {
@@ -962,6 +965,9 @@ fn abort_pending(
         payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
     }
     payloads.check()?;
+    if triggers::needs_sandbox(&inverse.triggers, base)? {
+        triggers::check_sandbox()?;
+    }
     let services = live.then(|| systemd::LiveServices::plan(&inverse, &next, base));
     match (&services, &pending.progress.abort) {
         (_, None) => {
@@ -1166,9 +1172,11 @@ fn keep_file(from: &Root, path: &str, node: &Node, stage: &Root, how: Keep) -> R
         unreachable!("only files are kept");
     };
     match how {
-        Keep::Move => from.keep_in(path, stage, sha256),
-        Keep::Copy if stage.exists(sha256)? => Ok(()),
+        Keep::Move => from.keep_in(path, stage, sha256, *size),
         Keep::Copy => {
+            if stage.matches_file(sha256, sha256, *size)? {
+                return Ok(());
+            }
             let dir = Root::fd_path(stage.as_file());
             let source = from.file(path)?;
             let mut file = NamedTempFile::new_in(&dir)?;
@@ -1185,7 +1193,7 @@ fn keep_file(from: &Root, path: &str, node: &Node, stage: &Root, how: Keep) -> R
                     .with_context(|| format!("keeping the displaced contents of {path}"))?;
             }
             file.as_file().sync_all()?;
-            file.persist_noclobber(dir.join(sha256))?;
+            file.persist(dir.join(sha256))?;
             Ok(())
         }
     }
@@ -1218,12 +1226,12 @@ fn keep_displaced_by(stage: &Root, writes: &[Write]) -> Result<()> {
 /// is left for that write to replace. Recovery runs this before any write.
 fn keep_interrupted_replacement(stage: &Root, writes: &[Write]) -> Result<()> {
     for name in [root::WRITING, root::RETIRED] {
-        if let Some(Node::File { sha256, .. }) = stage.inspect(name)?
+        if let Some(Node::File { sha256, size, .. }) = stage.inspect(name)?
             && writes.iter().any(|write| {
                 matches!(&write.before, Some(Node::File { sha256: replaced, .. }) if *replaced == sha256)
             })
         {
-            stage.keep_staged(name, Some(&sha256))?;
+            stage.keep_staged(name, Some((&sha256, size)))?;
         }
     }
     Ok(())
@@ -1989,7 +1997,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
         // The replaced contents stay staged under their digest, so an abort
         // restores them without a repository, even when they were local edits.
         let keep = match &observed {
-            Some(Node::File { sha256, .. }) => Some(sha256.as_str()),
+            Some(Node::File { sha256, size, .. }) => Some((sha256.as_str(), *size)),
             _ => None,
         };
         self.stage.keep_staged(root::RETIRED, keep)?;

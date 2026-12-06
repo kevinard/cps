@@ -516,3 +516,65 @@ fn format_bytes_and_prefetched_upgrade_status_lines() {
         "Pre-fetched upgrade ready (1 package updated). Run cps upgrade to apply."
     );
 }
+
+#[test]
+fn broken_pipe_detection_matches_io_and_json_errors() {
+    let io_pipe = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "broken pipe",
+    ));
+    assert!(super::is_broken_pipe(&io_pipe));
+    assert!(super::is_broken_pipe(&io_pipe.context("writing output")));
+
+    let io_other = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "denied",
+    ));
+    assert!(!super::is_broken_pipe(&io_other));
+
+    struct BrokenWriter;
+    impl std::io::Write for BrokenWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let json_pipe: anyhow::Error = serde_json::to_writer(BrokenWriter, &serde_json::json!([1]))
+        .unwrap_err()
+        .into();
+    assert!(super::is_broken_pipe(&json_pipe));
+}
+
+#[test]
+fn read_only_classification_excludes_mutating_commands() {
+    let parse_cmd = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied()))
+            .unwrap()
+            .command
+    };
+    for args in [
+        &["contents", "--root", "img", "pkg"][..],
+        &["list", "--root", "img"],
+        &["search", "--root", "img", "foo"],
+        &["status", "--root", "img"],
+        &["history", "--root", "img"],
+        &["boot", "list"],
+        &["image", "lock", "--root", "img"],
+    ] {
+        assert!(parse_cmd(args).is_read_only(), "{args:?}");
+    }
+    for args in [
+        &["install", "--root", "img", "pkg"][..],
+        &["upgrade", "--root", "img"],
+        &["apply", "--root", "img", "plan.json"],
+        &["image", "lock", "--root", "img", "--export", "out"],
+        &["publisher", "mirror", "rank", "--root", "img"],
+    ] {
+        assert!(!parse_cmd(args).is_read_only(), "{args:?}");
+    }
+}

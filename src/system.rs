@@ -1,7 +1,7 @@
 //! Everyday package operations on a running, registered Btrfs system.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -215,6 +215,8 @@ struct PrefetchedUpgradeRecord {
     base_revision: u64,
     #[serde(default)]
     publisher_generation: u64,
+    #[serde(default)]
+    catalogs: BTreeMap<String, String>,
     packages: usize,
     summary: String,
     reboot_required: bool,
@@ -236,6 +238,7 @@ impl PrefetchedUpgradeRecord {
             image: plan.image.clone(),
             base_revision: plan.base_revision,
             publisher_generation: plan.publisher_generation(),
+            catalogs: plan.catalogs.clone(),
             packages,
             summary: prefetched_upgrade_summary(changes),
             reboot_required: reboot_reason.is_some(),
@@ -243,11 +246,16 @@ impl PrefetchedUpgradeRecord {
         }
     }
 
-    fn into_summary(self, settings: &Settings) -> Option<PrefetchedUpgrade> {
+    fn into_summary(
+        self,
+        settings: &Settings,
+        catalogs: &BTreeMap<String, String>,
+    ) -> Option<PrefetchedUpgrade> {
         if self.format != PREFETCHED_UPGRADE_FORMAT
             || self.image != settings.id
             || self.base_revision != settings.revision
             || self.publisher_generation != settings.publisher_generation
+            || self.catalogs != *catalogs
             || self.reboot_required != self.reboot_reason.is_some()
         {
             return None;
@@ -1535,11 +1543,13 @@ impl System {
     }
 
     /// Return the pre-fetched upgrade summary if one is recorded for the
-    /// running root's current committed image state. Runs unprivileged without
-    /// taking any locks or running the solver.
+    /// running root's current committed image state and catalog pins. Runs
+    /// unprivileged without taking any locks or running the solver.
     pub(crate) fn prefetched_upgrade(&self) -> Option<PrefetchedUpgrade> {
-        let settings = Image::open_query(Path::new(ROOT)).ok()?.settings().ok()?;
-        read_prefetched_upgrade_at(Path::new(PREFETCHED_UPGRADE), &settings)
+        let image = Image::open_query(Path::new(ROOT)).ok()?;
+        let settings = image.settings().ok()?;
+        let catalogs = current_catalog_pins(&image, &settings)?;
+        read_prefetched_upgrade_at(Path::new(PREFETCHED_UPGRADE), &settings, &catalogs)
     }
 
     /// Promote a running firmware or handover trial after verifying its health.
@@ -1970,7 +1980,25 @@ fn clear_prefetched_upgrade_at(path: &Path) {
     }
 }
 
-fn read_prefetched_upgrade_at(path: &Path, settings: &Settings) -> Option<PrefetchedUpgrade> {
+fn current_catalog_pins(image: &Image, settings: &Settings) -> Option<BTreeMap<String, String>> {
+    let publishers = image.publishers().ok()?;
+    let release_pins = image.release_pins(&publishers, settings).ok()?;
+    let mut pins = BTreeMap::new();
+    for publisher in publishers.as_slice() {
+        if let Some(pin) = release_pins.get(&publisher.name) {
+            pins.insert(publisher.name.clone(), pin.sha256.clone());
+        } else if let Ok(hash) = crate::repo::read_current(&publisher.repo) {
+            pins.insert(publisher.name.clone(), hash);
+        }
+    }
+    Some(pins)
+}
+
+fn read_prefetched_upgrade_at(
+    path: &Path,
+    settings: &Settings,
+    catalogs: &BTreeMap<String, String>,
+) -> Option<PrefetchedUpgrade> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1994,7 +2022,7 @@ fn read_prefetched_upgrade_at(path: &Path, settings: &Settings) -> Option<Prefet
         return None;
     }
     let record: PrefetchedUpgradeRecord = serde_json::from_slice(&bytes).ok()?;
-    record.into_summary(settings)
+    record.into_summary(settings, catalogs)
 }
 
 fn prefetched_upgrade_summary(changes: &[PackageChange]) -> String {
@@ -2571,17 +2599,21 @@ mod tests {
         crate::apply(&root, &install)?;
         publish_ver("2.0.0-0", "v2")?;
 
-        let settings = Image::open_query(&root)?.settings()?;
+        let image = Image::open_query(&root)?;
+        let settings = image.settings()?;
+        let catalogs =
+            current_catalog_pins(&image, &settings).context("expected current catalog pins")?;
         let stage = BTreeSet::new();
         let change = Change::from_plan(crate::plan(&root, Request::Update)?, &stage);
         let record = PrefetchedUpgradeRecord::from_change(&change);
+        assert_eq!(record.catalogs, catalogs);
         let marker = f.path().join("var/lib/cps/prefetched-upgrade.json");
         write_prefetched_upgrade_at(&marker, &record)?;
 
         let mode = fs::symlink_metadata(&marker)?.mode() & 0o777;
         assert_eq!(mode, 0o644);
 
-        let loaded = read_prefetched_upgrade_at(&marker, &settings)
+        let loaded = read_prefetched_upgrade_at(&marker, &settings, &catalogs)
             .context("expected valid pre-fetched upgrade marker")?;
         assert_eq!(loaded.base_revision, settings.revision);
         assert_eq!(loaded.packages, 1);
@@ -2594,45 +2626,52 @@ mod tests {
                 .is_some_and(|reason| reason.contains("core/demo"))
         );
 
-        // Stale revision, image ID, or publisher generation are ignored.
+        // Stale revision, image ID, publisher generation, or catalog pins are ignored.
         let mut stale_rev = settings.clone();
         stale_rev.revision += 1;
-        assert!(read_prefetched_upgrade_at(&marker, &stale_rev).is_none());
+        assert!(read_prefetched_upgrade_at(&marker, &stale_rev, &catalogs).is_none());
 
         let mut stale_id = settings.clone();
         stale_id.id = "different-image".into();
-        assert!(read_prefetched_upgrade_at(&marker, &stale_id).is_none());
+        assert!(read_prefetched_upgrade_at(&marker, &stale_id, &catalogs).is_none());
 
         let mut stale_pub = settings.clone();
         stale_pub.publisher_generation += 1;
-        assert!(read_prefetched_upgrade_at(&marker, &stale_pub).is_none());
+        assert!(read_prefetched_upgrade_at(&marker, &stale_pub, &catalogs).is_none());
+
+        // Publishing a newer catalog invalidates the marker once refreshed.
+        publish_ver("3.0.0-0", "v3")?;
+        let refreshed_catalogs =
+            current_catalog_pins(&image, &settings).context("expected refreshed catalog pins")?;
+        assert_ne!(refreshed_catalogs, catalogs);
+        assert!(read_prefetched_upgrade_at(&marker, &settings, &refreshed_catalogs).is_none());
 
         // Group-writable files and symlinks are rejected.
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o664))?;
-        assert!(read_prefetched_upgrade_at(&marker, &settings).is_none());
+        assert!(read_prefetched_upgrade_at(&marker, &settings, &catalogs).is_none());
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
-        assert!(read_prefetched_upgrade_at(&marker, &settings).is_some());
+        assert!(read_prefetched_upgrade_at(&marker, &settings, &catalogs).is_some());
 
         let symlink = f.path().join("symlink.json");
         std::os::unix::fs::symlink(&marker, &symlink)?;
-        assert!(read_prefetched_upgrade_at(&symlink, &settings).is_none());
+        assert!(read_prefetched_upgrade_at(&symlink, &settings, &catalogs).is_none());
 
         // Corrupt JSON or unsupported format version returns None cleanly.
         let corrupt = f.path().join("corrupt.json");
         fs::write(&corrupt, "{not valid json")?;
         fs::set_permissions(&corrupt, fs::Permissions::from_mode(0o644))?;
-        assert!(read_prefetched_upgrade_at(&corrupt, &settings).is_none());
+        assert!(read_prefetched_upgrade_at(&corrupt, &settings, &catalogs).is_none());
 
         let mut bad_format = record.clone();
         bad_format.format = 99;
         let bad_format_path = f.path().join("bad-format.json");
         write_prefetched_upgrade_at(&bad_format_path, &bad_format)?;
-        assert!(read_prefetched_upgrade_at(&bad_format_path, &settings).is_none());
+        assert!(read_prefetched_upgrade_at(&bad_format_path, &settings, &catalogs).is_none());
 
         // Clearing removes the marker cleanly and is idempotent.
         clear_prefetched_upgrade_at(&marker);
         assert!(!marker.exists());
-        assert!(read_prefetched_upgrade_at(&marker, &settings).is_none());
+        assert!(read_prefetched_upgrade_at(&marker, &settings, &catalogs).is_none());
         clear_prefetched_upgrade_at(&marker);
         Ok(())
     }

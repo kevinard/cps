@@ -239,6 +239,62 @@ fn check_usage(command: &Command) -> Result<(), clap::Error> {
     Ok(())
 }
 
+impl Command {
+    /// Whether this command only inspects state and writes to stdout.
+    ///
+    /// A closed pipe (`EPIPE`) is a normal early stop for read-only commands
+    /// (for example `cps contents ... | head -0`), whereas mutating commands
+    /// must surface write failures rather than reporting success.
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Query(_)
+                | Self::Transaction(
+                    transaction::TransactionCommand::Status { .. }
+                        | transaction::TransactionCommand::History { .. }
+                )
+                | Self::Facet {
+                    command: config::FacetCommand::List { .. }
+                }
+                | Self::Variant {
+                    command: config::VariantCommand::List { .. }
+                }
+                | Self::Mediator {
+                    command: config::MediatorCommand::List { .. }
+                }
+                | Self::Config {
+                    command: config::ConfigCommand::List { .. }
+                        | config::ConfigCommand::Diff { .. }
+                }
+                | Self::Publisher {
+                    command: publisher::PublisherCommand::List { .. }
+                        | publisher::PublisherCommand::Mirror {
+                            command: publisher::MirrorCommand::List { .. }
+                        }
+                }
+                | Self::Image {
+                    command: boot::ImageCommand::Diff { .. }
+                        | boot::ImageCommand::Lock { export: None, .. }
+                }
+                | Self::Boot {
+                    command: boot::BootCommand::List { .. }
+                }
+        )
+    }
+}
+
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::BrokenPipe)
+            || cause
+                .downcast_ref::<serde_json::Error>()
+                .and_then(serde_json::Error::io_error_kind)
+                == Some(std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 pub fn main() -> ExitCode {
     let parsed = Cli::from_arg_matches(&cli().get_matches())
         .and_then(|cli| check_usage(&cli.command).map(|()| cli));
@@ -254,6 +310,7 @@ pub fn main() -> ExitCode {
             });
         }
     };
+    let read_only = command.is_read_only();
     ExitCode::from(match run(command) {
         Ok(Exit::Ok) => EXIT_OK,
         Ok(Exit::Error) => EXIT_ERROR,
@@ -263,6 +320,7 @@ pub fn main() -> ExitCode {
             println!("Canceled.");
             EXIT_CANCELED
         }
+        Err(error) if read_only && is_broken_pipe(&error) => EXIT_OK,
         Err(error) => {
             eprintln!("cps: {error:#}");
             EXIT_ERROR

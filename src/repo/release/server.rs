@@ -44,6 +44,34 @@ pub(crate) use replica::replicate;
 pub(crate) use sign::{RefreshMetadata, ReleaseKeys, SignExport, refresh_metadata, sign_export};
 pub(crate) use web_config::{Mount, WebConfig, WebServer, nginx_config};
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(super) struct Descriptor {
+    pub schema_version: u32,
+    pub kind: String,
+    pub publisher: String,
+    pub tuf_root: String,
+    pub trust_root: String,
+}
+
+impl Descriptor {
+    pub(super) fn new(publisher: String, tuf_root: &[u8], trust_root: &[u8]) -> Self {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        Self {
+            schema_version: 1,
+            kind: "publisher-bootstrap".to_owned(),
+            publisher,
+            tuf_root: STANDARD.encode(tuf_root),
+            trust_root: STANDARD.encode(trust_root),
+        }
+    }
+
+    pub(super) fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
 const PAYLOAD_ZSTD_LEVEL: i32 = 3;
 
 /// Export the signed catalog and its reachable objects as a tree of TUF targets.

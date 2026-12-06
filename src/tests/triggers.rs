@@ -836,3 +836,64 @@ fn transitions_carry_generated_outputs_away_with_the_old_tree() -> Result<()> {
     assert!(verify::verify_pristine(&f.root)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn sandbox_probe_fails_before_writing_files_or_recording_pending() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new()?;
+    f.package("test/runtime", "1.0.0-0", String::new())?;
+    f.package(
+        "test/gen",
+        "1.0.0-0",
+        f.file("usr/share/gen/a.item", "a", "0644", "")?
+            + &cache_generator(&f, "gen", "usr/share/gen")?,
+    )?;
+    f.package(
+        "test/actuator",
+        "1.0.0-0",
+        f.file("usr/share/act/file", "ok", "0644", "")?
+            + &trigger(
+                "reload",
+                "        watch \"usr/share/act/*\"\n        reload \"act.service\"\n",
+            ),
+    )?;
+    f.create()?;
+
+    let fake_bwrap = f.dir.path().join("fake-bwrap");
+    fs::write(
+        &fake_bwrap,
+        "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755))?;
+
+    // A plan with a sandboxed handler fails before writing any files or leaving a pending transaction.
+    let gen_plan = install_plan(&f.root, &["test/gen"])?;
+    let error =
+        crate::triggers::with_bwrap_override(fake_bwrap.clone(), || apply(&f.root, &gen_plan))
+            .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("cannot start Bubblewrap trigger sandbox"),
+        "{message}"
+    );
+    assert!(
+        message.contains("setting up uid map: Permission denied"),
+        "{message}"
+    );
+    if !rustix::process::geteuid().is_root() {
+        assert!(
+            message.contains("kernel.apparmor_restrict_unprivileged_userns=1"),
+            "{message}"
+        );
+    }
+    assert!(crate::transaction_status(&f.root)?.pending.is_none());
+    assert!(!f.root.join("usr/share/gen/a.item").exists());
+    assert!(verify::verify_pristine(&f.root)?.is_empty());
+
+    // An actuator-only trigger does not need Bubblewrap and still applies cleanly.
+    let act_plan = install_plan(&f.root, &["test/actuator"])?;
+    crate::triggers::with_bwrap_override(fake_bwrap, || apply(&f.root, &act_plan))?;
+    assert_eq!(read(&f, "usr/share/act/file")?, "ok");
+    Ok(())
+}

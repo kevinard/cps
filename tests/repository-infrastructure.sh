@@ -115,6 +115,16 @@ cps repo deploy --workspace "$workspace" -o "$origin"
 cps repo replicate --tuf-root "$workspace/tuf-root.json" -o "$replica" "$origin"
 cmp -- "$origin/targets/${target##*/}" "$target"
 
+# A replica builds publisher.json from its trusted TUF root and verified
+# targets, ignoring a tampered upstream publisher.json.
+cp -- "$origin/publisher.json" "$work/good-publisher.json"
+printf '{"tampered":true}\n' > "$origin/publisher.json"
+rm -f -- "$replica/publisher.json"
+cps repo replicate --tuf-root "$workspace/tuf-root.json" -o "$replica" "$origin" \
+    2> "$work/descriptor-repair.log" | grep -F 'Replicated TUF timestamp version'
+cmp -- "$work/good-publisher.json" "$replica/publisher.json"
+cp -- "$work/good-publisher.json" "$origin/publisher.json"
+
 # A client fails over from an unreachable mirror and keeps the signed mirror list.
 current=$(cat "$workspace/repo/current")
 cps repo sync --repo "$work/cache" --tuf-root "$workspace/tuf-root.json" \

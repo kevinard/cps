@@ -171,13 +171,15 @@ pub(super) fn run(command: QueryCommand) -> Result<Exit> {
                 if json {
                     print_json(&freezes)?;
                 } else {
-                    println!("PACKAGE\tVERSION\tREASON");
+                    let mut out = std::io::stdout().lock();
+                    writeln!(out, "PACKAGE\tVERSION\tREASON")?;
                     for (name, freeze) in freezes {
-                        println!(
+                        writeln!(
+                            out,
                             "{name}\t{}\t{}",
                             freeze.version,
                             freeze.reason.as_deref().unwrap_or("-")
-                        );
+                        )?;
                     }
                 }
             } else if intent {
@@ -289,48 +291,54 @@ pub(super) fn run(command: QueryCommand) -> Result<Exit> {
             if json {
                 print_json(&policy)?;
             } else {
-                println!("Package {}", policy.package);
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "Package {}", policy.package)?;
                 if let Some(installed) = &policy.installed {
-                    println!("Installed {installed}");
+                    writeln!(out, "Installed {installed}")?;
                 }
                 if let Some(publisher) = &policy.preferred_publisher {
-                    println!("Preferred publisher {publisher}");
+                    writeln!(out, "Preferred publisher {publisher}")?;
                 }
                 if let Some(freeze) = &policy.freeze {
-                    println!(
+                    writeln!(
+                        out,
                         "Frozen at {} {}",
                         freeze.version,
                         freeze.reason.as_deref().unwrap_or("")
-                    );
+                    )?;
                 }
                 if let Some(profile) = &policy.profile {
-                    println!("Release profile {profile}");
+                    writeln!(out, "Release profile {profile}")?;
                     if let Some(manifest) = &policy.applied_manifest {
-                        println!("Applied profile manifest {manifest}");
+                        writeln!(out, "Applied profile manifest {manifest}")?;
                     }
                     if let Some(manifest) = &policy.target_manifest {
-                        println!("Target profile manifest {manifest}");
+                        writeln!(out, "Target profile manifest {manifest}")?;
                     }
                 }
                 for publisher in policy.publishers {
-                    println!("Publisher {} catalog {}", publisher.name, publisher.catalog);
+                    writeln!(
+                        out,
+                        "Publisher {} catalog {}",
+                        publisher.name, publisher.catalog
+                    )?;
                     if publisher.requires_build_trust {
-                        println!("  Requires build trust");
+                        writeln!(out, "  Requires build trust")?;
                     }
                     if let Some(cutoff) = publisher.obsoleted_through {
-                        println!("  Obsoleted through {cutoff}");
+                        writeln!(out, "  Obsoleted through {cutoff}")?;
                     }
                     for candidate in publisher.candidates {
-                        println!("  {} {}", candidate.id, candidate.manifest);
+                        writeln!(out, "  {} {}", candidate.id, candidate.manifest)?;
                     }
                 }
                 if let Some(probe) = policy.install_probe {
                     match probe {
                         crate::query::InstallProbe::Solved { plan } => {
-                            println!("Install probe solved\n{plan}")
+                            writeln!(out, "Install probe solved\n{plan}")?;
                         }
                         crate::query::InstallProbe::Blocked { reason } => {
-                            println!("Install probe blocked\n{reason}")
+                            writeln!(out, "Install probe blocked\n{reason}")?;
                         }
                     }
                 }
@@ -356,7 +364,7 @@ pub(super) fn run(command: QueryCommand) -> Result<Exit> {
                 if json {
                     print_json(&info)?;
                 } else {
-                    print_package_info(&info);
+                    print_package_info(&info)?;
                 }
             }
         }
@@ -426,11 +434,12 @@ pub(super) fn run(command: QueryCommand) -> Result<Exit> {
                 print_json(&findings)?;
                 return Ok(if found { Exit::Found } else { Exit::Ok });
             }
+            let mut out = std::io::stdout().lock();
             for finding in &findings {
                 if finding.is_error {
                     eprintln!("error: {}", finding.message);
                 } else {
-                    println!("note: {}", finding.message);
+                    writeln!(out, "note: {}", finding.message)?;
                 }
             }
             if found {
@@ -438,12 +447,12 @@ pub(super) fn run(command: QueryCommand) -> Result<Exit> {
             }
             if runtime {
                 crate::verify_elf_runtime(&root, &library_dirs)?;
-                println!("Managed ELF runtime verified");
+                writeln!(out, "Managed ELF runtime verified")?;
             }
             if packages.is_empty() && paths.is_empty() {
-                println!("Image verified");
+                writeln!(out, "Image verified")?;
             } else {
-                println!("Selected paths verified");
+                writeln!(out, "Selected paths verified")?;
             }
         }
     }
@@ -488,7 +497,7 @@ pub(super) fn name_matches(pattern: &str, name: &str) -> bool {
     glob(name) || glob(last)
 }
 
-fn print_package_info(info: &PackageInfo) {
+fn print_package_info(info: &PackageInfo) -> Result<()> {
     let version = match (&info.installed_version, info.installed) {
         (_, true) => format!("{} (installed)", info.version),
         (Some(installed), false) => format!("{} (available; {installed} installed)", info.version),
@@ -504,11 +513,13 @@ fn print_package_info(info: &PackageInfo) {
         ("Homepage", info.homepage.as_deref()),
         ("Package ID", Some(info.id.as_str())),
     ];
+    let mut out = std::io::stdout().lock();
     for (label, value) in rows {
         if let Some(value) = value {
-            println!("{:<11}{value}", format!("{label}:"));
+            writeln!(out, "{:<11}{value}", format!("{label}:"))?;
         }
     }
+    Ok(())
 }
 
 fn print_why(explanation: crate::query::PackageExplanation) -> Result<()> {

@@ -791,9 +791,11 @@ async fn probe(
         });
     match checked {
         Ok(timestamp) => {
+            let now = crate::clock::now();
             result.version = Some(timestamp.signed.version.get());
-            result.expires = Some(timestamp.signed.expires.to_string());
-            result.status = if timestamp.signed.expires > crate::clock::now() {
+            let expires = timestamp.signed.expires.min(root.signed.expires);
+            result.expires = Some(expires.to_string());
+            result.status = if timestamp.signed.expires > now && root.signed.expires > now {
                 MirrorStatus::Current
             } else {
                 MirrorStatus::Expired
@@ -998,6 +1000,122 @@ region "eu"
         let base = Mirror::from_base("https://a.example/")?;
         assert!(base.clone().with_fallbacks(&fallbacks(4)).is_ok());
         assert!(base.with_fallbacks(&fallbacks(5)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn probe_marks_mirror_with_expired_tuf_root_as_expired() -> Result<()> {
+        use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
+        use std::num::NonZeroU64;
+        use tough::{
+            schema::{
+                Metafile, Role, RoleKeys, RoleType, Root as TufRoot, Signature, Signed, Timestamp,
+            },
+            sign::{Sign, parse_keypair},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let meta = dir.path().join("metadata");
+        let targets = dir.path().join("targets");
+        std::fs::create_dir_all(&meta)?;
+        std::fs::create_dir_all(&targets)?;
+
+        let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = parse_keypair(document.as_ref())?.tuf_key();
+        let key_id = key.key_id()?.clone();
+        let pair = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
+        let role_keys: RoleKeys = serde_json::from_value(serde_json::json!({
+            "keyids": [key_id],
+            "threshold": 1,
+        }))?;
+        let make_root = |expires: jiff::Timestamp| -> Result<Signed<TufRoot>> {
+            let root = TufRoot {
+                spec_version: "1.0.0".to_owned(),
+                consistent_snapshot: true,
+                version: NonZeroU64::new(1).unwrap(),
+                expires,
+                keys: [(key_id.clone(), key.clone())].into_iter().collect(),
+                roles: [
+                    RoleType::Root,
+                    RoleType::Timestamp,
+                    RoleType::Snapshot,
+                    RoleType::Targets,
+                ]
+                .into_iter()
+                .map(|kind| (kind, role_keys.clone()))
+                .collect(),
+                _extra: Default::default(),
+            };
+            let sig = pair.sign(&root.canonical_form()?);
+            Ok(Signed {
+                signed: root,
+                signatures: vec![Signature {
+                    keyid: key_id.clone(),
+                    sig: sig.as_ref().to_vec().into(),
+                }],
+            })
+        };
+
+        let ts_expires = crate::clock::now()
+            .checked_add(jiff::Span::new().hours(24))?
+            .round(jiff::Unit::Second)?;
+        let ts = Timestamp {
+            spec_version: "1.0.0".to_owned(),
+            version: NonZeroU64::new(1).unwrap(),
+            expires: ts_expires,
+            meta: [(
+                "snapshot.json".to_owned(),
+                Metafile {
+                    hashes: None,
+                    length: Some(1),
+                    version: NonZeroU64::new(1).unwrap(),
+                    _extra: Default::default(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            _extra: Default::default(),
+        };
+        let ts_sig = pair.sign(&ts.canonical_form()?);
+        let signed_ts = Signed {
+            signed: ts,
+            signatures: vec![Signature {
+                keyid: key_id.clone(),
+                sig: ts_sig.as_ref().to_vec().into(),
+            }],
+        };
+        std::fs::write(meta.join("timestamp.json"), serde_json::to_vec(&signed_ts)?)?;
+
+        let endpoint = Endpoint {
+            metadata: Url::from_directory_path(&meta).unwrap(),
+            targets: Url::from_directory_path(&targets).unwrap(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+
+        // An expired TUF root ranks as Expired even when timestamp.json is fresh.
+        let root_expired = crate::clock::now()
+            .checked_sub(jiff::Span::new().hours(24))?
+            .round(jiff::Unit::Second)?;
+        let expired_root = make_root(root_expired)?;
+        let probed = rt.block_on(probe(None, &endpoint, &expired_root));
+        assert_eq!(probed.status, MirrorStatus::Expired);
+        assert_eq!(
+            probed.expires.as_deref(),
+            Some(root_expired.to_string().as_str())
+        );
+
+        // Once the root is unexpired, the same timestamp ranks as Current.
+        let fresh_root = make_root(
+            crate::clock::now()
+                .checked_add(jiff::Span::new().hours(48))?
+                .round(jiff::Unit::Second)?,
+        )?;
+        let probed = rt.block_on(probe(None, &endpoint, &fresh_root));
+        assert_eq!(probed.status, MirrorStatus::Current);
+        assert_eq!(
+            probed.expires.as_deref(),
+            Some(ts_expires.to_string().as_str())
+        );
         Ok(())
     }
 }

@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT, RefreshMetadata,
-    ReleaseKeys, SignExport, SyncRequest, SyncTarget, export, export_mirror_list, refresh_metadata,
-    sign_export, sync_release,
+    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
+    RefreshMetadata, ReleaseKeys, SignExport, SyncRequest, SyncTarget, export, export_mirror_list,
+    refresh_metadata, sign_export, sync_release,
     web_files::{copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
@@ -140,15 +140,6 @@ struct SnapshotRecord {
     version: u64,
     sha256: String,
     expires: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Descriptor {
-    schema_version: u32,
-    kind: String,
-    publisher: String,
-    tuf_root: String,
-    trust_root: String,
 }
 
 /// An open, locked web root and the staging area beside it.
@@ -605,15 +596,12 @@ pub(crate) fn deploy_mirror(
     }
 
     let trust_root = fs::read(session.path("trust-root.json"))?;
-    let descriptor = Descriptor {
-        schema_version: 1,
-        kind: "publisher-bootstrap".to_owned(),
-        publisher: session.publisher.clone(),
-        tuf_root: STANDARD.encode(fs::read(session.path("bootstrap-root.json"))?),
-        trust_root: STANDARD.encode(&trust_root),
-    };
-    let mut descriptor_bytes = serde_json::to_vec_pretty(&descriptor)?;
-    descriptor_bytes.push(b'\n');
+    let descriptor = Descriptor::new(
+        session.publisher.clone(),
+        &fs::read(session.path("bootstrap-root.json"))?,
+        &trust_root,
+    );
+    let descriptor_bytes = descriptor.to_bytes()?;
     fs::write(session.path(DESCRIPTOR), &descriptor_bytes)?;
     let replace_descriptor =
         check_descriptor(&session, &mirror.join(DESCRIPTOR), &descriptor, &trust_root)?;

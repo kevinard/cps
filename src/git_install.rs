@@ -1,6 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
+    io::Read,
     os::unix::{
         fs::{MetadataExt, PermissionsExt, chown},
         process::CommandExt,
@@ -306,18 +307,45 @@ const OBJECT_LIMIT: u64 = 1 << 20;
 /// bytes are the object `id` names.
 fn read_object(clone: &Path, kind: &str, id: &str) -> Result<Vec<u8>> {
     let format = object_format(id).context("invalid Git object ID")?;
-    let output = install_git()
+    let size = install_git()
+        .arg("-C")
+        .arg(clone)
+        .args(["cat-file", "-s", id])
+        .stderr(Stdio::null())
+        .output()
+        .with_context(|| format!("checking Git {kind} {id} size"))?;
+    ensure!(size.status.success(), "reading Git {kind} {id} failed");
+    let declared: u64 = std::str::from_utf8(&size.stdout)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .with_context(|| format!("invalid Git {kind} {id} size"))?;
+    ensure!(
+        declared <= OBJECT_LIMIT,
+        "Git {kind} {id} exceeds {OBJECT_LIMIT} bytes"
+    );
+    let mut child = install_git()
         .arg("-C")
         .arg(clone)
         .args(["cat-file", kind, id])
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .with_context(|| format!("reading Git {kind} {id}"))?;
-    ensure!(
-        output.status.success() && output.stdout.len() as u64 <= OBJECT_LIMIT,
-        "reading Git {kind} {id} failed"
-    );
-    let object = output.stdout;
+    let mut object = Vec::new();
+    let stdout = child.stdout.take().context("missing git cat-file stdout")?;
+    stdout
+        .take(OBJECT_LIMIT + 1)
+        .read_to_end(&mut object)
+        .with_context(|| format!("reading Git {kind} {id}"))?;
+    if object.len() as u64 > OBJECT_LIMIT {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("Git {kind} {id} exceeds {OBJECT_LIMIT} bytes");
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("waiting for Git {kind} {id}"))?;
+    ensure!(status.success(), "reading Git {kind} {id} failed");
     let mut framed = format!("{kind} {}\0", object.len()).into_bytes();
     framed.extend_from_slice(&object);
     let algorithm = if format == "sha256" {
@@ -1124,6 +1152,24 @@ package "test/git" publisher="git" version="1.0.0-0" {
                 .args(["--kill", "all"])
                 .status();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_object_rejects_objects_above_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo)?;
+        run(&repo, &["init", "-q"])?;
+        let oversized = vec![b'a'; (OBJECT_LIMIT + 1) as usize];
+        let payload = dir.path().join("big.bin");
+        fs::write(&payload, &oversized)?;
+        let hash = run(&repo, &["hash-object", "-w", payload.to_str().unwrap()])?;
+        let error = read_object(&repo, "blob", &hash).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("exceeds {OBJECT_LIMIT} bytes")),
+            "{error:#}"
+        );
         Ok(())
     }
 }

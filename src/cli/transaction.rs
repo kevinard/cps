@@ -1,5 +1,5 @@
 use super::args::parse_repository;
-use super::{Exit, args::Image, args::Target, output::print_json, output::print_package_changes};
+use super::{Exit, args::Image, args::Target, output::print_json, output::write_package_changes};
 use crate::system::System;
 use crate::{
     Plan, abort_transaction, apply, fetch_plan_with_archives, repair_pending_transaction,
@@ -10,6 +10,7 @@ use clap::Subcommand;
 use serde::Serialize;
 use std::{
     fs::{self},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -212,16 +213,21 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
                 if json {
                     print_json(&entry)?;
                 } else {
-                    print_history_entry(&entry);
+                    print_history_entry(&entry)?;
                 }
             } else {
                 let history = transaction_history(&image.root, limit)?;
                 if json {
                     print_json(&history)?;
                 } else {
-                    println!("REVISION\tPLAN\tOPERATION");
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "REVISION\tPLAN\tOPERATION")?;
                     for entry in history {
-                        println!("{}\t{}\t{}", entry.revision, entry.plan_id, entry.operation);
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            entry.revision, entry.plan_id, entry.operation
+                        )?;
                     }
                 }
             }
@@ -279,53 +285,61 @@ fn print_progress(progress: &crate::TransactionProgress, json: bool) -> Result<(
     }
     let phase = serde_json::to_value(progress.phase)?;
     let phase = phase.as_str().unwrap_or_default().replace('_', " ");
-    println!("Plan {}", progress.plan_id);
-    println!("Phase {phase}");
-    println!("Revision {}", progress.revision);
+    let mut out = io::stdout().lock();
+    writeln!(out, "Plan {}", progress.plan_id)?;
+    writeln!(out, "Phase {phase}")?;
+    writeln!(out, "Revision {}", progress.revision)?;
     if let Some(environment) = &progress.boot_environment {
-        println!("Boot environment {environment}");
+        writeln!(out, "Boot environment {environment}")?;
     }
     Ok(())
 }
 
-fn print_history_entry(entry: &crate::HistoryEntry) {
-    println!("Plan {}", entry.plan_id);
+fn print_history_entry(entry: &crate::HistoryEntry) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "Plan {}", entry.plan_id)?;
     let Some(details) = &entry.details else {
-        println!("Revision {}", entry.revision);
-        println!("Operation {}", entry.operation);
-        println!("Another CPS version recorded the other details of this transaction");
-        return;
+        writeln!(out, "Revision {}", entry.revision)?;
+        writeln!(out, "Operation {}", entry.operation)?;
+        writeln!(
+            out,
+            "Another CPS version recorded the other details of this transaction"
+        )?;
+        return Ok(());
     };
-    println!(
+    writeln!(
+        out,
         "Revision {} from {} revision {}",
         entry.revision, details.base_image, details.base_revision
-    );
-    println!("Operation {}", details.request.operation());
-    print_package_changes(&details.package_changes);
+    )?;
+    writeln!(out, "Operation {}", details.request.operation())?;
+    write_package_changes(&mut out, &details.package_changes)?;
     for change in &details.intent_changes {
         let mark = if change.requested {
             "locally requested"
         } else {
             "automatic"
         };
-        println!("Mark {} as {mark}", change.package);
+        writeln!(out, "Mark {} as {mark}", change.package)?;
     }
     for change in &details.freeze_changes {
         match &change.to {
-            Some(frozen) => println!("Freeze {} at {}", change.name, frozen.version),
-            None => println!("Unfreeze {}", change.name),
+            Some(frozen) => writeln!(out, "Freeze {} at {}", change.name, frozen.version)?,
+            None => writeln!(out, "Unfreeze {}", change.name)?,
         }
     }
-    println!(
+    writeln!(
+        out,
         "{} path changes, {} payload bytes, {} systemd actions",
         details.planned_path_changes, details.payload_bytes, details.systemd_actions
-    );
+    )?;
     if let Some(release) = &details.kernel_release {
-        println!("Kernel {release}");
+        writeln!(out, "Kernel {release}")?;
     }
     for (publisher, catalog) in &details.catalogs {
-        println!("Catalog {publisher} {catalog}");
+        writeln!(out, "Catalog {publisher} {catalog}")?;
     }
+    Ok(())
 }
 
 fn print_image_status(root: &Path, json: bool) -> Result<()> {
@@ -333,22 +347,25 @@ fn print_image_status(root: &Path, json: bool) -> Result<()> {
     if json {
         return print_json(&status);
     }
+    let mut out = io::stdout().lock();
     let Some(pending) = status.pending else {
-        println!("Image revision {}", status.revision);
-        println!("No pending transaction");
+        writeln!(out, "Image revision {}", status.revision)?;
+        writeln!(out, "No pending transaction")?;
         return Ok(());
     };
-    println!("{}", pending.plan_summary);
-    println!(
+    writeln!(out, "{}", pending.plan_summary)?;
+    writeln!(
+        out,
         "Pending plan {} targets revision {}",
         pending.plan_id, pending.target_revision
-    );
+    )?;
     let option = if pending.live { "" } else { " --root IMAGE" };
     if pending.aborting {
-        println!("Abort in progress");
-        println!("Finish with cps abort{option}");
+        writeln!(out, "Abort in progress")?;
+        writeln!(out, "Finish with cps abort{option}")?;
     } else {
-        println!(
+        writeln!(
+            out,
             "{}",
             if pending.files_ready && pending.live {
                 "Live actions pending"
@@ -357,8 +374,11 @@ fn print_image_status(root: &Path, json: bool) -> Result<()> {
             } else {
                 "File writes pending"
             }
-        );
-        println!("Recover with cps resume{option}, or undo with cps abort{option}");
+        )?;
+        writeln!(
+            out,
+            "Recover with cps resume{option}, or undo with cps abort{option}"
+        )?;
     }
     Ok(())
 }
@@ -413,36 +433,47 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             publisher_error,
         });
     }
-    println!("Running {running}, package revision {}", status.revision);
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Running {running}, package revision {}",
+        status.revision
+    )?;
     if let Some(pending) = status.pending {
         if pending.aborting {
-            println!(
+            writeln!(
+                out,
                 "Transaction {} is being aborted. Run cps abort.",
                 pending.plan_id
-            );
+            )?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "Transaction {} is incomplete. Run cps resume, or cps abort to undo it.",
                 pending.plan_id
-            );
+            )?;
         }
     }
     if let Some(next) = next_boot {
         if next_boot_auto_staged {
-            println!("Reboot pending into {next} (auto-staged).");
+            writeln!(out, "Reboot pending into {next} (auto-staged).")?;
         } else {
-            println!("Reboot pending into {next}.");
+            writeln!(out, "Reboot pending into {next}.")?;
         }
     } else if trial {
-        println!("This system is running as a trial.");
+        writeln!(out, "This system is running as a trial.")?;
     } else {
-        println!("No reboot pending.");
+        writeln!(out, "No reboot pending.")?;
     }
     if let Some(prefetched) = prefetched_upgrade {
-        println!("{}", format_prefetched_upgrade_line(&prefetched));
+        writeln!(out, "{}", format_prefetched_upgrade_line(&prefetched))?;
     }
     match freshness {
-        Ok(report) => report.iter().for_each(|freshness| println!("{freshness}")),
+        Ok(report) => {
+            for freshness in report {
+                writeln!(out, "{freshness}")?;
+            }
+        }
         Err(error) => eprintln!("cps: cannot report publisher freshness: {error:#}"),
     }
     Ok(())

@@ -373,16 +373,19 @@ URL, catalog digest, and trust-anchor fingerprints (rerun with the same digest
 to retry safely):
 
 ```sh
-bash ci/publish-release-notes.sh PUBLISHER DEPLOYED_CATALOG_SHA256
+bash ci/publish-release-notes.sh PUBLISHER [DEPLOYED_CATALOG_SHA256]
 ```
 
 Requires `gh`, `ssh-keygen`, `python3`, `jq`, and environment variables
-`CPS_MIRROR_URL`, `GH_REPO`, `GITHUB_SHA`, GitHub release credentials, and
-`CPS_RELEASE_NOTES_SIGNING_KEY` (an Ed25519 OpenSSH private key kept outside the
-web root). The script verifies `publisher.json` (`"schema_version": 1`,
-`"kind": "publisher-bootstrap"`) and tags `cps-mirror-<CATALOG_SHA256>` with
-`release-notes.md` and `release-notes.md.sig`. Test locally with
-`bash tests/release-notes.sh`.
+`CPS_MIRROR_URL`, `CPS_MIRROR_DIR`, `CPS_RELEASE_REPO`, `CPS_MIRROR_TUF_ROOT`,
+`CPS_MIRROR_TRUST_ROOT`, `GH_REPO`, `GITHUB_SHA`, GitHub release credentials,
+and `CPS_RELEASE_NOTES_SIGNING_KEY` (an Ed25519 OpenSSH private key kept
+outside the web root). The script reads the deployed catalog digest from
+`$CPS_RELEASE_REPO/.ci-deployed-catalog` (refusing if an explicit
+`DEPLOYED_CATALOG_SHA256` differs), verifies `publisher.json`
+(`"schema_version": 1`, `"kind": "publisher-bootstrap"`), and tags
+`cps-mirror-<CATALOG_SHA256>` with `release-notes.md` and
+`release-notes.md.sig`. Test locally with `bash tests/release-notes.sh`.
 
 To verify independently with a trusted `cps-release-notes.pub`:
 

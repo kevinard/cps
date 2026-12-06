@@ -4,7 +4,11 @@ use crate::{ConfigChoice, Request, list_config_updates};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde::Serialize;
-use std::{collections::BTreeMap, fs::File};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Write},
+};
 
 #[derive(Subcommand)]
 pub(super) enum FacetCommand {
@@ -61,14 +65,15 @@ pub(super) fn run_facet(command: FacetCommand) -> Result<Exit> {
                 if json {
                     print_json(&rows)?;
                 } else {
-                    println!("RULE\tVALUE\tSOURCE");
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "RULE\tVALUE\tSOURCE")?;
                     for row in rows {
                         let scope = if row.with_dependencies {
                             " with-dependencies"
                         } else {
                             ""
                         };
-                        println!("{}\t{}\t{}{scope}", row.rule, row.value, row.source);
+                        writeln!(out, "{}\t{}\t{}{scope}", row.rule, row.value, row.source)?;
                     }
                 }
             } else {
@@ -76,9 +81,10 @@ pub(super) fn run_facet(command: FacetCommand) -> Result<Exit> {
                 if json {
                     print_json(&rows)?;
                 } else {
-                    println!("FACET\tVALUE\tRULE");
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "FACET\tVALUE\tRULE")?;
                     for row in rows {
-                        println!("{}\t{}\t{}", row.facet, row.value, row.source);
+                        writeln!(out, "{}\t{}\t{}", row.facet, row.value, row.source)?;
                     }
                 }
             }
@@ -125,9 +131,10 @@ pub(super) fn run_variant(command: VariantCommand) -> Result<Exit> {
             if json {
                 print_json(&variants)?;
             } else {
-                println!("VARIANT\tVALUE");
+                let mut out = io::stdout().lock();
+                writeln!(out, "VARIANT\tVALUE")?;
                 for (name, value) in variants {
-                    println!("{name}\t{value}");
+                    writeln!(out, "{name}\t{value}")?;
                 }
             }
         }
@@ -166,9 +173,11 @@ pub(super) fn run_mediator(command: MediatorCommand) -> Result<Exit> {
             if json {
                 print_json(&rows)?;
             } else {
-                println!("MEDIATOR\tPREFERRED\tSELECTED\tPROVIDERS");
+                let mut out = io::stdout().lock();
+                writeln!(out, "MEDIATOR\tPREFERRED\tSELECTED\tPROVIDERS")?;
                 for row in rows {
-                    println!(
+                    writeln!(
+                        out,
                         "{}\t{}\t{}\t{}",
                         row.group,
                         row.preferred.as_deref().unwrap_or("-"),
@@ -178,7 +187,7 @@ pub(super) fn run_mediator(command: MediatorCommand) -> Result<Exit> {
                             .map(String::as_str)
                             .collect::<Vec<_>>()
                             .join(", ")
-                    );
+                    )?;
                 }
             }
         }
@@ -293,11 +302,12 @@ pub(super) fn run_config(command: ConfigCommand) -> Result<Exit> {
                         .collect::<Vec<_>>(),
                 }))?;
             } else if updates.is_empty() && saved.is_empty() {
-                println!("No pending configuration updates");
+                writeln!(io::stdout().lock(), "No pending configuration updates")?;
             } else {
-                println!("STATUS\tREVISION\tPATH\tVENDOR COPY");
+                let mut out = io::stdout().lock();
+                writeln!(out, "STATUS\tREVISION\tPATH\tVENDOR COPY")?;
                 for (revision, path, copy) in &saved {
-                    println!("saved local\t{revision}\t{path:?}\t{copy:?}");
+                    writeln!(out, "saved local\t{revision}\t{path:?}\t{copy:?}")?;
                 }
                 for update in updates {
                     let status = if update.vendor_available {
@@ -305,10 +315,11 @@ pub(super) fn run_config(command: ConfigCommand) -> Result<Exit> {
                     } else {
                         "vendor copy unavailable"
                     };
-                    println!(
+                    writeln!(
+                        out,
                         "{status}\t{}\t{}\t{}",
                         update.revision, update.path, update.vendor_copy
-                    );
+                    )?;
                 }
             }
         }

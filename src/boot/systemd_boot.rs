@@ -48,7 +48,7 @@ use self::policy::{BootEntry, BootRoot, InvalidEntry, LoaderPolicy, field};
 const LINUX_HASH: &str = "# cps-linux-sha256 ";
 const INITRD_HASH: &str = "# cps-initrd-sha256 ";
 const NO_SELECTION: &str = "loader/loader.conf selects no CPS boot environment; select a \
-    known-good environment with `cps boot rollback --esp ESP ID`";
+    known-good environment with `cps boot activate ID`";
 /// Free space kept on the ESP beyond the boot files of an activation.
 const ESP_MARGIN: u64 = 1024 * 1024;
 
@@ -1000,8 +1000,10 @@ fn install_checked(
 #[cfg(test)]
 mod tests {
     use super::{
-        BootEntry, BtrfsRecord, Entry, LoaderPolicy, activate::check_backup, check_esp_space,
-        digest, install_checked, policy::BootRoot,
+        BootEntry, BtrfsRecord, Entry, LoaderPolicy, NO_SELECTION,
+        activate::{check_backup, should_pin_bootstrap_default},
+        check_esp_space, digest, install_checked,
+        policy::BootRoot,
     };
 
     fn record(subvolid: u64) -> BtrfsRecord {
@@ -1054,8 +1056,80 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("a trial is selected"), "{error}");
-        assert!(check_backup(None, &existing, &record(300)).is_err());
+        let missing_policy = check_backup(None, &existing, &record(300))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(missing_policy, NO_SELECTION);
+        assert!(missing_policy.contains("cps boot activate ID"));
         Ok(())
+    }
+
+    #[test]
+    fn bootstrap_retry_pins_default_only_when_policy_is_missing() {
+        let first = entry("cps-a47593c2-e985-42d2-92b6-44c7057e1e96-4", 4, None, 256);
+        let other = entry("cps-0f6a2c1e-3b1d-4c9e-8a55-2d0e4c3b9f10-5", 5, None, 257);
+        let id = first.id.clone();
+        let pinned = LoaderPolicy::pinned(&id);
+
+        // Fresh bootstrap with no existing entries or policy writes loader.conf.
+        assert!(should_pin_bootstrap_default(
+            None,
+            false,
+            false,
+            None,
+            &[],
+            &id
+        ));
+        // Retrying after the entry was written but before loader.conf also writes it.
+        assert!(should_pin_bootstrap_default(
+            None,
+            false,
+            false,
+            None,
+            std::slice::from_ref(&first),
+            &id
+        ));
+        // Existing loader policy, extra entries, trials, backups, or direct UEFI do not.
+        assert!(!should_pin_bootstrap_default(
+            None,
+            false,
+            false,
+            Some(&pinned),
+            std::slice::from_ref(&first),
+            &id
+        ));
+        assert!(!should_pin_bootstrap_default(
+            None,
+            false,
+            false,
+            None,
+            &[first, other],
+            &id
+        ));
+        assert!(!should_pin_bootstrap_default(
+            Some(&id),
+            false,
+            false,
+            None,
+            &[],
+            &id
+        ));
+        assert!(!should_pin_bootstrap_default(
+            None,
+            true,
+            false,
+            None,
+            &[],
+            &id
+        ));
+        assert!(!should_pin_bootstrap_default(
+            None,
+            false,
+            true,
+            None,
+            &[],
+            &id
+        ));
     }
 
     #[test]

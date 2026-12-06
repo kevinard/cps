@@ -21,6 +21,25 @@ current() {
     fi
 }
 
+newest_trust() {
+    local file version best=0 path=
+    [[ -d $repo/trust && ! -L $repo/trust ]] ||
+        fail 'The publishing repository has no trust root'
+    for file in "$repo"/trust/*.json; do
+        [[ -e $file || -L $file ]] || continue
+        [[ -f $file && ! -L $file ]] || fail "Invalid trust root entry $file"
+        version=${file##*/}
+        version=${version%.json}
+        [[ $version =~ ^[1-9][0-9]*$ ]] || fail "Unexpected trust root file $file"
+        if (( version > best )); then
+            best=$version
+            path=$file
+        fi
+    done
+    [[ -n $path ]] || fail 'The publishing repository has no trust root'
+    printf '%s\n' "$path"
+}
+
 catalog_from_output() {
     local message=$1 prefix=$2 hash
     hash=${message#"$prefix catalog "}
@@ -125,8 +144,7 @@ case ${1:-} in
                 [[ -z $unexpected ]] || fail "Unexpected file in publishing object directory $dir"
                 cp -a --reflink=auto -- "$repo/$dir" "$stage/"
             done
-            trust=$repo/trust/1.json
-            [[ -f $trust && ! -L $trust ]] || fail 'The publishing repository has no trust root'
+            trust=$(newest_trust)
             cp -- "$trust" "$stage/trust-root.json"
             printf '%s\n' "$candidate" > "$stage/candidate"
             printf '%s\n' "$base" > "$stage/base"
