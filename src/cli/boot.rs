@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use std::{
     collections::BTreeMap,
-    io::{self},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -392,9 +392,7 @@ fn print_boot_prune(report: &system::BootPruneReport, dry_run: bool, report_empt
 
 fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
     if json {
-        serde_json::to_writer_pretty(io::stdout().lock(), diff)?;
-        println!();
-        return Ok(());
+        return print_json(diff);
     }
     let describe = |entry: &crate::ImagePackage| {
         format!(
@@ -406,22 +404,26 @@ fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
             entry.profile_role
         )
     };
-    println!(
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
         "{} revision {} → {} revision {}",
         diff.before.id, diff.before.revision, diff.after.id, diff.after.revision
-    );
+    )?;
     if diff.before.architecture != diff.after.architecture {
-        println!(
+        writeln!(
+            out,
             "Architecture {} → {}",
             diff.before.architecture, diff.after.architecture
-        );
+        )?;
     }
     if diff.before.profile != diff.after.profile {
-        println!(
+        writeln!(
+            out,
             "Profile {} → {}",
             diff.before.profile.as_deref().unwrap_or("—"),
             diff.after.profile.as_deref().unwrap_or("—")
-        );
+        )?;
     }
     // Rules as `name=value` pairs, or `—` when there are none.
     fn rules<V: std::fmt::Display>(map: &BTreeMap<String, V>) -> String {
@@ -445,33 +447,34 @@ fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
             .collect();
         rules(&flat)
     };
-    let changed = |label: &str, before: String, after: String| {
+    let mut changed = |label: &str, before: String, after: String| -> io::Result<()> {
         if before != after {
-            println!("{label} {before} → {after}");
+            writeln!(out, "{label} {before} → {after}")?;
         }
+        Ok(())
     };
     changed(
         "Facet rules",
         rules(&diff.before.facets),
         rules(&diff.after.facets),
-    );
+    )?;
     changed(
         "Per-package facet rules",
         package_rules(&diff.before.package_facets),
         package_rules(&diff.after.package_facets),
-    );
+    )?;
     changed(
         "Variants",
         rules(&diff.before.variants),
         rules(&diff.after.variants),
-    );
+    )?;
     changed(
         "Mediator preferences",
         rules(&diff.before.mediators),
         rules(&diff.after.mediators),
-    );
+    )?;
     if diff.packages.is_empty() {
-        println!("No package changes");
+        writeln!(out, "No package changes")?;
     }
     for change in &diff.packages {
         let before = change
@@ -484,16 +487,17 @@ fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
             .as_ref()
             .map(describe)
             .unwrap_or_else(|| "—".into());
-        println!("{}: {before} → {after}", change.name);
+        writeln!(out, "{}: {before} → {after}", change.name)?;
     }
     if let Some(paths) = &diff.paths {
         for change in paths {
-            println!(
+            writeln!(
+                out,
                 "/{}: {} → {}",
                 change.name,
                 serde_json::to_string(&change.before)?,
                 serde_json::to_string(&change.after)?
-            );
+            )?;
         }
     }
     Ok(())
@@ -631,7 +635,7 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
             if json {
                 print_json(&environments)?;
             } else if environments.is_empty() {
-                println!("No boot environments registered");
+                writeln!(io::stdout().lock(), "No boot environments registered")?;
             } else {
                 let by_filesystem = environments.iter().any(|entry| entry.root_uuid.is_some());
                 let header = if by_filesystem {
@@ -639,15 +643,17 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
                 } else {
                     "ROOT PARTUUID"
                 };
-                println!("DEFAULT\tSTATUS\tID\t{header}\tTITLE\tNAME");
+                let mut out = io::stdout().lock();
+                writeln!(out, "DEFAULT\tSTATUS\tID\t{header}\tTITLE\tNAME")?;
                 let mut problems = Vec::new();
                 for environment in environments {
                     let marker = if environment.is_default { "*" } else { "-" };
                     if let Some(error) = environment.invalid {
-                        println!(
+                        writeln!(
+                            out,
                             "-\tinvalid\t{}\t-\t{}\t-",
                             environment.id, environment.title
-                        );
+                        )?;
                         problems.push(format!("{}: {error}", environment.title));
                         continue;
                     }
@@ -670,12 +676,13 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
                         }
                         None => environment.root_partuuid,
                     };
-                    println!(
+                    writeln!(
+                        out,
                         "{marker}\t{status}\t{}\t{root}\t{}\t{}",
                         environment.id,
                         environment.title,
                         environment.name.as_deref().unwrap_or("-")
-                    );
+                    )?;
                 }
                 for problem in problems {
                     eprintln!("warning: unreadable boot entry {problem}");

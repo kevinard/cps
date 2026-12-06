@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -146,9 +146,10 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
             if json {
                 print_json(&publishers)?;
             } else {
-                println!("PUBLISHER\tREPOSITORY");
+                let mut out = io::stdout().lock();
+                writeln!(out, "PUBLISHER\tREPOSITORY")?;
                 for publisher in publishers {
-                    println!("{}\t{}", publisher.name, publisher.repository.display());
+                    writeln!(out, "{}\t{}", publisher.name, publisher.repository.display())?;
                 }
             }
         }
@@ -266,15 +267,19 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                 }
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_json(&report)?;
             } else if report.is_empty() {
-                println!("No publisher is fetched from TUF mirrors.");
+                writeln!(
+                    io::stdout().lock(),
+                    "No publisher is fetched from TUF mirrors."
+                )?;
             } else {
+                let mut out = io::stdout().lock();
                 for (index, publisher) in report.iter().enumerate() {
                     if index > 0 {
-                        println!();
+                        writeln!(out)?;
                     }
-                    print!("{publisher}");
+                    write!(out, "{publisher}")?;
                 }
             }
             let failed = report

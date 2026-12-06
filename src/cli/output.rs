@@ -4,18 +4,27 @@ use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
 
 pub(super) fn print_package_changes(changes: &[PackageChange]) {
+    let mut out = io::stdout().lock();
+    let _ = write_package_changes(&mut out, changes);
+}
+
+pub(super) fn write_package_changes(
+    out: &mut impl Write,
+    changes: &[PackageChange],
+) -> io::Result<()> {
     for package in changes {
         let name = package.publisher.as_ref().map_or_else(
             || package.name.clone(),
             |publisher| format!("cps://{publisher}/{}", package.name),
         );
         match (&package.from, &package.to) {
-            (Some(old), Some(new)) => println!("Update {name} {old} → {new}"),
-            (None, Some(new)) => println!("Install {name} {new}"),
-            (Some(old), None) => println!("Remove {name} {old}"),
+            (Some(old), Some(new)) => writeln!(out, "Update {name} {old} → {new}")?,
+            (None, Some(new)) => writeln!(out, "Install {name} {new}")?,
+            (Some(old), None) => writeln!(out, "Remove {name} {old}")?,
             (None, None) => {}
         }
     }
+    Ok(())
 }
 
 pub(super) fn print_json(value: &impl Serialize) -> Result<()> {
