@@ -104,20 +104,39 @@ btrfs restore -S -x -m -r "$root_id" root.btrfs restored ||
     fail "btrfs restore -S -x -m -r $root_id root.btrfs restored failed"
 diff -r "$root" restored ||
     fail 'diff -r between source root and restored tree failed'
-restored_modes=$(stat -c %a restored/tmp restored/srv/shared)
-test "$restored_modes" = $'1777\n2775' ||
-    fail "unexpected restored directory modes: $(printf '%q' "$restored_modes")"
+# btrfs restore copies hard links as separate files, and in btrfs-progs 7.3
+# search_dir() jumps past copy_metadata() when an empty directory is the last
+# inode in the tree. Check directory modes and hard links directly in root-fs.txt.
+inode_of() {
+    awk -v parent="$1" -v name="$2" '
+        /item [0-9]+ key \(/ { in_dir = ($0 ~ "key \\(" parent " DIR_ITEM ") }
+        in_dir && /location key \(/ { sub(/^\(/, "", $3); inode = $3 }
+        in_dir && $1 == "name:" && $2 == name { print inode; exit }
+    ' root-fs.txt
+}
+mode_of() {
+    awk -v inode="$1" '
+        $0 ~ "item [0-9]+ key \\(" inode " INODE_ITEM " { found = 1; next }
+        found && /mode / {
+            for (i = 1; i <= NF; i++) if ($i == "mode") { print $(i + 1); exit }
+        }
+    ' root-fs.txt
+}
+root_mode=$(mode_of 256)
+tmp_inode=$(inode_of 256 tmp)
+tmp_mode=$(mode_of "$tmp_inode")
+srv_inode=$(inode_of 256 srv)
+shared_inode=$(inode_of "$srv_inode" shared)
+shared_mode=$(mode_of "$shared_inode")
+test "$root_mode,$tmp_mode,$shared_mode" = '40750,41777,42775' ||
+    fail "unexpected directory modes in root-fs.txt: root=$root_mode tmp=$tmp_mode srv/shared=$shared_mode"
 restored_xattr=$(getfattr --only-values -n user.cps restored/local-state) ||
     fail 'getfattr -n user.cps restored/local-state failed'
 test "$restored_xattr" = kept ||
     fail "unexpected restored user.cps xattr: $(printf '%q' "$restored_xattr")"
-# btrfs restore copies hard links as separate files. The tree keeps one inode.
-inode_of() {
-    awk -v name="$1" '/DIR_ITEM/ { getline; split($0, key, /[( ]/); inode = key[4] }
-        $1 == "name:" && $2 == name { print inode; exit }' root-fs.txt
-}
-tool_inode=$(inode_of tool)
-alias_inode=$(inode_of alias)
+bin_inode=$(inode_of 256 bin)
+tool_inode=$(inode_of "$bin_inode" tool)
+alias_inode=$(inode_of "$bin_inode" alias)
 test -n "$tool_inode" ||
     fail 'inode_of tool returned empty'
 test "$tool_inode" = "$alias_inode" ||
