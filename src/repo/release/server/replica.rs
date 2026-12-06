@@ -29,13 +29,13 @@ use tough::RepositoryLoader;
 use url::Url;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS, mirror_base,
-    read_tuf_root,
+    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, PUBLISHER_NAME_TARGET, ROLE_LIMIT, ROOT_LIMIT,
+    TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS, mirror_base, read_tuf_root,
     web_files::{create_public, create_public_dir, fd_url, link_or_copy, write_public},
 };
 use crate::{
-    model::digest_reader,
-    repo::{lock_file, read_limited},
+    model::{digest_reader, validate_publisher},
+    repo::{keys::trust::TRUST_ROOT_LIMIT, lock_file, read_limited},
     transport::{self, TransferBudget, TransferLimits, https_client},
 };
 
@@ -372,13 +372,11 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
         }
         version.ok()
     });
-    let (timestamp, descriptor) = runtime.block_on(async {
-        let timestamp = source
+    let timestamp = runtime.block_on(async {
+        source
             .read("metadata/timestamp.json", TIMESTAMP_LIMIT)
             .await?
-            .context("the source has no metadata/timestamp.json; is it a deployed CPS web root?")?;
-        let descriptor = source.read(DESCRIPTOR, DESCRIPTOR_LIMIT).await?;
-        anyhow::Ok((timestamp, descriptor))
+            .context("the source has no metadata/timestamp.json; is it a deployed CPS web root?")
     })?;
     let version = version_of(&parse(&timestamp, "timestamp.json")?, "timestamp")?;
     if let Some(served) = served_version {
@@ -392,9 +390,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
         );
         // Nothing changed upstream: leave the served tree, and the previous
         // release it keeps, alone if it still verifies. Otherwise rebuild it.
-        if version == served
-            && read_optional(&web.join(DESCRIPTOR), DESCRIPTOR_LIMIT)? == descriptor
-        {
+        if version == served {
             match runtime.block_on(check_served(&anchor, &web, &Verified::read(&record))) {
                 Ok(()) => {
                     return Ok(format!(
@@ -444,9 +440,6 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             write_public(&tree.join("metadata").join(file), bytes)?;
         }
         write_public(&tree.join("metadata/timestamp.json"), &timestamp)?;
-        if let Some(descriptor) = &descriptor {
-            write_public(&tree.join(DESCRIPTOR), descriptor)?;
-        }
 
         // Verify the staged metadata from the TUF root, as a new client
         // would, before copying any target it lists.
@@ -484,6 +477,9 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             .try_for_each(|()| async { Ok(()) })
             .await?;
         keep_previous(&web, &tree, served.as_ref(), &release)?;
+        if let Some(descriptor) = build_descriptor(&anchor, &tree, &targets)? {
+            write_public(&tree.join(DESCRIPTOR), &descriptor)?;
+        }
         let summary = format!(
             "{summary}: {fetched} new targets, valid until {}",
             targets.expires
@@ -533,6 +529,39 @@ struct VerifiedTargets {
     expires: String,
     /// Target files, by consistent-snapshot name, with length and SHA-256.
     files: BTreeMap<String, (u64, String)>,
+    publisher_file: Option<String>,
+    trust_root_file: Option<String>,
+}
+
+/// Build `publisher.json` exclusively from the replica's trusted TUF root
+/// anchor and the TUF-verified `publisher` and `trust-root.json` targets.
+fn build_descriptor(
+    anchor: &[u8],
+    tree: &Path,
+    targets: &VerifiedTargets,
+) -> Result<Option<Vec<u8>>> {
+    let (Some(publisher_file), Some(trust_root_file)) =
+        (&targets.publisher_file, &targets.trust_root_file)
+    else {
+        return Ok(None);
+    };
+    let publisher = String::from_utf8(read_limited(
+        File::open(tree.join("targets").join(publisher_file))?,
+        64,
+    )?)
+    .context("invalid verified publisher target")?;
+    let publisher = publisher.trim_end_matches('\n');
+    validate_publisher(publisher)?;
+    let trust_root = read_limited(
+        File::open(tree.join("targets").join(trust_root_file))?,
+        TRUST_ROOT_LIMIT,
+    )?;
+    let bytes = Descriptor::new(publisher.to_owned(), anchor, &trust_root).to_bytes()?;
+    ensure!(
+        bytes.len() as u64 <= DESCRIPTOR_LIMIT,
+        "generated {DESCRIPTOR} exceeds {DESCRIPTOR_LIMIT} bytes"
+    );
+    Ok(Some(bytes))
 }
 
 /// Verify the metadata of the web root `tree` from `anchor`, as a new client
@@ -547,6 +576,8 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
         .load()
         .await?;
     let mut files = BTreeMap::new();
+    let mut publisher_file = None;
+    let mut trust_root_file = None;
     for (name, target) in verified.all_targets() {
         let name = name.raw();
         ensure!(
@@ -557,13 +588,21 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
             "unsupported target name {name}"
         );
         let sha256 = hex::encode(target.hashes.sha256.as_ref());
-        files.insert(format!("{sha256}.{name}"), (target.length, sha256));
+        let file = format!("{sha256}.{name}");
+        if name == PUBLISHER_NAME_TARGET {
+            publisher_file = Some(file.clone());
+        } else if name == TRUST_ROOT_TARGET {
+            trust_root_file = Some(file.clone());
+        }
+        files.insert(file, (target.length, sha256));
         ensure!(files.len() <= MAX_TARGETS, "too many targets");
     }
     Ok(VerifiedTargets {
         timestamp: verified.timestamp().signed.version.get(),
         expires: verified.timestamp().signed.expires.to_string(),
         files,
+        publisher_file,
+        trust_root_file,
     })
 }
 
@@ -584,6 +623,11 @@ async fn check_served(anchor: &[u8], web: &Path, verified: &Verified) -> Result<
             "target {file} is missing or damaged"
         );
     }
+    let expected = build_descriptor(anchor, web, &targets)?;
+    ensure!(
+        read_optional(&web.join(DESCRIPTOR), DESCRIPTOR_LIMIT)? == expected,
+        "{DESCRIPTOR} is missing or differs from the verified targets"
+    );
     Ok(())
 }
 
