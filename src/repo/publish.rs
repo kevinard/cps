@@ -870,6 +870,9 @@ fn write_catalog_document(
         catalog.publisher
     );
     current.check_unexpired()?;
+    if let Some(warning) = current.expiry_warning() {
+        eprintln!("Warning: {warning}");
+    }
     // The new catalog carries the newest versions of the repository's trust
     // history, which must continue the history of the catalog it replaces.
     let chain = trust.catalog_chain();

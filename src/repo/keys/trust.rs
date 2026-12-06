@@ -49,6 +49,7 @@ const PIN_VERSIONS: usize = 4096;
 pub(crate) const TRUST_DIR: &str = "trust";
 pub(crate) const TRUST_ROOT_LIMIT: u64 = 64 * 1024;
 const DEFAULT_LIFETIME_DAYS: i64 = 365;
+const EXPIRY_WARNING_DAYS: i64 = 30;
 const KEY_LIMIT: u64 = 16 * 1024;
 
 /// A raw Ed25519 public key, serialized as 64 lowercase hexadecimal digits.
@@ -196,6 +197,31 @@ impl TrustRoot {
             .into());
         }
         Ok(())
+    }
+
+    /// Warning text when this trust root expires within [`EXPIRY_WARNING_DAYS`]
+    /// days (and has not yet expired).
+    pub(crate) fn expiry_warning(&self) -> Option<String> {
+        self.expiry_warning_at(crate::clock::now())
+    }
+
+    /// Warning text when this trust root expires within [`EXPIRY_WARNING_DAYS`]
+    /// days of `now` (and has not yet expired).
+    pub(crate) fn expiry_warning_at(&self, now: Timestamp) -> Option<String> {
+        let remaining = self.expires().as_second() - now.as_second();
+        if remaining <= 0 || remaining > EXPIRY_WARNING_DAYS * 86_400 {
+            return None;
+        }
+        let days = remaining / 86_400;
+        let when = match days {
+            0 => "in less than 1 day".to_owned(),
+            1 => "in 1 day".to_owned(),
+            n => format!("in {n} days"),
+        };
+        Some(format!(
+            "trust root version {} for {} expires {when} ({}); rotate it with `cps repo trust rotate`",
+            self.version, self.publisher, self.expires
+        ))
     }
 
     fn count(keys: &BTreeSet<Key>, signers: &BTreeSet<PublicKey>) -> usize {
@@ -930,8 +956,11 @@ pub(crate) fn describe(path: &Path) -> Result<String> {
         pinned_root(&read_pinned(path)?)?
     };
     let mut text = root.to_string();
-    if root.expires() <= crate::clock::now() {
+    let now = crate::clock::now();
+    if root.expires() <= now {
         text.push_str("Status: expired\n");
+    } else if let Some(warning) = root.expiry_warning_at(now) {
+        text.push_str(&format!("Warning: {warning}\n"));
     }
     Ok(text)
 }
@@ -1342,6 +1371,55 @@ pub(crate) mod tests {
         let mut named = genesis.clone();
         named.genesis_sha256 = Some(digest(b"x"));
         assert!(named.encode().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn warns_before_trust_root_expires() -> Result<()> {
+        let keys = Keys::new(10)?;
+        let mut r = root(&keys, 1, &[0], 1);
+        r.expires = "2026-07-01T00:00:00Z".to_owned();
+
+        let far = Timestamp::from_str("2026-05-01T00:00:00Z")?;
+        assert!(r.expiry_warning_at(far).is_none());
+
+        let just_outside = Timestamp::from_str("2026-05-31T23:59:59Z")?;
+        assert!(r.expiry_warning_at(just_outside).is_none());
+
+        let thirty_days = Timestamp::from_str("2026-06-01T00:00:00Z")?;
+        let warning = r.expiry_warning_at(thirty_days).unwrap();
+        assert!(warning.contains("expires in 30 days"), "{warning}");
+        assert!(warning.contains("2026-07-01T00:00:00Z"), "{warning}");
+
+        let one_day = Timestamp::from_str("2026-06-30T00:00:00Z")?;
+        assert!(
+            r.expiry_warning_at(one_day)
+                .unwrap()
+                .contains("expires in 1 day")
+        );
+
+        let hours = Timestamp::from_str("2026-06-30T12:00:00Z")?;
+        assert!(
+            r.expiry_warning_at(hours)
+                .unwrap()
+                .contains("expires in less than 1 day")
+        );
+
+        let expired = Timestamp::from_str("2026-07-01T00:00:00Z")?;
+        assert!(r.expiry_warning_at(expired).is_none());
+
+        // `describe` surfaces the warning for an expiring trust root file.
+        let soon = crate::clock::now()
+            .checked_add(Span::new().hours(24 * 10))?
+            .round(jiff::Unit::Second)?
+            .to_string();
+        let mut expiring = root(&keys, 1, &[0], 1);
+        expiring.expires = soon;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("1.json");
+        fs::write(&path, sign(&expiring, &keys.signers(&[0])).encode()?)?;
+        let shown = describe(&path)?;
+        assert!(shown.contains("Warning: trust root version 1 for canopa expires in"), "{shown}");
         Ok(())
     }
 }
