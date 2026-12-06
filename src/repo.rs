@@ -1533,7 +1533,7 @@ pub(super) fn exact_publisher(id: &str) -> Result<&str> {
         .context("expected a full package ID with publisher and version")
 }
 
-fn read_current(repo: &Path) -> Result<String> {
+pub(crate) fn read_current(repo: &Path) -> Result<String> {
     read_pointer(repo, "current")
 }
 
