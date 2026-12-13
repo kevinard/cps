@@ -170,7 +170,7 @@ pub(super) struct BuildInputs {
     /// [default: $CPS_SOURCE_CACHE unless --sources is given]
     #[arg(long, conflicts_with = "sources")]
     source_cache: Option<PathBuf>,
-    /// Build worker limits: time, scratch space, file, output, and log sizes, and jobs
+    /// Build worker settings: jobs and the default toolchain environment
     /// [default: $CPS_WORKER_CONFIG]
     #[arg(long)]
     worker_config: Option<PathBuf>,

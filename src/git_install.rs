@@ -506,7 +506,7 @@ pub(crate) struct GitBuildConfig<'a> {
     pub(crate) toolchain: &'a Path,
     /// The pins a recipe's `toolchain "default"` stands for.
     pub(crate) default_toolchain: Option<&'a Path>,
-    /// Worker limits, such as the cgroup and timeout, or the defaults.
+    /// Worker settings, such as the job count, or the defaults.
     pub(crate) worker: Option<&'a Path>,
 }
 

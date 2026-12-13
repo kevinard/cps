@@ -72,7 +72,7 @@ layouts and golden fixtures, see [Format specifications](formats.md).
 | KDL `package-manifest` | [Actions, dependency declarations, and versions](../maintainer/manifests.md), and the [canonical text CPS signs](formats.md#canonical-manifest-text) |
 | Signed publisher catalog root and shards in JSON, version 1 | [Signed catalog format](../publisher/publishing.md#signed-catalog-format) |
 | Publisher trust root in JSON, version 1 | [Publisher trust root](../publisher/publishing.md#publisher-trust-root) |
-| KDL `build-recipe`, `toolchain-config`, and `build-worker` | [Pinned toolchains, sources, and limits](../maintainer/builds.md) |
+| KDL `build-recipe`, `toolchain-config`, and `build-worker` | [Pinned toolchains, sources, and worker settings](../maintainer/builds.md) |
 | KDL `git-package` and `git-toolchain` | [Package definitions and default toolchains for Git installs](../maintainer/git.md) |
 | KDL `image-config` | [Publisher blocks](../client/publishers.md), [mirror definitions](../client/mirrors.md#synchronizing-a-signed-profile), and [Btrfs system settings](../setups/btrfs.md#configure-live-system-commands) |
 | KDL `build-trust` | [Verifying builds on images and workers](../publisher/rebuilds.md#verifying-builds-on-images-and-workers) |

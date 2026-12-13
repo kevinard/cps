@@ -41,9 +41,7 @@ cat > probe.c <<'C'
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/syscall.h>
-#include <sys/resource.h>
 #include <sys/utsname.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
@@ -51,37 +49,6 @@ cat > probe.c <<'C'
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "cgroup-tasks") == 0) {
-        pid_t children[32];
-        unsigned count = 0;
-        for (; count < sizeof(children) / sizeof(children[0]); count++) {
-            pid_t child = fork();
-            if (child < 0) {
-                assert(errno == EAGAIN);
-                break;
-            }
-            if (child == 0)
-                for (;;) pause();
-            children[count] = child;
-        }
-        assert(count > 0 && count < sizeof(children) / sizeof(children[0]));
-        puts("build task ceiling reached");
-        fflush(stdout);
-        sleep(3);
-        for (unsigned i = 0; i < count; i++) {
-            assert(kill(children[i], SIGKILL) == 0);
-            assert(waitpid(children[i], NULL, 0) == children[i]);
-        }
-        return 0;
-    }
-    if (argc == 2 && strcmp(argv[1], "cgroup-memory") == 0) {
-        const size_t size = 128 * 1024 * 1024;
-        volatile unsigned char *bytes = malloc(size);
-        assert(bytes != NULL);
-        for (size_t i = 0; i < size; i += 4096)
-            bytes[i] = 1;
-        return 0;
-    }
     if (argc == 3 && strcmp(argv[1], "runaway") == 0) {
         pid_t child = fork();
         assert(child >= 0);
@@ -93,21 +60,20 @@ int main(int argc, char **argv) {
         }
         for (;;) pause();
     }
-    if (argc == 2 && strcmp(argv[1], "limits") == 0) {
+    if (argc == 2 && strcmp(argv[1], "scratch") == 0) {
+        /* Scratch is bound from the work directory, like /out, and each run
+           starts empty, even after a run that left a locked directory. */
         const char *scratch[] = {"/build", "/tmp", "/run"};
+        struct stat out, dir;
+        assert(stat("/out", &out) == 0);
         for (unsigned i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) {
-            struct statvfs stats;
-            assert(statvfs(scratch[i], &stats) == 0);
-            assert(stats.f_blocks * stats.f_frsize == 1048576);
+            assert(stat(scratch[i], &dir) == 0 && dir.st_dev == out.st_dev);
         }
-        struct rlimit limit;
-        assert(getrlimit(RLIMIT_FSIZE, &limit) == 0);
-        assert(limit.rlim_cur == 4096 && limit.rlim_max == 4096);
-        assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
-        int fd = open("/out/too-large", O_CREAT | O_WRONLY, 0644);
-        assert(fd >= 0);
-        assert(ftruncate(fd, 4097) < 0 && errno == EFBIG);
-        puts("worker scratch and file limits verified");
+        assert(access("/build/locked", F_OK) < 0 && errno == ENOENT);
+        assert(mkdir("/build/locked", 0755) == 0);
+        assert(close(open("/build/locked/file", O_CREAT | O_WRONLY, 0644)) == 0);
+        assert(chmod("/build/locked", 0555) == 0);
+        puts("build scratch verified");
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "unstable") == 0) {
@@ -460,97 +426,37 @@ fi
 grep -F 'no build attestation for cps://tools/build/probe@1.0.0-0' rejected-multi.log
 test ! -e rejected-multi
 
-cat > limits.kdl <<'KDL'
-schema-version 1 kind="build-worker"
-worker timeout-seconds=2 scratch-bytes=1048576 file-bytes=4096 output-bytes=4 log-bytes=128
-KDL
 recipe '    probe lifted
     printf "hello" > "$DESTDIR/hello"' |
     sed '/^    discard "unlisted"$/a\    sandbox { allow "socket:inet" "socket:netlink-route" "syscall:io_uring_setup" "user-namespaces"; }' > lifted.build.kdl
 build_package --sources sources --output lifted-build lifted.build.kdl 2> lifted.log
 grep -F 'lifted restrictions verified' lifted.log
 
-recipe '    probe limits
-    printf "%2048s\n" "log output"
-    printf "hello" > "$DESTDIR/hello"' | sed '/^    discard "unlisted"$/a\    discard "too-large"' > limits.build.kdl
-if build_package --sources sources --worker-config limits.kdl --output limited limits.build.kdl 2> limits.log; then
-    echo 'oversized bundle unexpectedly succeeded' >&2
-    exit 1
-fi
-grep -F 'worker scratch and file limits verified' limits.log
-grep -F 'build log limit reached' limits.log
-grep -F 'declared outputs exceed 4 bytes at hello' limits.log
-test "$(wc -c < limits.log)" -lt 512
-test ! -e limited
+mkdir scratch-tmp
+recipe '    probe scratch
+    printf "hello" > "$DESTDIR/hello"' > scratch.kdl
+TMPDIR=$work/scratch-tmp build_package --sources sources --check-reproducible --output scratch scratch.kdl 2> scratch.log
+test "$(grep -c 'build scratch verified' scratch.log)" = 2
+test -z "$(ls -A scratch-tmp)"
 
+# CPS sets no deadline. The host's timeout kills CPS, and with it the whole
+# sandbox, including children that left the session and ignore SIGTERM.
 token="cps-runaway-$$"
 recipe "    exec probe runaway $token" > runaway.kdl
-if timeout 15 "$cps" build --repo repo --trust-root canopa.trust.json --sources sources \
-    --worker-config limits.kdl --output runaway runaway.kdl 2> runaway.log; then
+if TMPDIR=$work/scratch-tmp timeout 5 "$cps" build --repo repo --trust-root canopa.trust.json --sources sources \
+    --output runaway runaway.kdl 2> runaway.log; then
     echo 'runaway build unexpectedly succeeded' >&2
     exit 1
 fi
 grep -F "detached build child started $token" runaway.log
-grep -F 'isolated build exceeded its 2-second deadline' runaway.log
 test ! -e runaway
+for _ in {1..50}; do
+    pgrep -f -- "^probe runaway $token$" > /dev/null || break
+    sleep 0.1
+done
 if pgrep -f -- "^probe runaway $token$"; then
-    echo 'sandbox child survived the build deadline' >&2
+    echo 'sandbox child survived its killed build' >&2
     exit 1
-fi
-
-if [[ -n ${CPS_TEST_CGROUP_ROOT:-} ]]; then
-    cgroup_config() {
-        cat <<CGROUP
-schema-version 1 kind="build-worker"
-worker timeout-seconds=$1 {
-    cgroup "$2" cpu-percent=50 memory-bytes=67108864 tasks=16
-}
-CGROUP
-    }
-    cgroup_config 15 "$CPS_TEST_CGROUP_ROOT" > cgroup.kdl
-    cgroup_config 2 "$CPS_TEST_CGROUP_ROOT" > cgroup-timeout.kdl
-    cgroup_config 2 "$work" > invalid-cgroup.kdl
-    recipe '    probe cgroup-tasks
-    printf "bounded" > "$DESTDIR/hello"' > cgroup.build.kdl
-    build_package --sources sources --worker-config cgroup.kdl --output bounded cgroup.build.kdl > cgroup.log 2>&1 &
-    job=$!
-    for _ in {1..100}; do
-        grep -qF 'build task ceiling reached' cgroup.log && break
-        kill -0 "$job" 2>/dev/null || { cat cgroup.log >&2; exit 1; }
-        sleep 0.05
-    done
-    grep -F 'build task ceiling reached' cgroup.log
-    job_group=$(find "$CPS_TEST_CGROUP_ROOT" -maxdepth 1 -type d -name '.cps-build-*')
-    test -n "$job_group"
-    test "$(cat "$job_group/cpu.max")" = '50000 100000'
-    test "$(cat "$job_group/memory.max")" = 67108864
-    test "$(cat "$job_group/memory.swap.max")" = 0
-    test "$(cat "$job_group/pids.current")" = 16
-    grep -E '^max [1-9][0-9]*$' "$job_group/pids.events"
-    wait "$job"
-    test ! -e "$job_group"
-    test "$(cat bounded/proto/hello)" = bounded
-
-    recipe '    exec probe cgroup-memory' > oom.kdl
-    if build_package --sources sources --worker-config cgroup.kdl --output oom oom.kdl 2> oom.log; then
-        echo 'build exceeded its cgroup memory limit' >&2
-        exit 1
-    fi
-    grep -F 'isolated build exceeded its cgroup memory limit' oom.log
-    test ! -e oom
-    if build_package --sources sources --worker-config cgroup-timeout.kdl --output cgroup-runaway runaway.kdl 2> cgroup-runaway.log; then
-        echo 'runaway build unexpectedly succeeded inside a cgroup' >&2
-        exit 1
-    fi
-    grep -F 'isolated build exceeded its 2-second deadline' cgroup-runaway.log
-    test ! -e cgroup-runaway
-    test -z "$(find "$CPS_TEST_CGROUP_ROOT" -maxdepth 1 -name '.cps-build-*')"
-    if build_package --sources sources --worker-config invalid-cgroup.kdl --output invalid-cgroup runaway.kdl 2> invalid-cgroup.log; then
-        echo 'build ran with an invalid cgroup' >&2
-        exit 1
-    fi
-    grep -F 'is not a cgroup v2 directory' invalid-cgroup.log
-    test ! -e invalid-cgroup
 fi
 
 recipe '    probe unstable > "$DESTDIR/hello"' > unstable.kdl
