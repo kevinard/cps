@@ -1,4 +1,3 @@
-pub(crate) mod cgroup;
 pub(crate) mod expand;
 pub(crate) mod pattern;
 pub(crate) mod sandbox;
@@ -67,35 +66,27 @@ pub(crate) enum BuildToolchain<'a> {
     Config(&'a Path),
 }
 
-/// The default largest file a build may write.
-pub(crate) const FILE_BYTES: u64 = 8 << 30;
-
-/// Host-side limits for each sandbox run and the collected package outputs.
+/// Worker settings that are not part of a recipe. Sizing the builder is the
+/// host's job: CPS imposes no time, memory, or disk limits. Run it under a
+/// systemd unit or `timeout` to bound a build, and point `TMPDIR` at the
+/// filesystem, disk or tmpfs, that holds its scratch space.
+#[derive(Default)]
 pub(crate) struct BuildWorker {
-    pub(crate) timeout_secs: u64,
-    pub(crate) scratch_bytes: u64,
-    pub(crate) file_bytes: u64,
-    pub(crate) output_bytes: u64,
-    pub(crate) log_bytes: u64,
     /// Parallel jobs for the build script; by default the usable CPUs.
     pub(crate) jobs: Option<u32>,
-    pub(crate) cgroup: Option<cgroup::CgroupLimits>,
     /// The toolchain environment package added to every recipe that names
-    /// none. Unlike the limits, it becomes part of the effective recipe.
+    /// none. It becomes part of the effective recipe.
     pub(crate) environment: Option<String>,
 }
 
 impl BuildWorker {
     /// The job count exported as `CPS_BUILD_JOBS` and `MAKEFLAGS`. Without a
-    /// configured count, CPS uses the CPUs available to this process, capped
-    /// by the cgroup CPU quota.
+    /// configured count, CPS uses the CPUs available to this process, which
+    /// accounts for affinity and the cgroup CPU quota.
     pub(crate) fn jobs(&self) -> u32 {
         self.jobs.unwrap_or_else(|| {
             let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
-            let quota = self.cgroup.as_ref().map_or(usize::MAX, |limits| {
-                (limits.cpu_percent as usize).div_ceil(100)
-            });
-            u32::try_from(cpus.min(quota).clamp(1, 1024)).unwrap_or(1)
+            u32::try_from(cpus.clamp(1, 1024)).unwrap_or(1)
         })
     }
 }
@@ -104,21 +95,6 @@ impl BuildWorker {
 /// parallelism fails the reproducibility check.
 fn check_jobs(jobs: u32) -> u32 {
     if jobs > 1 { jobs.div_ceil(2) } else { 2 }
-}
-
-impl Default for BuildWorker {
-    fn default() -> Self {
-        Self {
-            timeout_secs: 3600,
-            scratch_bytes: 8 << 30,
-            file_bytes: FILE_BYTES,
-            output_bytes: 16 << 30,
-            log_bytes: 16 << 20,
-            jobs: None,
-            cgroup: None,
-            environment: None,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -154,7 +130,9 @@ pub(crate) fn build(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    let work = TempDir::new_in(&destination)?;
+    // The work directory holds the toolchain, the outputs and each run's
+    // scratch space.
+    let work = sandbox::WorkTree::new()?;
     let resolved_toolchain = prepare_workspace(work.path(), sources, location, &recipe, layout)?;
     let parsed: Vec<_> = templates
         .iter()
@@ -165,16 +143,9 @@ pub(crate) fn build(
     let proto = stage.path().join("proto");
     fs::create_dir(&proto).with_context(|| format!("creating {}", proto.display()))?;
     let jobs = worker.jobs();
-    let built = run(work.path(), &recipe, &parsed, worker, jobs, Some(&proto))?;
+    let built = run(work.path(), &recipe, &parsed, jobs, Some(&proto))?;
     if check_reproducible {
-        let repeated = run(
-            work.path(),
-            &recipe,
-            &parsed,
-            worker,
-            check_jobs(jobs),
-            None,
-        )?;
+        let repeated = run(work.path(), &recipe, &parsed, check_jobs(jobs), None)?;
         for (path, hash) in &built.artifacts {
             ensure!(
                 repeated.artifacts.get(path) == Some(hash),
@@ -314,7 +285,7 @@ pub(crate) fn develop(
 ) -> Result<ExitStatus> {
     let (_, recipe, _) = checked_recipe(recipe_path, worker, overrides)?;
     let workspace = workspace.map(fs::canonicalize).transpose()?;
-    let work = TempDir::new()?;
+    let work = sandbox::WorkTree::new()?;
     if let Some(workspace) = &workspace {
         ensure!(
             workspace.is_dir(),
@@ -332,7 +303,6 @@ pub(crate) fn develop(
         output.path(),
         &recipe,
         &recipe.sandbox,
-        worker,
         worker.jobs(),
         sandbox::Mode::Develop {
             workspace: workspace.as_deref(),
@@ -846,7 +816,6 @@ fn run(
     work: &Path,
     recipe: &BuildRecipe,
     templates: &[Template],
-    worker: &BuildWorker,
     jobs: u32,
     proto: Option<&Path>,
 ) -> Result<Built> {
@@ -856,7 +825,6 @@ fn run(
         output.path(),
         recipe,
         &recipe.sandbox,
-        worker,
         jobs,
         sandbox::Mode::Build {
             script: &work.join("build.sh"),
@@ -884,7 +852,6 @@ fn run(
                 recipe,
                 // Stripping runs only the toolchain's objcopy.
                 &BTreeSet::new(),
-                worker,
                 jobs,
                 sandbox::Mode::Build { script: &script },
             )?;
@@ -906,18 +873,11 @@ fn run(
     let mut tree = proto
         .map(|proto| StagedTree::open(proto, epoch))
         .transpose()?;
-    let mut remaining = worker.output_bytes;
     for path in paths {
         let source = root
             .file(path)
             .with_context(|| format!("opening declared build output {path}"))?;
         let size = source.metadata()?.len();
-        remaining = remaining.checked_sub(size).with_context(|| {
-            format!(
-                "declared outputs exceed {} bytes at {path}",
-                worker.output_bytes
-            )
-        })?;
         let mut source = source.take(size.saturating_add(1));
         let artifact = if let Some(tree) = &mut tree {
             let mut file = tree.create(path)?;

@@ -21,4 +21,4 @@ Every reboot-requiring update stages into a snapshot and boots as a trial first.
 - [Local repositories & mirrors](../client/publishers.md) — Pin publisher trust roots and configure mirror lists.
 - [Signed release profiles](../client/profiles.md) — Sync and install a coordinated distribution release, or export an offline bundle.
 - [Host your own mirror](../publisher/mirrors.md#quick-setup) — Deploy an HTTPS origin, replicas, and LAN caches.
-- [Isolated build workers](../maintainer/builds.md) — Configure pinned toolchains, source caches, and cgroup worker limits.
+- [Isolated build workers](../maintainer/builds.md) — Configure pinned toolchains, source caches, and worker sizing.

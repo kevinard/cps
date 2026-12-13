@@ -23,7 +23,7 @@ use std::{
         fd::{AsFd, AsRawFd},
         unix::{
             ffi::OsStringExt,
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt},
             process::CommandExt,
         },
     },
@@ -1208,18 +1208,7 @@ fn remove_scratch(scratch: &Path) -> Result<()> {
         return Ok(());
     }
     // Overlay work directories contain an inaccessible directory.
-    fn open_up(path: &Path) -> io::Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.is_dir() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            for entry in fs::read_dir(path)? {
-                open_up(&entry?.path())?;
-            }
-        }
-        Ok(())
-    }
-    open_up(scratch).context("opening trigger scratch directory")?;
-    fs::remove_dir_all(scratch).context("removing trigger scratch directory")
+    crate::build::sandbox::remove_tree(scratch).context("removing trigger scratch directory")
 }
 
 /// Open `path` beneath `directory` without following symlinks, as a

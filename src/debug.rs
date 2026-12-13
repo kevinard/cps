@@ -26,9 +26,8 @@ use tempfile::NamedTempFile;
 // Records cover the original file in order, with no terminator or trailing data.
 const MAGIC: &[u8; 8] = b"CPSDBG\0\x01";
 
-/// The largest file `cps debug restore` writes unless told otherwise: the
-/// default largest file a build may produce.
-pub(crate) const RESTORE_LIMIT: u64 = crate::build::FILE_BYTES;
+/// The largest file `cps debug restore` writes unless told otherwise.
+pub(crate) const RESTORE_LIMIT: u64 = 8 << 30;
 
 /// Bytes read at a time when comparing, copying, or hashing file ranges, so
 /// no whole object is held in memory.

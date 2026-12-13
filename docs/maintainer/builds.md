@@ -22,7 +22,7 @@ Run `cps build` as an unprivileged user on `x86_64` or `AArch64` Linux 5.11+ wit
 - [Preparing a source cache](#preparing-a-source-cache)
 - [Preparing a snapshot from Git](#preparing-a-snapshot-from-git)
 - [Building and publishing with signed evidence](#building-and-publishing-with-signed-evidence)
-- [Worker limits](#worker-limits)
+- [Sizing the build worker](#sizing-the-build-worker)
 
 ## A first recipe
 
@@ -84,7 +84,7 @@ A **template** is an ordinary package manifest that may omit `version` (when the
 
 Your `script` runs against the read-only toolchain root as UID/GID `1000` (`builder`) on hostname `cps-build`, with `DESTDIR=/out`, `CPS_SOURCES=/sources`, `SOURCE_DATE_EPOCH=<epoch>`, `CPS_BUILD_JOBS`, `MAKEFLAGS=-jN`, `CPS_BUILD_<OPTION>`, `PATH=/usr/bin:/bin`, `HOME=/build/home`, `TMPDIR=/tmp`, `LC_ALL=C`, `LANG=C`, and `TZ=UTC`. A toolchain can add non-overriding defaults in `usr/lib/cps/build-environment` (`NAME=value` lines), and should include `builder` and `localhost` in `/etc/passwd`, `/etc/group`, and `/etc/hosts` if test suites look them up. Toolchain packages cannot ship files inside sandbox mountpoints (`build`, `dev`, `out`, `proc`, `recipe`, `run`, `sources`, `tmp`).
 
-Builds run in private namespaces with loopback-only networking, no Linux capabilities, UNIX sockets allowed, and the worker's [resource limits](#worker-limits). If a build or test suite needs loopback TCP, `ptrace`, `io_uring`, or nested user namespaces, lift only what it needs in a `sandbox` block (part of the signed recipe digest):
+Builds run in private namespaces with loopback-only networking, no Linux capabilities, and UNIX sockets allowed. `/build`, `/tmp`, and `/run` are fresh, empty directories for each run, on the [worker's scratch filesystem](#sizing-the-build-worker). If a build or test suite needs loopback TCP, `ptrace`, `io_uring`, or nested user namespaces, lift only what it needs in a `sandbox` block (part of the signed recipe digest):
 
 ```kdl
 sandbox {
@@ -204,7 +204,7 @@ Stripping automatically skips scripts, EFI images, foreign-architecture objects,
 
 ## Parallel jobs
 
-CPS passes the worker's job count as `CPS_BUILD_JOBS` and `MAKEFLAGS=-jN`, so plain `make` runs in parallel automatically; pass `$CPS_BUILD_JOBS` explicitly to other build tools (`ninja -j "$CPS_BUILD_JOBS"`, `cargo build --jobs "$CPS_BUILD_JOBS"`). The count comes from `jobs` in [worker configuration](#worker-limits) or available CPUs capped by cgroup quota.
+CPS passes the worker's job count as `CPS_BUILD_JOBS` and `MAKEFLAGS=-jN`, so plain `make` runs in parallel automatically; pass `$CPS_BUILD_JOBS` explicitly to other build tools (`ninja -j "$CPS_BUILD_JOBS"`, `cargo build --jobs "$CPS_BUILD_JOBS"`). The count comes from `jobs` in [worker configuration](#sizing-the-build-worker) or the CPUs available to CPS, including its cgroup CPU quota.
 
 > **Note:** Job count is a worker property, not a recipe input, and is never recorded in attestations. `--check-reproducible` intentionally runs the second build with a different job count and fails if any output differs. The build option name `JOBS` is reserved.
 
@@ -298,7 +298,7 @@ bootstrap request, it must be present.
 leaves it out.
 
 A worker that builds a whole distribution sets a default once in its
-[worker configuration](#worker-limits) instead of in every recipe:
+[worker configuration](#sizing-the-build-worker) instead of in every recipe:
 
 ```kdl
 schema-version 1 kind="build-worker"
@@ -357,15 +357,26 @@ The attestation is an [in-toto statement](https://github.com/in-toto/attestation
 
 > **Tip:** Keep the worker key separate from the repository signing key, and provision the worker public key and reviewed recipe digest independently on the publisher ([publishing policy](../publisher/publishing.md#publishing-policy)).
 
-## Worker limits
+## Sizing the build worker
 
-Keep runaway builds bounded with `--worker-config worker.kdl` (limits stay separate from recipes; the same file can also name a default [build environment](#the-build-environment), which becomes part of the effective recipe). Here are the built-in defaults, an explicit `jobs=8` (default: available CPUs), and an optional delegated cgroup v2 block (all three cgroup properties must be set together):
+CPS imposes no time, memory, CPU, or disk limits on a build. The host sizes the worker, so the same CPS can build a small library and a web browser:
+
+- **Scratch space:** each run's `/build`, `/tmp`, and `/run` live in a work directory under `$TMPDIR`, next to the staged toolchain and outputs. Point `TMPDIR` at a disk for large builds, or at a tmpfs mounted with `size=` to build in RAM with that cap.
+- **Time and resources:** run CPS under the limits you want, such as a systemd unit with `RuntimeMaxSec=`, `MemoryMax=`, `TasksMax=`, and `CPUQuota=`, or `timeout`. Every build process lives in the sandbox's PID namespace, which dies with CPS, so killing CPS ends the whole build.
+
+`--worker-config worker.kdl` (or `CPS_WORKER_CONFIG`) holds what is not part of a recipe: an explicit job count (default: available CPUs) and a default [build environment](#the-build-environment), which becomes part of the effective recipe:
 
 ```kdl
 schema-version 1 kind="build-worker"
-worker timeout-seconds=3600 scratch-bytes=8589934592 file-bytes=8589934592 output-bytes=17179869184 log-bytes=16777216 jobs=8 {
-    cgroup "/sys/fs/cgroup/path/to/cps-worker.service" cpu-percent=200 memory-bytes=8589934592 tasks=256
+worker jobs=8 {
+    environment "build/sandbox"
 }
 ```
 
-`scratch-bytes` applies separately to `/build` and `/tmp` (`/run` is capped at 64 MiB), and expiry kills the sandbox and descendants without writing a bundle. Under a systemd worker service, delegate `cpu memory pids`, run CPS in a leaf subgroup (`DelegateSubgroup=supervisor`), and enable all three controllers in `cgroup.subtree_control`; CPS creates a fresh child cgroup per run with swap disabled, refuses to start if limits cannot be applied, and cleans up on exit, timeout, or OOM ([systemd cgroup delegation](https://systemd.io/CGROUP_DELEGATION/)).
+For example, this builds on disk with a four-hour deadline and 24 GiB of memory:
+
+```sh
+TMPDIR=/var/tmp/cps systemd-run --user --wait --pipe --collect \
+    -p RuntimeMaxSec=4h -p MemoryMax=24G -p MemorySwapMax=0 -E TMPDIR \
+    cps build --worker-config worker.kdl --output hello hello.build.kdl
+```

@@ -1,27 +1,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::File,
+    fs::{self, File},
     io::{self, IsTerminal, PipeReader, Read, Seek, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
-    path::Path,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
-    thread,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall, scmp_cmp};
-use rustix::{
-    io::{Errno, FdFlags, fcntl_setfd},
-    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
-};
+use rustix::io::{FdFlags, fcntl_setfd};
 
-use super::{
-    BuildRecipe, BuildWorker,
-    cgroup::{self, Cgroup},
-};
+use super::BuildRecipe;
 
 /// Socket families that a recipe can allow by name. UNIX sockets are always
 /// allowed. The build's network namespace has only a loopback interface, so
@@ -137,7 +131,8 @@ const NAMESPACE_FLAGS: [libc::c_int; 7] = [
 ];
 
 /// Limit core dumps and file sizes, and close every inherited descriptor
-/// above stderr on exec. For use in `pre_exec`, so it makes only
+/// above stderr on exec. Builds pass `RLIM_INFINITY` to keep the inherited
+/// file size limit. For use in `pre_exec`, so it makes only
 /// async-signal-safe system calls.
 pub(crate) fn limit_child(file_bytes: u64) -> io::Result<()> {
     for (resource, limit) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, file_bytes)] {
@@ -268,23 +263,86 @@ pub(super) enum Mode<'a> {
     },
 }
 
+/// The writable scratch directories of a sandbox run.
+const SCRATCH: [&str; 3] = ["build", "tmp", "run"];
+
+/// A temporary directory that sandboxed programs write into, removed with
+/// [`remove_tree`] when dropped.
+pub(crate) struct WorkTree(PathBuf);
+
+impl WorkTree {
+    /// A new directory in `$TMPDIR`, so the host decides whether build work
+    /// lives on disk or in RAM, and how much room it has.
+    pub(crate) fn new() -> io::Result<Self> {
+        Self::new_in(&std::env::temp_dir(), ".cps-build-")
+    }
+
+    fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let path = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)?
+            .keep();
+        Ok(Self(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkTree {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.0);
+    }
+}
+
+/// Empty scratch directories for one sandbox run, in its work directory.
+fn scratch(work: &Path) -> Result<WorkTree> {
+    let scratch = WorkTree::new_in(work, "scratch-").context("creating build scratch directory")?;
+    for name in SCRATCH {
+        fs::create_dir(scratch.path().join(name))?;
+    }
+    Ok(scratch)
+}
+
+/// Remove a tree that a sandboxed program wrote, including directories it
+/// left without write or search permission, as Go's module cache and overlay
+/// work directories do.
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    fn open_up(path: &Path) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_dir() {
+            if metadata.permissions().mode() & 0o700 != 0o700 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            for entry in fs::read_dir(path)? {
+                open_up(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+    open_up(path)?;
+    fs::remove_dir_all(path)
+}
+
 /// Run MODE in the sandbox of RECIPE, with the restrictions in ALLOWED
 /// lifted: the recipe's own allowances for its script, none for steps that
 /// CPS adds, such as stripping.
+///
+/// CPS bounds neither time nor resources: the host runs it under the limits
+/// it wants. Every process of the build lives in the sandbox's PID namespace,
+/// which dies with CPS, so killing CPS ends the whole build.
 pub(super) fn run(
     work: &Path,
     output: &Path,
     recipe: &BuildRecipe,
     allowed: &BTreeSet<Allowance>,
-    worker: &BuildWorker,
     jobs: u32,
     mode: Mode<'_>,
 ) -> Result<ExitStatus> {
     let epoch = recipe.epoch;
     let terminal = matches!(mode, Mode::Develop { .. }) && io::stdin().is_terminal();
-    let group = worker.cgroup.as_ref().map(Cgroup::create).transpose()?;
-    let enter = group.as_ref().map(Cgroup::processes).transpose()?;
-    let killer = group.as_ref().map(Cgroup::killer).transpose()?;
+    let scratch = scratch(work)?;
     let filter = filter(terminal, allowed).context("creating seccomp build policy")?;
     let mut command = Command::new("/usr/bin/bwrap");
     command
@@ -325,15 +383,11 @@ pub(super) fn run(
         .arg(output)
         .arg("/out")
         .args(["--proc", "/proc", "--dev", "/dev"]);
-    for (path, size) in [
-        ("/tmp", worker.scratch_bytes),
-        ("/run", worker.scratch_bytes.min(64 << 20)),
-        ("/build", worker.scratch_bytes),
-    ] {
+    for name in SCRATCH {
         command
-            .arg("--size")
-            .arg(size.to_string())
-            .args(["--tmpfs", path]);
+            .arg("--bind")
+            .arg(scratch.path().join(name))
+            .arg(format!("/{name}"));
     }
     command.args(["--dir", "/build/home"]);
     if !terminal {
@@ -421,23 +475,11 @@ pub(super) fn run(
             None
         }
     };
-    let file_bytes = worker.file_bytes;
     // SAFETY: the closure runs between fork and exec and makes only
     // async-signal-safe system calls; it allocates nothing.
     unsafe {
         command.pre_exec(move || {
-            limit_child(file_bytes)?;
-            if let Some(file) = &enter {
-                // cgroup.procs treats 0 as the writing process. The fd is close-on-exec.
-                let pid = b"0\n";
-                let written = libc::write(file.as_raw_fd(), pid.as_ptr().cast(), pid.len());
-                if written < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if written as usize != pid.len() {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-            }
+            limit_child(libc::RLIM_INFINITY)?;
             fcntl_setfd(&filter, FdFlags::empty())?;
             Ok(())
         });
@@ -446,13 +488,9 @@ pub(super) fn run(
         .spawn()
         .context("starting rootless bubblewrap build")?;
     drop(command);
-    let result = monitor(child, logs, worker, killer);
-    if let Some(group) = group {
-        let oom = group.oom_killed();
-        group.finish()?;
-        ensure!(!oom?, "isolated build exceeded its cgroup memory limit");
-    }
-    result
+    let status = monitor(child, logs);
+    drop(scratch);
+    status
 }
 
 /// The toolchain file that sets defaults for the build environment.
@@ -501,90 +539,33 @@ fn environment(toolchain: &Path, reserved: &[&str]) -> Result<Vec<(String, Strin
     Ok(variables.into_iter().collect())
 }
 
-fn monitor(
-    mut child: Child,
-    logs: Option<PipeReader>,
-    worker: &BuildWorker,
-    killer: Option<File>,
-) -> Result<ExitStatus> {
-    let (finished, watchdog) =
-        match start_watchdog(&child, Duration::from_secs(worker.timeout_secs), killer) {
-            Ok(watchdog) => watchdog,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.context("starting build watchdog"));
-            }
-        };
+fn monitor(mut child: Child, logs: Option<PipeReader>) -> Result<ExitStatus> {
     let copied = logs.map_or(Ok(()), |mut logs| {
-        relay_logs(&mut logs, &mut io::stderr().lock(), worker.log_bytes)
+        relay_logs(&mut logs, &mut io::stderr().lock())
     });
     if copied.is_err() {
         let _ = child.kill();
     }
     let status = child.wait();
-    drop(finished);
-    let expired = watchdog
-        .join()
-        .map_err(|_| anyhow::anyhow!("build watchdog panicked"))??;
-    ensure!(
-        !expired,
-        "isolated build exceeded its {}-second deadline",
-        worker.timeout_secs
-    );
     copied.context("relaying build logs")?;
     Ok(status?)
 }
 
-fn start_watchdog(
-    child: &Child,
-    timeout: Duration,
-    mut killer: Option<File>,
-) -> Result<(mpsc::Sender<()>, thread::JoinHandle<io::Result<bool>>)> {
-    let pid = Pid::from_raw(i32::try_from(child.id())?).context("invalid sandbox PID")?;
-    let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
-    let (finished, receiver) = mpsc::channel::<()>();
-    let watchdog = thread::Builder::new()
-        .name("cps-build-watchdog".to_owned())
-        .spawn(move || {
-            if receiver.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
-                let killed_group = killer.as_mut().map(cgroup::kill).transpose();
-                let killed_process = pidfd_send_signal(&pidfd, Signal::KILL);
-                killed_group?;
-                return match killed_process {
-                    Ok(()) | Err(Errno::SRCH) => Ok(true),
-                    Err(error) => Err(error.into()),
-                };
-            }
-            Ok(false)
-        })?;
-    Ok((finished, watchdog))
-}
-
-fn relay_logs(
-    input: &mut impl Read,
-    output: &mut impl Write,
-    mut remaining: u64,
-) -> io::Result<()> {
+/// Copy build output to OUTPUT, replacing control and non-ASCII bytes so a
+/// build cannot drive the operator's terminal.
+fn relay_logs(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
     let mut buffer = [0u8; 8192];
-    let mut truncated = false;
     loop {
         let length = input.read(&mut buffer)?;
         if length == 0 {
             return Ok(());
         }
-        let visible = (length as u64).min(remaining) as usize;
-        for byte in &mut buffer[..visible] {
+        for byte in &mut buffer[..length] {
             if !byte.is_ascii_graphic() && !matches!(*byte, b' ' | b'\t' | b'\n') {
                 *byte = b'?';
             }
         }
-        output.write_all(&buffer[..visible])?;
-        remaining -= visible as u64;
-        if visible < length && !truncated {
-            output.write_all(b"\n[cps: build log limit reached]\n")?;
-            truncated = true;
-        }
+        output.write_all(&buffer[..length])?;
     }
 }
 
