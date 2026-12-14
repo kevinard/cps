@@ -48,6 +48,11 @@ enum Command {
         #[command(subcommand)]
         command: config::ConfigCommand,
     },
+    /// List triggers or run them after local changes
+    Trigger {
+        #[command(subcommand)]
+        command: config::TriggerCommand,
+    },
     #[command(flatten)]
     Transaction(transaction::TransactionCommand),
     #[command(flatten)]
@@ -96,6 +101,7 @@ fn run(command: Command) -> Result<Exit> {
         Command::Variant { command } => config::run_variant(command),
         Command::Mediator { command } => config::run_mediator(command),
         Command::Config { command } => config::run_config(command),
+        Command::Trigger { command } => config::run_trigger(command),
         Command::Publisher { command } => publisher::run(command),
         Command::Image { command } => boot::run_image(command),
         Command::Boot { command } => boot::run_boot(command),
@@ -139,7 +145,14 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Configure an image",
-        &["facet", "variant", "mediator", "config", "publisher"],
+        &[
+            "facet",
+            "variant",
+            "mediator",
+            "config",
+            "trigger",
+            "publisher",
+        ],
     ),
     (
         "Transactions and recovery",
@@ -265,6 +278,9 @@ impl Command {
                 | Self::Config {
                     command: config::ConfigCommand::List { .. }
                         | config::ConfigCommand::Diff { .. }
+                }
+                | Self::Trigger {
+                    command: config::TriggerCommand::List { .. }
                 }
                 | Self::Publisher {
                     command: publisher::PublisherCommand::List { .. }

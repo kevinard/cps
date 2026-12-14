@@ -49,7 +49,7 @@ A trigger inherits the facet and variant selection of its handler file, cannot c
 
 ## When triggers run
 
-After writing all package files in a transaction, CPS runs a trigger once if a package added, changed, or removed a watched path (including via facet or variant changes), if the trigger's own package was installed or upgraded, or if another trigger in the same transaction generated a watched path. Local edits under `/etc` do not fire triggers.
+After writing all package files in a transaction, CPS runs a trigger once if a package added, changed, or removed a watched path (including via facet or variant changes), if the trigger's own package was installed or upgraded, or if another trigger in the same transaction generated a watched path. Local edits under `/etc` do not fire triggers; after one, rerun the trigger that reads it with [`cps trigger run`](#reruns-resume-and-abort).
 
 Every transaction runs in a fixed order:
 
@@ -81,6 +81,13 @@ CPS runs every handler inside [Bubblewrap](https://github.com/containers/bubblew
 Inside the sandbox, handlers have no network, a seccomp filter blocking socket creation (so they cannot talk to host daemons even as root), private empty `/tmp`, `/run`, and `/var` mounts, hidden `/sys`, `/boot`, `/home`, and CPS state, and a minimal environment (`PATH=/usr/sbin:/usr/bin`, `LC_ALL=C`, `TZ=UTC`, `CPS_TRIGGER=PACKAGE:NAME`). Generated files cannot be special files and have modes masked to `0777` (no setid bits or file capabilities).
 
 ## Reruns, resume, and abort
+
+`cps trigger list` shows an image's active triggers and their outputs. `cps trigger run PACKAGE:NAME` runs a trigger on demand, such as after an administrator changes an `/etc` file it reads, as a transaction of its own: triggers that watch its outputs run after it, and a run that regenerates the initramfs re-prepares the kernel and is staged like any other boot change. It refuses a trigger that no installed package declares.
+
+```sh
+sudo cps trigger run system/dracut:initramfs
+cps trigger run --root IMAGE system/dracut:initramfs
+```
 
 Triggers are journaled so interrupted or failing transactions recover cleanly. If a trigger fails, fix the issue and run `cps resume` (with `--root` for an inactive image); already-completed triggers are skipped and any interrupted trigger runs again.
 

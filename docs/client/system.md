@@ -204,6 +204,16 @@ live-or-staged rules as `install` (pass `--stage` to force a trial reboot).
 `config resolve` is the one exception: it always runs on an inactive root with
 `--root`. See [Configure an image](configuration.md).
 
+Local edits under `/etc` do not run the [triggers](../maintainer/triggers.md)
+that read them. After changing such a file, for example a dracut drop-in or
+`/etc/crypttab`, find the trigger with `cps trigger list` and run it; an
+initramfs it regenerates is staged for the next boot:
+
+```sh
+cps trigger list
+sudo cps trigger run system/dracut:initramfs
+```
+
 ## How live changes apply
 
 When an update applies directly to `/`, CPS stops services whose unit files are

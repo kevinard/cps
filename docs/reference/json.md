@@ -18,6 +18,7 @@ nothing matches.
 | `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision and pending transaction (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, optional `prefetched_upgrade` with `base_revision`, `packages`, `summary`, `reboot_required`, and optional `reboot_reason`, `publishers`, and `publisher_error` on a live host); `status --plan PLAN` prints `TransactionProgress` |
 | `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
+| `trigger list` | An array of active triggers: `trigger` (`PACKAGE:NAME`), `watch`, and `outputs` |
 | `publisher list` | An array of publishers: `name`, `repository` |
 | `publisher mirror list`, `publisher mirror rank` | Mirror candidates per publisher with source, status, timestamp, and latency |
 | `boot list` | An array of boot environments (`auto_staged` is `true` for unblessed auto-staged trials). `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |

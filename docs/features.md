@@ -71,7 +71,7 @@ and root install scripts.
 - [Declarative KDL manifests](maintainer/manifests.md) — Declare files, permissions, capabilities, and rich dependencies without pre- or post-install scripts.
 - [Automatic ELF library dependencies](maintainer/manifests.md#generated-shared-library-dependencies) — Derive shared-library requirements and capabilities automatically from compiled binaries.
 - [Systemd and kernel declarations](maintainer/systemd.md) — Provision users, `/var` paths, unit presets, and kernel artifacts declaratively.
-- [Sandboxed triggers](maintainer/triggers.md) — Rebuild shared caches, hardware databases, and initramfs images once per transaction inside Bubblewrap.
+- [Sandboxed triggers](maintainer/triggers.md) — Rebuild shared caches, hardware databases, and initramfs images once per transaction inside Bubblewrap, or on demand with `cps trigger run` after a local `/etc` change.
 - [Offline sandboxed builds](maintainer/builds.md) — Compile from digest-pinned sources and toolchains with multi-package recipes on scratch space the host sizes.
 - [Multi-recipe build planning](maintainer/orchestration.md) — Compute build order, plan soname rebuilds, and refresh source hashes across a recipe tree.
 

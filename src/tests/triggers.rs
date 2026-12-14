@@ -954,3 +954,57 @@ fn sandbox_probe_fails_before_writing_files_or_recording_pending() -> Result<()>
     assert_eq!(read(&f, "usr/share/act/file")?, "ok");
     Ok(())
 }
+
+#[test]
+fn trigger_run_reruns_named_triggers_and_those_that_watch_them() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let f = running_fixture()?;
+    apply(
+        &f.root,
+        &install_plan(&f.root, &["test/summary", "test/a"])?,
+    )?;
+    let listed: Vec<_> = crate::query::list_triggers(&f.root)?
+        .into_iter()
+        .map(|row| (row.trigger, row.outputs))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "test/index:index".into(),
+                vec![INDEX.into(), INDEX_RUNS.into()]
+            ),
+            (
+                "test/summary:summary".into(),
+                vec![COUNT.into(), COUNT_RUNS.into()]
+            ),
+        ]
+    );
+    let run = |triggers: &[&str]| Request::RunTriggers {
+        triggers: triggers.iter().map(|label| (*label).to_owned()).collect(),
+    };
+
+    let (forward, inverse) = with_inverse(&f.root, run(&["test/index:index"]))?;
+    assert_eq!(runs(&forward), ["test/index:index", "test/summary:summary"]);
+    assert!(forward.writes.is_empty() && forward.package_changes().is_empty());
+    assert!(runs(&inverse).is_empty());
+    apply(&f.root, &forward)?;
+    assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
+    assert_eq!(run_count(&f, COUNT_RUNS)?, 2);
+
+    let summary = plan(&f.root, run(&["test/summary:summary"]))?;
+    assert_eq!(runs(&summary), ["test/summary:summary"]);
+    abort_after_triggers(&f, &summary)?;
+
+    for unknown in ["test/index:missing", "test/a:index", "index"] {
+        let error = plan(&f.root, run(&[unknown])).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains(&format!("no installed package declares trigger {unknown}")),
+            "{error:#}"
+        );
+    }
+    Ok(())
+}

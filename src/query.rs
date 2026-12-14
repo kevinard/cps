@@ -494,6 +494,28 @@ pub(crate) fn list_mediators(root: &Path) -> Result<Vec<MediatorRow>> {
         .collect())
 }
 
+/// An active trigger of an image, with what it watches and generates.
+#[derive(Serialize)]
+pub(crate) struct TriggerRow {
+    pub trigger: String,
+    pub watch: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+pub(crate) fn list_triggers(root: &Path) -> Result<Vec<TriggerRow>> {
+    let image = Image::open_query(root)?;
+    let (state, _) = verified_intent(&image)?;
+    Ok(
+        crate::triggers::active_triggers(&state.installed, &state.paths)
+            .map(|(trigger, declared)| TriggerRow {
+                trigger,
+                watch: declared.watch.clone(),
+                outputs: declared.outputs.clone(),
+            })
+            .collect(),
+    )
+}
+
 struct AvailablePackage {
     id: String,
     name: String,

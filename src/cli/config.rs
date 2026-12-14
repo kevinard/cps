@@ -196,6 +196,59 @@ pub(super) fn run_mediator(command: MediatorCommand) -> Result<Exit> {
 }
 
 #[derive(Subcommand)]
+pub(super) enum TriggerCommand {
+    /// List an image's active triggers with what they watch and generate
+    List {
+        #[command(flatten)]
+        image: Image,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run triggers now, for example after a local /etc change they read
+    #[command(after_help = "\
+Runs each PACKAGE:NAME trigger, then the triggers that watch its outputs, as
+a transaction of its own. A run that changes boot artifacts, such as an
+initramfs, is staged like other boot changes.
+
+Example:
+  sudo cps trigger run system/dracut:initramfs")]
+    Run {
+        #[command(flatten)]
+        change: ChangeOptions,
+        /// Triggers to run, as PACKAGE:NAME
+        #[arg(required = true, value_name = "PACKAGE:NAME")]
+        triggers: Vec<String>,
+    },
+}
+
+pub(super) fn run_trigger(command: TriggerCommand) -> Result<Exit> {
+    match command {
+        TriggerCommand::Run {
+            change: options,
+            triggers,
+        } => change(options, Request::RunTriggers { triggers })?,
+        TriggerCommand::List { image, json } => {
+            let rows = crate::query::list_triggers(&image.root)?;
+            if json {
+                print_json(&rows)?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "TRIGGER\tOUTPUTS")?;
+                for row in rows {
+                    let outputs = if row.outputs.is_empty() {
+                        "-".into()
+                    } else {
+                        row.outputs.join(", ")
+                    };
+                    writeln!(out, "{}\t{outputs}", row.trigger)?;
+                }
+            }
+        }
+    }
+    Ok(Exit::Ok)
+}
+
+#[derive(Subcommand)]
 pub(super) enum ConfigCommand {
     /// List pending vendor configuration copies
     List {
