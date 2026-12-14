@@ -1899,6 +1899,56 @@ fn autoremove_preserves_installed_roots_and_resumes_offline() -> Result<()> {
 }
 
 #[test]
+fn installing_an_alternative_replaces_the_one_it_excludes() -> Result<()> {
+    let f = Fixture::new()?;
+    const TOOL: &str = "usr/bin/tool";
+    f.package("tools/gnu", "1.0.0-0", f.file(TOOL, "gnu", "0755", "")?)?;
+    f.package(
+        "tools/rust",
+        "1.0.0-0",
+        f.file(TOOL, "rust", "0755", "")? + "    exclude \"tools/gnu\"\n",
+    )?;
+    f.package(
+        "tools/core",
+        "1.0.0-0",
+        "    require-any {\n        package \"tools/gnu\"\n        package \"tools/rust\"\n    }\n"
+            .into(),
+    )?;
+    f.create()?;
+    let install = |name: &str| Request::Install {
+        packages: vec![name.into()],
+    };
+    let installed = |root: &Path| -> Result<Vec<String>> {
+        Ok(crate::image::Image::open_query(root)?
+            .state()?
+            .installed
+            .into_keys()
+            .collect())
+    };
+    apply(&f.root, &plan(&f.root, install("tools/core"))?)?;
+    assert_eq!(fs::read_to_string(f.root.join(TOOL))?, "gnu");
+
+    // The requested alternative excludes the installed one, which gives way.
+    apply(&f.root, &plan(&f.root, install("tools/rust"))?)?;
+    assert_eq!(fs::read_to_string(f.root.join(TOOL))?, "rust");
+    assert_eq!(installed(&f.root)?, ["tools/core", "tools/rust"]);
+    // An explicitly requested package does not give way. Once automatic,
+    // it does, here by its own exclusion of the requested one.
+    let error = format!("{:#}", plan(&f.root, install("tools/gnu")).unwrap_err());
+    assert!(error.contains("tools/rust"), "{error}");
+    let automatic = Request::Mark {
+        choice: crate::MarkChoice::Automatic,
+        packages: vec!["tools/rust".into()],
+    };
+    apply(&f.root, &plan(&f.root, automatic)?)?;
+    apply(&f.root, &plan(&f.root, install("tools/gnu"))?)?;
+    assert_eq!(fs::read_to_string(f.root.join(TOOL))?, "gnu");
+    assert_eq!(installed(&f.root)?, ["tools/core", "tools/gnu"]);
+    assert!(verify(&f.root)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn requires_one_compatible_backend_and_checks_removal_offline() -> Result<()> {
     let f = Fixture::new()?;
     const ALPHA: &str = "usr/lib/cps/alpha";

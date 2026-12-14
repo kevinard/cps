@@ -43,7 +43,10 @@ Before downloading or modifying files, `install` and `upgrade` solve
 dependencies and preview the plan (packages, service reloads/restarts,
 triggers, and whether a reboot is needed). Pass `--dry-run` to preview only or
 `--yes` to skip confirmation in scripts, and restart already-open interactive
-apps so they pick up updated binaries. (To build from Git, see
+apps so they pick up updated binaries. Installing a package that excludes an
+installed automatic dependency, or that one excludes, replaces it: the plan
+lists the removal. A conflict with a package you requested yourself fails
+instead; `cps mark automatic` it first to let it go. (To build from Git, see
 [Install and track a branch](../maintainer/git.md#install-and-track-a-branch).)
 
 `cps upgrade` and `upgrade --check` refresh all configured mirrors before
