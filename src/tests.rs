@@ -4605,6 +4605,7 @@ mod freezes;
 mod live_only;
 mod modes;
 mod records;
+mod selinux;
 pub(crate) mod triggers;
 
 #[test]

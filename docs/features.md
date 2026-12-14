@@ -37,6 +37,7 @@ journaled so nothing is left half-applied.
 - [Recoverable journaled transactions](client/system.md#recover-an-interrupted-change) — Resume an interrupted update where it stopped or undo it cleanly without leaving broken state.
 - [Saved plans and offline staging](client/images.md#save-review-and-apply-a-plan) — Review a saved plan, fetch payloads ahead of time, and apply it when ready.
 - [Offline verification and repair](client/images.md#verify-an-image-and-locate-its-state) — Verify every managed file against its signed manifest and restore damaged files or vendor defaults.
+- [SELinux labels](client/images.md#selinux-labels) — Label every written path from the image's own SELinux policy, whether or not the kernel enforces it.
 - [Inactive images and rootless adoption](client/images.md) — Manage offline directory roots, diff two images, and adopt rootless roots when moving to real privileges.
 
 ## Boot environments, kernels, and disk images

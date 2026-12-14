@@ -1026,6 +1026,7 @@ fn abort_pending(
         )?;
     }
     systemd::clean_enablement(&image.root, &inverse.writes, &base.paths)?;
+    relabel_after(&image.root, &inverse.writes, &base.paths)?;
     let actions = live
         || !inverse.systemd.is_empty()
         || !inverse.triggers.is_empty()
@@ -1481,6 +1482,7 @@ fn finish(
         )?;
     }
     systemd::clean_enablement(&image.root, work.writes, &next.paths)?;
+    relabel_after(&image.root, work.writes, &next.paths)?;
     if !work.files_ready && !matches!(after, AfterFiles::None) {
         pending.progress.forward.files_ready = true;
         image.update_pending(&pending.progress)?;
@@ -1557,6 +1559,19 @@ fn finish(
     )?;
     discard_stage(image);
     Ok(revision)
+}
+
+/// Relabel every managed path when `writes` changed the SELinux policy,
+/// since the files written before it carry the old policy's labels. It is
+/// idempotent, so a resumed transaction runs it again.
+fn relabel_after(root: &Root, writes: &[Write], paths: &BTreeMap<String, Managed>) -> Result<()> {
+    if writes
+        .iter()
+        .any(|write| write.path == "etc/selinux" || write.beneath("etc/selinux"))
+    {
+        root.relabel(paths)?;
+    }
+    Ok(())
 }
 
 /// Run what follows the files of `plan`, which takes the image from the
@@ -2117,10 +2132,16 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
         });
         let mut syncs = DirSyncs::default();
         for child in built {
-            let relative = &child.path[path.len() + 1..];
             let payload = self.source(child, Some((&tree, path)))?;
             let node = child.after.as_ref().expect("built children have contents");
-            root.replace_beneath(&tree, relative, node, payload, stage.as_file(), &mut syncs)?;
+            root.replace_beneath(
+                (&tree, path),
+                &child.path,
+                node,
+                payload,
+                stage.as_file(),
+                &mut syncs,
+            )?;
         }
         tree.sync_dirs(&mut syncs, None)?;
         tree.as_file().sync_all()?;

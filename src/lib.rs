@@ -25,6 +25,7 @@ mod orchestrate;
 mod plan;
 mod query;
 mod repo;
+mod selinux;
 mod system;
 mod systemd;
 mod transport;

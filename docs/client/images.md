@@ -17,6 +17,7 @@ The transaction and recovery model below applies equally to
   - [Unchanged files are not hashed again](#unchanged-files-are-not-hashed-again)
   - [Write order](#write-order)
   - [Triggers](#triggers)
+  - [SELinux labels](#selinux-labels)
 - [Recover an interrupted transaction](#recover-an-interrupted-transaction)
   - [Choose a recovery command](#choose-a-recovery-command)
 - [Abort a transaction](#abort-a-transaction)
@@ -132,6 +133,27 @@ or exceeds its timeout (default 300 seconds), package files are already in
 place and `cps status` reports `Offline actions pending`: fix the cause and
 [resume](#recover-an-interrupted-transaction) (completed triggers are journaled
 and skipped), or [abort](#abort-a-transaction).
+
+### SELinux labels
+
+When the image ships an SELinux policy, CPS labels every file, directory, and
+symlink it writes, including trigger outputs, with the context the policy gives
+the path. It reads the policy that the image's `/etc/selinux/config` names in
+`SELINUXTYPE`, from `contexts/files/file_contexts` and its `.homedirs`,
+`.local`, and `.subs` companions, so local `semanage fcontext` rules apply. The
+label is set before the path appears, and a transaction that changes anything
+under `/etc/selinux` relabels every managed path afterwards.
+
+Labels do not turn SELinux on: a kernel without `selinux` in `lsm=` stores
+them like any other attribute, so an image can ship a policy without enforcing
+it. Only root can write them, so images that an unprivileged user builds stay
+unlabeled. Verification accepts a label on any path but does not compare it
+with the policy.
+
+CPS labels only what it manages. Before enabling SELinux on an existing system,
+relabel the rest, such as `/var`, `/home`, local `/etc` files, and generated
+trigger outputs from before the policy, for example with `touch /.autorelabel`
+before the next boot.
 
 ## Recover an interrupted transaction
 
@@ -267,7 +289,7 @@ cps verify --root image --pristine
 | --- | --- | --- |
 | Full `cps verify` | Hashes every managed file and checks directories, links, modes, owners, signed manifests, and archived catalogs. | Auditing for tampering below the filesystem. |
 | `cps verify --quick` | Trusts recorded [fingerprints](#unchanged-files-are-not-hashed-again) (read-only), checks metadata and `/etc` merge completion, and hashes only changed or unrecorded files. | Fast health checks (used by boot verification). |
-| `cps verify --pristine` | Checks all package paths, flags unmanaged files outside image state (including anything inside `var` or a missing `var`), and rejects unexpected hard links or undeclared xattrs. | Validating a freshly built offline root *before* provisioning or booting. |
+| `cps verify --pristine` | Checks all package paths, flags unmanaged files outside image state (including anything inside `var` or a missing `var`), and rejects unexpected hard links or undeclared xattrs (a `security.selinux` label is expected). | Validating a freshly built offline root *before* provisioning or booting. |
 
 Pass package names or `--path /path` to narrow on-disk checks, and `--json` for
 scripts. `verify` refuses to run while a transaction is pending, and both
