@@ -104,7 +104,7 @@ require-any {
 conditional "desktop/editor-plugin" version="=2.1.0-1" when="runtime/desktop" when-version=">=46.0-0"
 ```
 
-Inside `require-any`, CPS keeps a compatible installed alternative when present and otherwise tries alternatives in written order, so list your preferred default first. `conditional` pulls in the target whenever the resulting image contains a matching `when` package (omit `when-version` to match any version), without installing `when` itself.
+Inside `require-any`, CPS keeps a compatible installed alternative when present and otherwise tries alternatives in written order, so list your preferred default first. [`cps recipe order`](orchestration.md) builds only that first alternative before the requiring recipe. `conditional` pulls in the target whenever the resulting image contains a matching `when` package (omit `when-version` to match any version), without installing `when` itself.
 
 ### Virtual packages
 

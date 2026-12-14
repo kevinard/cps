@@ -45,10 +45,10 @@ Pointing `cps recipe order` at a directory discovers `.kdl` and `.kdl.in` files 
 Recipe B is placed after Recipe A when any of three edges exists:
 
 1. Recipe B's `toolchain` block requests a package built by Recipe A (publisher-qualified selectors match only that publisher; [bootstrap requests](builds.md#bootstrap-requests) add no edge).
-2. One of Recipe B's packages declares `require` or `require-any` on a package built by Recipe A.
+2. One of Recipe B's packages declares `require` on a package built by Recipe A, or a `require-any` whose first alternative Recipe A builds.
 3. One of Recipe B's packages declares `require-capability` matching a `provides` declared in Recipe A.
 
-Ordering is intentionally conservative—every `require-any` alternative and capability provider builds before its consumer, while `recommends`, `conditional`, `incorporate`, and `exclude` add no edges. To install a published package's build dependencies directly into a dev image instead, see [`cps install --build-deps`](../client/system.md#install-a-packages-build-dependencies).
+A `require-any` orders only against its first alternative, the one a toolchain gets unless it names another; a toolchain that names a later alternative orders after it through edge 1. Every capability provider builds before its consumer, while `recommends`, `conditional`, `incorporate`, and `exclude` add no edges. To install a published package's build dependencies directly into a dev image instead, see [`cps install --build-deps`](../client/system.md#install-a-packages-build-dependencies).
 
 > **Warning:** [Generated shared-library capabilities](manifests.md#generated-shared-library-dependencies) come from ELF build outputs, so CPS cannot order recipes from them before building. Add an explicit `require` on a library package whenever its recipe must build first.
 
