@@ -153,10 +153,12 @@ pub(crate) fn resolve<'a, T, P: PackageInfo + 'a>(
         }
     }
 
+    let displaced = displaced(installed, requested, &candidates)?;
     let wanted: BTreeSet<_> = installed
         .iter()
         .filter(|(name, package)| {
             retention.contains(name)
+                && !displaced.contains(name.as_str())
                 && (!obsolete(&package.published) || candidates.contains_key(name.as_str()))
         })
         .map(|(name, _)| name.as_str())
@@ -207,6 +209,50 @@ pub(crate) fn resolve<'a, T, P: PackageInfo + 'a>(
             format!("resolving package selection with freezes: {}; use cps unfreeze to lift a constraint", available.freezes.iter().map(|(name, frozen)| format!("{name}@{}{}", frozen.version, freeze::reason_suffix(frozen))).collect::<Vec<_>>().join(", "))
         })
     }
+}
+
+/// The automatic packages that a request replaces: those that exclude, or
+/// that are excluded by, the preferred candidate of a requested name. They
+/// are no longer kept, so installing one `require-any` alternative replaces
+/// the installed one it conflicts with. The plan lists their removal.
+/// Explicitly requested packages stay, so a conflict with one, such as a
+/// policy package's `exclude`, still fails the request.
+fn displaced<'a>(
+    installed: &'a BTreeMap<String, Installed>,
+    requested: &BTreeMap<&str, PackageSpec<'_>>,
+    candidates: &BTreeMap<&str, Vec<Package<'_>>>,
+) -> Result<BTreeSet<&'a str>> {
+    let preferred: Vec<_> = requested
+        .keys()
+        .filter_map(|name| candidates.get(name)?.first().copied())
+        .collect();
+    let mut displaced = BTreeSet::new();
+    for (name, package) in installed {
+        if package.explicit || requested.contains_key(name.as_str()) {
+            continue;
+        }
+        let package = &package.published as Package<'_>;
+        for &wanted in &preferred {
+            if excludes(wanted, package)? || excludes(package, wanted)? {
+                displaced.insert(name.as_str());
+                break;
+            }
+        }
+    }
+    Ok(displaced)
+}
+
+/// Whether `package` declares an `exclude` that matches `other`.
+fn excludes(package: Package<'_>, other: Package<'_>) -> Result<bool> {
+    for dependency in package.dependencies() {
+        if let Dependency::Exclude(target) = dependency
+            && target.package == other.name()
+            && target.matches(other.version())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Keep the candidates of names that a requirement chain from `wanted` can
