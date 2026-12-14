@@ -87,7 +87,7 @@ Ship the kernel image at `usr/lib/modules/RELEASE/vmlinuz`, and pick one approac
 - Ship a prebuilt `usr/lib/modules/RELEASE/initrd` and set `initrd=#true` on `kernel-install`, when the kernel needs its own initramfs.
 - Omit `initrd=#true` and ship no `initrd` file. Then either a separate package ships a prebuilt `usr/lib/modules/RELEASE/initrd` (such as `system/kernel-initrd`), or an installed [initramfs trigger](triggers.md#generate-an-initramfs) generates it during the transaction.
 
-A separate initramfs package and a generator trigger are interchangeable: both claim the same path, so installing one replaces the other, and CPS re-prepares and stages the kernel whenever the initramfs changes source or content. Without either, the kernel boots without an initramfs.
+A separate initramfs package and a generator trigger claim the same path, so they cannot be installed together. Have the initramfs package `exclude` the generator's package, and installing either one replaces the other; CPS re-prepares and stages the kernel whenever the initramfs changes source or content. Without either, the kernel boots without an initramfs.
 
 > **Warning:** A packaged `usr/lib/modules/RELEASE/initrd`, from the kernel's package or another, conflicts with any installed trigger whose `output` covers it. Also, a transaction cannot remove the image's selected kernel without replacing it.
 

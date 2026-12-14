@@ -895,6 +895,52 @@ fn transitions_carry_generated_outputs_away_with_the_old_tree() -> Result<()> {
 }
 
 #[test]
+fn a_package_and_a_generator_replace_each_others_output() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    let gen_dir = "    dir \"usr/share/gen\" mode=\"0755\"\n";
+    f.package("test/runtime", "1.0.0-0", runtime(&f, &["/usr/bin/bash"])?)?;
+    f.package(
+        "test/gen",
+        "1.0.0-0",
+        gen_dir.to_string()
+            + &f.file("usr/share/gen/a.item", "a", "0644", "")?
+            + &cache_generator(&f, "gen", "usr/share/gen")?,
+    )?;
+    f.package(
+        "test/prebuilt",
+        "1.0.0-0",
+        gen_dir.to_string() + &f.file("usr/share/gen/cache", "prebuilt\n", "0644", "")?,
+    )?;
+    f.create()?;
+    let exact = |name: &str| Request::ExactInstall {
+        packages: vec![name.to_owned()],
+    };
+    apply(&f.root, &install_plan(&f.root, &["test/gen"])?)?;
+    assert_eq!(read(&f, "usr/share/gen/cache")?, "generated\n");
+
+    // The package's file takes the place of the retiring trigger's output,
+    // and an abort brings the output back.
+    let prebuilt = plan(&f.root, exact("test/prebuilt"))?;
+    assert_eq!(prebuilt.retired_triggers.len(), 1);
+    abort_after_triggers(&f, &prebuilt)?;
+    assert_eq!(read(&f, "usr/share/gen/cache")?, "generated\n");
+    apply(&f.root, &prebuilt)?;
+    assert_eq!(read(&f, "usr/share/gen/cache")?, "prebuilt\n");
+    assert!(verify::verify_pristine(&f.root)?.is_empty());
+
+    // The generator replaces the package's file again.
+    let generated = plan(&f.root, exact("test/gen"))?;
+    assert_eq!(runs(&generated), ["test/gen:cache"]);
+    apply(&f.root, &generated)?;
+    assert_eq!(read(&f, "usr/share/gen/cache")?, "generated\n");
+    assert!(verify::verify_pristine(&f.root)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn sandbox_probe_fails_before_writing_files_or_recording_pending() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 

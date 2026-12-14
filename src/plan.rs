@@ -2130,6 +2130,9 @@ impl Planner<'_> {
             .filter(|(to, from)| to != from)
             .map(|(_, from)| from.as_str())
             .collect();
+        // Outputs of the committed state's triggers. A package may take one
+        // over: retiring its trigger then leaves the package's file in place.
+        let generated = triggers::active_outputs(&state.installed, &state.paths);
         // Directories that this transaction replaces with a file or symlink.
         // Paths sort after their ancestors, so each is known before its contents.
         let mut replaced_directories = BTreeSet::new();
@@ -2211,7 +2214,9 @@ impl Planner<'_> {
                         "path type conflict at {path}"
                     );
                     ensure!(
-                        before.is_some() || observed.is_none(),
+                        before.is_some()
+                            || observed.is_none()
+                            || triggers::generated(&generated, path),
                         "unmanaged path already exists at {path}"
                     );
                     if let Some(old) = before
@@ -2322,7 +2327,6 @@ impl Planner<'_> {
                 },
             );
         }
-        let generated = triggers::active_outputs(&state.installed, &state.paths);
         for directory in &replaced_directories {
             check_replaced_directory(root, directory, &state, &writes, &generated)?;
         }
