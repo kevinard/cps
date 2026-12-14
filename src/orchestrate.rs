@@ -26,7 +26,9 @@ struct Produced {
     name: String,
     publisher: Option<String>,
     requires: Vec<String>,
-    any_of: Vec<Vec<String>>,
+    /// The first alternative of each `require-any`: the one the solver
+    /// installs unless a toolchain names another.
+    defaults: Vec<String>,
     capabilities: Vec<String>,
     provides: Vec<String>,
 }
@@ -325,12 +327,9 @@ fn read_produced(path: &Path) -> Result<Produced> {
             "require" => produced.requires.extend(target),
             "require-capability" => produced.capabilities.extend(target),
             "provides" => produced.provides.extend(target),
-            "require-any" => produced.any_of.push(
-                children(node)
-                    .filter_map(argument)
-                    .map(str::to_owned)
-                    .collect(),
-            ),
+            "require-any" => produced
+                .defaults
+                .extend(children(node).find_map(argument).map(str::to_owned)),
             _ => {}
         }
     }
@@ -382,11 +381,7 @@ impl Graph {
             }
             for package in &recipe.packages {
                 let owner = &package.name;
-                for name in package
-                    .requires
-                    .iter()
-                    .chain(package.any_of.iter().flatten())
-                {
+                for name in package.requires.iter().chain(&package.defaults) {
                     if let Some(&(other, _)) = producers.get(name.as_str()) {
                         add(other, format!("{owner} requires {name}"));
                     }
@@ -1168,6 +1163,43 @@ mod tests {
         assert_eq!(names, ["libc", "compiler", "app"]);
         assert!(order.recipes[0].after.is_empty());
         assert!(order.warnings.is_empty(), "{:?}", order.warnings);
+        Ok(())
+    }
+
+    #[test]
+    fn require_any_orders_against_its_first_alternative_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        recipe(path, "rust", "seed/cc", "    require \"coreutils\"\n")?;
+        recipe(
+            path,
+            "coreutils",
+            "seed/cc",
+            "    require-any {\n        package \"gnu\"\n        package \"uutils\"\n    }\n",
+        )?;
+        recipe(path, "gnu", "seed/cc", "")?;
+        recipe(path, "uutils", "rust", "")?;
+        let order = build_order(&[path.to_owned()])?;
+        let names: Vec<_> = order
+            .recipes
+            .iter()
+            .map(|queued| queued.packages.join(","))
+            .collect();
+        assert_eq!(names, ["gnu", "coreutils", "rust", "uutils"]);
+
+        // A toolchain that names the second alternative still follows it.
+        recipe(path, "app", "uutils", "")?;
+        let order = build_order(&[path.to_owned()])?;
+        let app = order
+            .recipes
+            .iter()
+            .find(|queued| queued.packages == ["app"])
+            .context("app is queued")?;
+        assert!(
+            app.after
+                .iter()
+                .any(|(_, reason)| reason == "toolchain needs uutils")
+        );
         Ok(())
     }
 

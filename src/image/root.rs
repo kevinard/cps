@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{Read, Seek, Write},
@@ -16,23 +17,33 @@ use rustix::{
     fs::{
         AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat, XattrFlags, chownat,
         fchmod, fchown, fgetxattr, flistxattr, fremovexattr, fsetxattr, fstat, ioctl_ficlone,
-        linkat, listxattr, listxattr_query, mkdirat, open, openat2, readlinkat, renameat,
-        renameat_with, statat, symlinkat, unlinkat,
+        linkat, listxattr, mkdirat, open, openat2, readlinkat, renameat, renameat_with, statat,
+        symlinkat, unlinkat,
     },
     io::Errno,
     process::{Gid, Uid, geteuid},
 };
 
-use super::{STATE_ANCESTORS, STATE_DIRECTORY, accounts::Accounts};
+use super::{Managed, STATE_ANCESTORS, STATE_DIRECTORY, accounts::Accounts};
 use crate::{
     file_caps::{ATTRIBUTE, FileCapabilities},
     model::{Node, copy_payload, digest_reader, validate_path},
+    selinux::{self, Kind, Labels},
 };
 
 pub(crate) struct Root {
     file: File,
     /// The account database of the image root that this directory belongs to.
     accounts: Rc<Accounts>,
+    /// The SELinux labels of that image root.
+    labeler: Rc<Labeler>,
+}
+
+/// The SELinux labels of an image root, read from its policy when first
+/// needed. Only root may write labels, so others never label.
+struct Labeler {
+    base: File,
+    loaded: RefCell<Option<Option<Rc<Labels>>>>,
 }
 
 pub(crate) enum ReplacementSource<'a> {
@@ -323,24 +334,92 @@ impl Root {
         PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
+    /// Whether an entry has extended attributes beyond its SELinux label and,
+    /// if `allow_capability`, its file capabilities.
     pub(crate) fn has_xattrs(entry: &File, allow_capability: bool) -> Result<bool> {
-        if allow_capability {
-            let mut names = [0u8; ATTRIBUTE.len() + 1];
-            return match listxattr(Self::fd_path(entry), &mut names[..]) {
-                Ok(0) | Err(Errno::NOTSUP) => Ok(false),
-                Ok(len) => Ok(&names[..len] != b"security.capability\0"),
-                // The attribute name buffer can hold exactly the one
-                // declared attribute. A longer list contains other metadata.
-                Err(Errno::RANGE) => Ok(true),
-                Err(error) => Err(error.into()),
+        // Room for the expected names; a longer list holds others.
+        let mut names = [0u8; 64];
+        let len = match listxattr(Self::fd_path(entry), &mut names[..]) {
+            Ok(len) => len,
+            Err(Errno::NOTSUP) => return Ok(false),
+            Err(Errno::RANGE) => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(names[..len]
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .any(|name| {
+                name != selinux::ATTRIBUTE.as_bytes()
+                    && !(allow_capability && name == ATTRIBUTE.as_bytes())
+            }))
+    }
+
+    /// The labels of the image's SELinux policy, if it has one and this
+    /// process may write them.
+    fn labels(&self) -> Result<Option<Rc<Labels>>> {
+        if !selinux::can_label() {
+            return Ok(None);
+        }
+        if let Some(loaded) = &*self.labeler.loaded.borrow() {
+            return Ok(loaded.clone());
+        }
+        let image = Self {
+            file: self.labeler.base.try_clone()?,
+            accounts: Rc::clone(&self.accounts),
+            labeler: Rc::clone(&self.labeler),
+        };
+        let labels = Labels::load(&image)
+            .context("reading the image's SELinux file contexts")?
+            .map(Rc::new);
+        *self.labeler.loaded.borrow_mut() = Some(labels.clone());
+        Ok(labels)
+    }
+
+    /// Label the entry `name` in `directory`, which will be the image path
+    /// `path`, as the image's SELinux policy says.
+    fn label(&self, directory: &File, name: &str, path: &str, kind: Kind) -> Result<()> {
+        // Linux refuses the `user.` attribute that tests label with on
+        // symlinks; `security.selinux` has no such limit.
+        if cfg!(test) && kind == Kind::Symlink {
+            return Ok(());
+        }
+        if let Some(labels) = self.labels()?
+            && let Some(context) = labels.lookup(path, kind)
+        {
+            selinux::set(directory, name, context)?;
+        }
+        Ok(())
+    }
+
+    /// Read the image's SELinux policy again, after a transaction changed
+    /// it, and label every managed path as the new policy says.
+    pub(crate) fn relabel(&self, paths: &BTreeMap<String, Managed>) -> Result<()> {
+        *self.labeler.loaded.borrow_mut() = None;
+        if self.labels()?.is_none() {
+            return Ok(());
+        }
+        for (path, managed) in paths {
+            let kind = match managed.node {
+                Node::File { .. } => Kind::File,
+                Node::Dir { .. } => Kind::Dir,
+                Node::Symlink { .. } => Kind::Symlink,
+                // A hard link shares its target's label.
+                Node::Hardlink { .. } | Node::Special => continue,
             };
+            let (parent, leaf) = match self.parent(path) {
+                Ok(parent) => parent,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error).with_context(|| format!("opening {path}")),
+            };
+            match self.label(&parent, leaf, path, kind) {
+                Err(error)
+                    if error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<Errno>() == Some(&Errno::NOENT)) => {}
+                result => result?,
+            }
         }
-        // Query the size of the name list without reading it.
-        match listxattr_query(Self::fd_path(entry)) {
-            Ok(size) => Ok(size != 0),
-            Err(Errno::NOTSUP) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        Ok(())
     }
 
     pub(crate) fn offline_path(&self) -> Result<PathBuf> {
@@ -383,13 +462,22 @@ impl Root {
         Ok(Self {
             file: self.dir(path)?,
             accounts: Rc::clone(&self.accounts),
+            labeler: Rc::clone(&self.labeler),
         })
     }
 
     /// A directory that is its own image root, with its own accounts.
     fn from_file(file: File) -> Result<Self> {
         let accounts = Rc::new(Accounts::new(file.try_clone()?));
-        Ok(Self { file, accounts })
+        let labeler = Rc::new(Labeler {
+            base: file.try_clone()?,
+            loaded: RefCell::new(None),
+        });
+        Ok(Self {
+            file,
+            accounts,
+            labeler,
+        })
     }
 
     /// The account database that owner and group names resolve against.
@@ -871,21 +959,26 @@ impl Root {
         Ok(())
     }
 
-    /// Create `node` at `relative` inside `tree`, a directory tree being
-    /// assembled in staging. Local configuration is copied from this root.
+    /// Create `node` at the image path `path` inside `tree`, a staged
+    /// directory tree that will replace `tree_path`. Local configuration is
+    /// copied from this root.
     pub(crate) fn replace_beneath(
         &self,
-        tree: &Root,
-        relative: &str,
+        (tree, tree_path): (&Root, &str),
+        path: &str,
         node: &Node,
         payload: Option<ReplacementSource<'_>>,
         staging: &File,
         syncs: &mut DirSyncs,
     ) -> Result<()> {
+        let relative = path
+            .strip_prefix(tree_path)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .with_context(|| format!("{path} is not beneath {tree_path}"))?;
         validate_path(relative)?;
         let (parent, leaf) = tree.parent(relative)?;
         const TEMP: &str = WRITING;
-        self.stage_object(staging, TEMP, relative, node, payload)?;
+        self.stage_object(staging, TEMP, path, node, payload)?;
         renameat_with(staging, TEMP, &parent, leaf, RenameFlags::NOREPLACE)
             .with_context(|| format!("assembling {relative}"))?;
         syncs.parent_of(relative);
@@ -914,6 +1007,9 @@ impl Root {
                     ResolveFlags::NO_SYMLINKS,
                 )?;
                 let mut temp = File::from(temp);
+                // Writes and ownership changes keep the label, and the
+                // metadata step syncs it with the file.
+                self.label(staging, name, path, Kind::File)?;
                 match payload.context("missing file payload")? {
                     ReplacementSource::Staged(mut file) => copy_verified(&mut file, &mut temp)?,
                     ReplacementSource::LocalConfig { path, before } => {
@@ -926,6 +1022,7 @@ impl Root {
             }
             Node::Dir { .. } => {
                 mkdirat(staging, name, Mode::RWXU)?;
+                self.label(staging, name, path, Kind::Dir)?;
                 let temp = openat2(
                     staging,
                     name,
@@ -943,6 +1040,7 @@ impl Root {
             } => {
                 let (uid, gid) = self.accounts.ids(owner, group)?;
                 symlinkat(target.as_str(), staging, name)?;
+                self.label(staging, name, path, Kind::Symlink)?;
                 let info = statat(staging, name, AtFlags::SYMLINK_NOFOLLOW)?;
                 if (info.st_uid, info.st_gid) != (uid, gid) {
                     chownat(
@@ -1409,7 +1507,8 @@ fn copy_config_xattrs(source: &File, destination: &File) -> Result<()> {
         "unexpected file capabilities on preserved configuration"
     );
     for name in xattr_names(destination)? {
-        if !names.contains(&name) {
+        // A local copy without a label takes the policy's.
+        if !names.contains(&name) && name != selinux::ATTRIBUTE {
             fremovexattr(destination, &name)?;
         }
     }

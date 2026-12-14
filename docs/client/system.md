@@ -204,6 +204,16 @@ live-or-staged rules as `install` (pass `--stage` to force a trial reboot).
 `config resolve` is the one exception: it always runs on an inactive root with
 `--root`. See [Configure an image](configuration.md).
 
+Local edits under `/etc` do not run the [triggers](../maintainer/triggers.md)
+that read them. After changing such a file, for example a dracut drop-in or
+`/etc/crypttab`, find the trigger with `cps trigger list` and run it; an
+initramfs it regenerates is staged for the next boot:
+
+```sh
+cps trigger list
+sudo cps trigger run system/dracut:initramfs
+```
+
 ## How live changes apply
 
 When an update applies directly to `/`, CPS stops services whose unit files are
@@ -291,7 +301,8 @@ sudo cps boot handover
 Handover still restarts userspace, interrupting ordinary workloads and dropping
 open TCP connections (cooperating services can preserve supported state such as
 a `memfd` via systemd's FD store). Both kernels need `kho=on` and
-`liveupdate=on`, systemd 261+, and a staged initramfs; after kexec,
+`liveupdate=on`, systemd 261+, a staged initramfs, and, under the
+`lockdown=integrity` that signed UKIs default to, a PE-signed `vmlinuz`; after kexec,
 `cps-handover-bless.service` promotes the root once health checks pass (see
 [cps-boot(1)](../reference/man/cps-boot.1)). When a fix is available as a
 livepatch, use livepatching instead to keep workloads running in place.

@@ -271,6 +271,7 @@ pub(super) enum BootCommand {
         /// Sign a UKI and boot it directly from UEFI, with a one-shot trial
         #[arg(long, requires = "root")]
         uefi: bool,
+        /// Extra kernel arguments; a signed UKI adds lockdown=integrity unless one is lockdown=MODE
         #[arg(long, requires = "root", default_value = "")]
         options: String,
         /// Trial attempts (default 2, or 1 with --uefi)

@@ -372,6 +372,17 @@ fn active<'a>(
     active
 }
 
+/// The active triggers of a state by `PACKAGE:NAME` label, as `cps trigger
+/// list` shows them.
+pub(crate) fn active_triggers<'a>(
+    installed: &'a BTreeMap<String, Installed>,
+    paths: &'a BTreeMap<String, Managed>,
+) -> impl Iterator<Item = (String, &'a Trigger)> {
+    active(installed, paths)
+        .into_iter()
+        .map(|((package, name), active)| (format!("{package}:{name}"), active.trigger))
+}
+
 /// The output patterns of the active triggers of a state.
 pub(crate) fn active_outputs<'a>(
     installed: &'a BTreeMap<String, Installed>,
@@ -404,13 +415,15 @@ pub(crate) struct Planned {
 }
 
 /// Plan the triggers for a transaction from the committed composition to
-/// the next one.
+/// the next one. `requested` names `PACKAGE:NAME` triggers that run even
+/// though nothing they watch changed, as `cps trigger run` asks.
 pub(crate) fn plan(
     before_installed: &BTreeMap<String, Installed>,
     before_paths: &BTreeMap<String, Managed>,
     installed: &BTreeMap<String, Installed>,
     paths: &BTreeMap<String, Managed>,
     writes: &[Write],
+    requested: &[String],
 ) -> Result<Planned> {
     let before = active(before_installed, before_paths);
     let after = active(installed, paths);
@@ -454,6 +467,14 @@ pub(crate) fn plan(
         })
         .map(|(&key, _)| key)
         .collect();
+    for label in requested {
+        let key = label
+            .split_once(':')
+            .and_then(|key| after.get_key_value(&key))
+            .with_context(|| format!("no installed package declares trigger {label}"))?
+            .0;
+        pending.push(*key);
+    }
     // A trigger whose outputs another trigger watches makes that one run too.
     let mut selected = BTreeSet::new();
     while let Some(key) = pending.pop() {

@@ -32,8 +32,8 @@ cps verify --root volume/@ --pristine
 Leave `@var` empty so packages' `tmpfiles.d` and `sysusers.d` rules populate it
 on first boot. Before writing the disk, add a
 [`boot-btrfs`](btrfs.md#configure-live-system-commands) block to
-`volume/@/etc/cps/image.kdl` and configure `volume/@/etc/fstab` (omitting
-`subvol=` and `subvolid=` on `/`):
+`volume/@/etc/cps/image.kdl`, [add the first login account](boot-root.md#add-the-first-login-account),
+and configure `volume/@/etc/fstab` (omitting `subvol=` and `subvolid=` on `/`):
 
 ```text
 PARTUUID=ROOT-PARTUUID  /     btrfs  defaults          0 0

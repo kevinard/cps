@@ -115,6 +115,11 @@ pub(crate) enum Request {
         path: String,
         take: ConfigChoice,
     },
+    /// Run named `PACKAGE:NAME` triggers, and those that watch their
+    /// outputs, without changing packages.
+    RunTriggers {
+        triggers: Vec<String>,
+    },
     Update,
     UpdateProfile,
 }
@@ -142,6 +147,7 @@ impl Request {
             | Self::RepairPaths { .. }
             | Self::Revert { .. }
             | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. }
             | Self::Update
             | Self::UpdateProfile => true,
         }
@@ -166,6 +172,7 @@ impl Request {
             | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. }
             | Self::Update
             | Self::UpdateProfile => false,
         }
@@ -193,6 +200,7 @@ impl Request {
             | Self::ChangeFacet { .. }
             | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
+            | Self::RunTriggers { .. }
             | Self::Update
             | Self::UpdateProfile => true,
         }
@@ -219,7 +227,8 @@ impl Request {
             | Self::Repair { .. }
             | Self::RepairPaths { .. }
             | Self::Revert { .. }
-            | Self::ResolveConfig { .. } => false,
+            | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. } => false,
         }
     }
 
@@ -244,6 +253,7 @@ impl Request {
             | Self::RepairPaths { .. }
             | Self::Revert { .. }
             | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. }
             | Self::Update
             | Self::UpdateProfile => false,
         }
@@ -273,7 +283,8 @@ impl Request {
             | Self::Repair { .. }
             | Self::RepairPaths { .. }
             | Self::Revert { .. }
-            | Self::ResolveConfig { .. } => false,
+            | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. } => false,
         }
     }
 
@@ -314,6 +325,7 @@ impl Request {
             | Self::RepairPaths { .. }
             | Self::Revert { .. }
             | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. }
             | Self::Update
             | Self::UpdateProfile => {}
         }
@@ -342,6 +354,7 @@ impl Request {
             | Self::RepairPaths { .. }
             | Self::Revert { .. }
             | Self::ResolveConfig { .. }
+            | Self::RunTriggers { .. }
             | Self::UpdateProfile => false,
         }
     }
@@ -366,6 +379,7 @@ impl Request {
             Self::RepairPaths { .. } => "repair --path",
             Self::Revert { .. } => "revert",
             Self::ResolveConfig { .. } => "config resolve",
+            Self::RunTriggers { .. } => "trigger run",
             Self::Update => "upgrade",
             Self::UpdateProfile => "upgrade (profile)",
         }
@@ -1498,6 +1512,11 @@ impl<'a> Planner<'a> {
                 let paths = effective_paths(&state.settings, &state.installed)?;
                 Composition::of(state.installed.clone(), paths)
             }
+            Request::RunTriggers { triggers } => {
+                ensure!(!triggers.is_empty(), "name at least one trigger to run");
+                let paths = check_committed(self.image, &state)?;
+                Composition::of(state.installed.clone(), paths)
+            }
             Request::Repair { .. }
             | Request::RepairPaths { .. }
             | Request::Revert { .. }
@@ -2413,6 +2432,7 @@ fn recovery_writes(
         | Request::ChangeFacet { .. }
         | Request::ChangeVariant { .. }
         | Request::SetMediator { .. }
+        | Request::RunTriggers { .. }
         | Request::Update
         | Request::UpdateProfile => BTreeMap::new(),
     })
@@ -2426,12 +2446,17 @@ fn plan_triggers(
     installed: &BTreeMap<String, Installed>,
     paths: &BTreeMap<String, Managed>,
 ) -> Result<()> {
+    let requested = match &plan.request {
+        Request::RunTriggers { triggers } => triggers.as_slice(),
+        _ => &[],
+    };
     let planned = triggers::plan(
         &before.installed,
         &before.paths,
         installed,
         paths,
         &plan.writes,
+        requested,
     )?;
     plan.triggers = planned.run;
     plan.retired_triggers = planned.retire;
@@ -3244,6 +3269,7 @@ impl Plan {
             &base.installed,
             &base.paths,
             &inverse.writes,
+            &[],
         )?;
         inverse.triggers = planned.run;
         inverse.retired_triggers = planned.retire;

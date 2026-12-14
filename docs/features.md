@@ -37,6 +37,7 @@ journaled so nothing is left half-applied.
 - [Recoverable journaled transactions](client/system.md#recover-an-interrupted-change) — Resume an interrupted update where it stopped or undo it cleanly without leaving broken state.
 - [Saved plans and offline staging](client/images.md#save-review-and-apply-a-plan) — Review a saved plan, fetch payloads ahead of time, and apply it when ready.
 - [Offline verification and repair](client/images.md#verify-an-image-and-locate-its-state) — Verify every managed file against its signed manifest and restore damaged files or vendor defaults.
+- [SELinux labels](client/images.md#selinux-labels) — Label every written path from the image's own SELinux policy, whether or not the kernel enforces it.
 - [Inactive images and rootless adoption](client/images.md) — Manage offline directory roots, diff two images, and adopt rootless roots when moving to real privileges.
 
 ## Boot environments, kernels, and disk images
@@ -71,7 +72,7 @@ and root install scripts.
 - [Declarative KDL manifests](maintainer/manifests.md) — Declare files, permissions, capabilities, and rich dependencies without pre- or post-install scripts.
 - [Automatic ELF library dependencies](maintainer/manifests.md#generated-shared-library-dependencies) — Derive shared-library requirements and capabilities automatically from compiled binaries.
 - [Systemd and kernel declarations](maintainer/systemd.md) — Provision users, `/var` paths, unit presets, and kernel artifacts declaratively.
-- [Sandboxed triggers](maintainer/triggers.md) — Rebuild shared caches, hardware databases, and initramfs images once per transaction inside Bubblewrap.
+- [Sandboxed triggers](maintainer/triggers.md) — Rebuild shared caches, hardware databases, and initramfs images once per transaction inside Bubblewrap, or on demand with `cps trigger run` after a local `/etc` change.
 - [Offline sandboxed builds](maintainer/builds.md) — Compile from digest-pinned sources and toolchains with multi-package recipes on scratch space the host sizes.
 - [Multi-recipe build planning](maintainer/orchestration.md) — Compute build order, plan soname rebuilds, and refresh source hashes across a recipe tree.
 

@@ -162,7 +162,7 @@ fn activate_as(
     let artifacts = PreparedArtifacts::prepare(
         &esp,
         &id,
-        command_line(&boot_root, &btrfs, &activation.options),
+        command_line(&boot_root, &btrfs, &activation.options, sign_uki),
         files,
         sign_uki,
         existing_entry,

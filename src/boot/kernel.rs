@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +49,7 @@ impl Kernel {
         format!("usr/lib/modules/{}/initrd", self.release)
     }
 
-    /// The packaged initramfs, if the kernel package ships one.
+    /// The initramfs the kernel package itself ships, if it declares one.
     pub(crate) fn initrd(&self) -> Option<String> {
         self.initrd.then(|| self.initrd_path())
     }
@@ -85,24 +85,24 @@ pub(crate) fn selected(
             // A declaration follows its kernel file's architecture and facet.
             continue;
         };
-        let initrd_sha256 = kernel
-            .initrd()
-            .map(|path| {
-                owned_digest(paths, name, &path).with_context(|| {
-                    format!(
-                        "selected kernel {} requires its initrd {path}",
-                        kernel.release
-                    )
-                })
-            })
-            .transpose()?;
+        let initrd_path = kernel.initrd_path();
+        let initrd_sha256 = if kernel.initrd {
+            Some(owned_digest(paths, name, &initrd_path).with_context(|| {
+                format!(
+                    "selected kernel {} requires its initrd {initrd_path}",
+                    kernel.release
+                )
+            })?)
+        } else {
+            packaged_digest(paths, &initrd_path)?
+        };
         ensure!(
             selected.is_none(),
             "multiple kernels selected for the boot environment"
         );
         // A packaged initramfs conflicts with any trigger output that covers it.
         let generated_initrd =
-            initrd_sha256.is_none() && crate::triggers::generated(&outputs, &kernel.initrd_path());
+            initrd_sha256.is_none() && crate::triggers::generated(&outputs, &initrd_path);
         selected = Some(Artifacts {
             kernel: kernel.clone(),
             linux_sha256,
@@ -122,6 +122,22 @@ pub(crate) fn transition(
         "transaction would remove the image's selected kernel"
     );
     Ok(next.filter(|selected| Some(selected) != previous.as_ref()))
+}
+
+/// The digest of an initramfs that any installed package ships for a
+/// kernel that does not bundle its own, such as a prebuilt initrd package.
+fn packaged_digest(paths: &BTreeMap<String, Managed>, path: &str) -> Result<Option<String>> {
+    let Some(managed) = paths.get(path).filter(|managed| !managed.owners.is_empty()) else {
+        return Ok(None);
+    };
+    let Node::File { sha256, .. } = &managed.node else {
+        bail!("the packaged initramfs {path} is not a regular file");
+    };
+    ensure!(
+        !managed.preserve,
+        "the packaged initramfs {path} must be an immutable file action"
+    );
+    Ok(Some(sha256.clone()))
 }
 
 fn owned_digest(paths: &BTreeMap<String, Managed>, name: &str, path: &str) -> Option<String> {
@@ -206,17 +222,11 @@ impl Artifacts {
 
         let image = self.kernel.image();
         checked_file(root, &image, &self.linux_sha256)?;
-        let initrd = self
-            .kernel
-            .initrd()
-            .or(generated.as_ref().map(|_| self.kernel.initrd_path()));
+        // Packaged, by the kernel's package or another, or generated.
         let initrd_sha256 = self.initrd_sha256.clone().or(generated);
-        if let Some(path) = &initrd {
-            checked_file(
-                root,
-                path,
-                initrd_sha256.as_deref().context("missing initrd digest")?,
-            )?;
+        let initrd = initrd_sha256.as_ref().map(|_| self.kernel.initrd_path());
+        if let (Some(path), Some(hash)) = (&initrd, &initrd_sha256) {
+            checked_file(root, path, hash)?;
         }
 
         // kernel-install add has no alternate-root mode. Give its trusted

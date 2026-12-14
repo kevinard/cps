@@ -54,8 +54,43 @@ Add the machine-specific configuration before activating the root:
    `/var/lib/cps/NAME`).
 3. **Boot health units:** Ensure the CPS package and its boot health units are
    installed (see [Configure live system commands](btrfs.md#configure-live-system-commands)).
+4. **First login account:** Packages only add system accounts, so `root` is
+   the only login until you [add one](#add-the-first-login-account).
 
 Then register the root using the guide for your target layout:
 
 - [A mounted Btrfs volume with systemd-boot or direct UEFI](btrfs.md#activating-btrfs-roots)
 - [An offline Btrfs disk image](disk-image.md)
+
+## Add the first login account
+
+Seed the first regular account with `sysusers.d` and `tmpfiles.d` drop-ins in
+the root's `/etc`, then apply them offline with `systemd-sysusers --root`.
+Give it an explicit UID, since sysusers.d allocates system IDs otherwise, and
+put it in your distribution's admin group (`wheel` on Canopa) to grant it
+sudo and polkit administration. Keep its home on the shared `/var`: the root
+is snapshotted per boot environment, so a home inside it would fork at every
+upgrade.
+
+```sh
+mkdir -p "$root/etc/sysusers.d" "$root/etc/tmpfiles.d"
+cat > "$root/etc/sysusers.d/50-admin.conf" <<'EOF'
+u alice 1000 "Alice" /var/home/alice /usr/bin/bash
+m alice wheel
+EOF
+cat > "$root/etc/tmpfiles.d/50-admin.conf" <<'EOF'
+d /var/home 0755 root root -
+d /var/home/alice 0700 alice alice -
+EOF
+creds=$(mktemp -d)
+openssl passwd -6 > "$creds/passwd.hashed-password.alice"
+CREDENTIALS_DIRECTORY=$creds systemd-sysusers --root "$root"
+rm -r "$creds"
+```
+
+`systemd-sysusers` reads the `passwd.hashed-password.NAME` credential to set
+the password; without it the account stays locked. It writes `/etc/passwd`,
+`/etc/group`, and their shadow files, which CPS keeps across upgrades like
+other local `/etc` changes. The home directory appears on the first boot, when
+`systemd-tmpfiles` populates `/var`. Run this after `cps verify --pristine`,
+which rejects unmanaged files.

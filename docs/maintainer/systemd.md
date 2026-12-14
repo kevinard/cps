@@ -84,9 +84,11 @@ package "system/kernel" publisher="canopa" version="7.2.11-1" {
 
 Ship the kernel image at `usr/lib/modules/RELEASE/vmlinuz`, and pick one approach for the initramfs:
 
-- Ship a prebuilt `usr/lib/modules/RELEASE/initrd` and set `initrd=#true` on `kernel-install`.
-- Omit `initrd=#true` (and ship no `initrd` file) so an installed [initramfs trigger](triggers.md#generate-an-initramfs) generates it during the transaction.
+- Ship a prebuilt `usr/lib/modules/RELEASE/initrd` and set `initrd=#true` on `kernel-install`, when the kernel needs its own initramfs.
+- Omit `initrd=#true` and ship no `initrd` file. Then either a separate package ships a prebuilt `usr/lib/modules/RELEASE/initrd` (such as `system/kernel-initrd`), or an installed [initramfs trigger](triggers.md#generate-an-initramfs) generates it during the transaction.
 
-> **Warning:** Declaring `initrd=#true` conflicts with any installed trigger whose `output` covers `usr/lib/modules/RELEASE/initrd`. Also, a transaction cannot remove the image's selected kernel without replacing it.
+A separate initramfs package and a generator trigger are interchangeable: both claim the same path, so installing one replaces the other, and CPS re-prepares and stages the kernel whenever the initramfs changes source or content. Without either, the kernel boots without an initramfs.
 
-When a transaction installs or replaces the selected kernel, CPS runs the host's `kernel-install add` (using systemd's Type #1 BLS plugin) into a private boot tree inside the image and verifies the prepared kernel and initrd against the signed manifest or recorded trigger digest. On staged upgrades, `boot activate` publishes those verified boot files automatically—omit `--kernel` and `--initrd` for manifest-managed kernels (see [boot setups](../setups/README.md)).
+> **Warning:** A packaged `usr/lib/modules/RELEASE/initrd`, from the kernel's package or another, conflicts with any installed trigger whose `output` covers it. Also, a transaction cannot remove the image's selected kernel without replacing it.
+
+When a transaction installs or replaces the selected kernel, CPS runs the host's `kernel-install add` (using systemd's Type #1 BLS plugin) into a private boot tree inside the image and verifies the prepared kernel and initrd against the signed manifest of the package that ships them or the recorded trigger digest. On staged upgrades, `boot activate` publishes those verified boot files automatically—omit `--kernel` and `--initrd` for manifest-managed kernels (see [boot setups](../setups/README.md)).

@@ -407,6 +407,63 @@ fn boot_artifact_outputs_require_staging_and_refresh_the_kernel() -> Result<()> 
 }
 
 #[test]
+fn a_separate_package_can_ship_the_kernel_initramfs() -> Result<()> {
+    let f = Fixture::new()?;
+    let release = "6.0.0-test";
+    let initrd = format!("usr/lib/modules/{release}/initrd");
+    f.package(
+        "system/kernel",
+        "1.0.0-0",
+        f.file(
+            &format!("usr/lib/modules/{release}/vmlinuz"),
+            "kernel",
+            "0644",
+            "",
+        )? + &format!("    kernel-install {release:?}\n"),
+    )?;
+    for (name, contents) in [
+        ("system/kernel-initrd", "generic"),
+        ("system/host-initrd", "host"),
+    ] {
+        f.package(name, "1.0.0-0", f.file(&initrd, contents, "0644", "")?)?;
+    }
+    f.package(
+        "system/initramfs",
+        "1.0.0-0",
+        handler(&f, "usr/libexec/mkinitrd")?
+            + &trigger(
+                "initramfs",
+                "        run \"usr/libexec/mkinitrd\"\n        watch \"usr/lib/modules/**\"\n        output \"usr/lib/modules/*/initrd\"\n",
+            ),
+    )?;
+    f.create()?;
+    let artifacts = |packages: &[&str]| -> Result<_> {
+        install_plan(&f.root, packages)?
+            .kernel_install
+            .context("kernel preparation")
+    };
+    let bare = artifacts(&["system/kernel"])?;
+    let generic = artifacts(&["system/kernel", "system/kernel-initrd"])?;
+    let host = artifacts(&["system/kernel", "system/host-initrd"])?;
+    let generated = artifacts(&["system/kernel", "system/initramfs"])?;
+    assert!(!generic.generated_initrd && generated.generated_initrd);
+    // Each initramfs source prepares distinct artifacts, so swapping one for
+    // another re-prepares and stages the kernel.
+    for (index, one) in [&bare, &generic, &host, &generated].iter().enumerate() {
+        for other in [&bare, &generic, &host, &generated].iter().skip(index + 1) {
+            assert_ne!(one, other);
+        }
+    }
+    let error = install_plan(
+        &f.root,
+        &["system/kernel", "system/kernel-initrd", "system/initramfs"],
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains(&format!("path conflict for {initrd}")));
+    Ok(())
+}
+
+#[test]
 fn live_triggers_reload_running_services_after_they_run() -> Result<()> {
     let f = Fixture::new()?;
     f.package(
@@ -895,5 +952,59 @@ fn sandbox_probe_fails_before_writing_files_or_recording_pending() -> Result<()>
     let act_plan = install_plan(&f.root, &["test/actuator"])?;
     crate::triggers::with_bwrap_override(fake_bwrap, || apply(&f.root, &act_plan))?;
     assert_eq!(read(&f, "usr/share/act/file")?, "ok");
+    Ok(())
+}
+
+#[test]
+fn trigger_run_reruns_named_triggers_and_those_that_watch_them() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let f = running_fixture()?;
+    apply(
+        &f.root,
+        &install_plan(&f.root, &["test/summary", "test/a"])?,
+    )?;
+    let listed: Vec<_> = crate::query::list_triggers(&f.root)?
+        .into_iter()
+        .map(|row| (row.trigger, row.outputs))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "test/index:index".into(),
+                vec![INDEX.into(), INDEX_RUNS.into()]
+            ),
+            (
+                "test/summary:summary".into(),
+                vec![COUNT.into(), COUNT_RUNS.into()]
+            ),
+        ]
+    );
+    let run = |triggers: &[&str]| Request::RunTriggers {
+        triggers: triggers.iter().map(|label| (*label).to_owned()).collect(),
+    };
+
+    let (forward, inverse) = with_inverse(&f.root, run(&["test/index:index"]))?;
+    assert_eq!(runs(&forward), ["test/index:index", "test/summary:summary"]);
+    assert!(forward.writes.is_empty() && forward.package_changes().is_empty());
+    assert!(runs(&inverse).is_empty());
+    apply(&f.root, &forward)?;
+    assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
+    assert_eq!(run_count(&f, COUNT_RUNS)?, 2);
+
+    let summary = plan(&f.root, run(&["test/summary:summary"]))?;
+    assert_eq!(runs(&summary), ["test/summary:summary"]);
+    abort_after_triggers(&f, &summary)?;
+
+    for unknown in ["test/index:missing", "test/a:index", "index"] {
+        let error = plan(&f.root, run(&[unknown])).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains(&format!("no installed package declares trigger {unknown}")),
+            "{error:#}"
+        );
+    }
     Ok(())
 }
