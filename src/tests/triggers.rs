@@ -407,6 +407,63 @@ fn boot_artifact_outputs_require_staging_and_refresh_the_kernel() -> Result<()> 
 }
 
 #[test]
+fn a_separate_package_can_ship_the_kernel_initramfs() -> Result<()> {
+    let f = Fixture::new()?;
+    let release = "6.0.0-test";
+    let initrd = format!("usr/lib/modules/{release}/initrd");
+    f.package(
+        "system/kernel",
+        "1.0.0-0",
+        f.file(
+            &format!("usr/lib/modules/{release}/vmlinuz"),
+            "kernel",
+            "0644",
+            "",
+        )? + &format!("    kernel-install {release:?}\n"),
+    )?;
+    for (name, contents) in [
+        ("system/kernel-initrd", "generic"),
+        ("system/host-initrd", "host"),
+    ] {
+        f.package(name, "1.0.0-0", f.file(&initrd, contents, "0644", "")?)?;
+    }
+    f.package(
+        "system/initramfs",
+        "1.0.0-0",
+        handler(&f, "usr/libexec/mkinitrd")?
+            + &trigger(
+                "initramfs",
+                "        run \"usr/libexec/mkinitrd\"\n        watch \"usr/lib/modules/**\"\n        output \"usr/lib/modules/*/initrd\"\n",
+            ),
+    )?;
+    f.create()?;
+    let artifacts = |packages: &[&str]| -> Result<_> {
+        install_plan(&f.root, packages)?
+            .kernel_install
+            .context("kernel preparation")
+    };
+    let bare = artifacts(&["system/kernel"])?;
+    let generic = artifacts(&["system/kernel", "system/kernel-initrd"])?;
+    let host = artifacts(&["system/kernel", "system/host-initrd"])?;
+    let generated = artifacts(&["system/kernel", "system/initramfs"])?;
+    assert!(!generic.generated_initrd && generated.generated_initrd);
+    // Each initramfs source prepares distinct artifacts, so swapping one for
+    // another re-prepares and stages the kernel.
+    for (index, one) in [&bare, &generic, &host, &generated].iter().enumerate() {
+        for other in [&bare, &generic, &host, &generated].iter().skip(index + 1) {
+            assert_ne!(one, other);
+        }
+    }
+    let error = install_plan(
+        &f.root,
+        &["system/kernel", "system/kernel-initrd", "system/initramfs"],
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains(&format!("path conflict for {initrd}")));
+    Ok(())
+}
+
+#[test]
 fn live_triggers_reload_running_services_after_they_run() -> Result<()> {
     let f = Fixture::new()?;
     f.package(

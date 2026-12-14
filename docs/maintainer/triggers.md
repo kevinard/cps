@@ -158,4 +158,4 @@ package "system/mkinitrd" publisher="canopa" version="1.0.0-0" {
 }
 ```
 
-The handler writes `usr/lib/modules/RELEASE/initrd` for every installed kernel; kernel packages omit `initrd=#true` and do not ship an `initrd` file. Whenever the trigger runs, CPS re-prepares the selected kernel with the generated initramfs and records its digest for `boot activate` verification. Because `output` touches `usr/lib/modules`, transactions running this trigger are staged in a new boot environment automatically.
+The handler writes `usr/lib/modules/RELEASE/initrd` for every installed kernel; kernel packages omit `initrd=#true` and do not ship an `initrd` file. A package that ships a prebuilt initramfs at that path instead conflicts with the trigger, so the two replace each other. Whenever the trigger runs, CPS re-prepares the selected kernel with the generated initramfs and records its digest for `boot activate` verification. Because `output` touches `usr/lib/modules`, transactions running this trigger are staged in a new boot environment automatically.

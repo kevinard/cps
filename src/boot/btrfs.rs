@@ -211,8 +211,8 @@ fn kernel_preparation(
     };
     let kernel = &artifacts.kernel;
     let mut bytes = size(&kernel.image())?;
-    if let Some(initrd) = kernel.initrd() {
-        bytes = bytes.saturating_add(size(&initrd)?);
+    if artifacts.initrd_sha256.is_some() {
+        bytes = bytes.saturating_add(size(&kernel.initrd_path())?);
     } else if artifacts.generated_initrd {
         let estimate = match base_size(&kernel.initrd_path())? {
             Some(size) => size,
@@ -681,6 +681,15 @@ mod tests {
         assert_eq!(
             kernel_preparation(Some(&artifacts(true, false)), &[], base, unused)?,
             40
+        );
+        // So does an initramfs another package ships.
+        let separate = Artifacts {
+            initrd_sha256: Some("b".repeat(64)),
+            ..artifacts(false, false)
+        };
+        assert_eq!(
+            kernel_preparation(Some(&separate), &writes, base, unused)?,
+            300
         );
         // A generated initramfs counts twice: the trigger output and its copy.
         assert_eq!(
