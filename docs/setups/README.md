@@ -11,7 +11,7 @@ Every reboot-requiring update stages into a snapshot and boots as a trial first.
 
 ## Choose your setup
 
-- [Assemble a bootable base root](boot-root.md) — Install and verify a base system into a Btrfs subvolume or staging directory.
+- [Assemble a bootable base root](boot-root.md) — Install and verify a base system into a Btrfs subvolume or staging directory, and add its first login account.
 - [Set up Btrfs boot environments](btrfs.md) — Configure `/etc/cps/image.kdl`, systemd-boot or direct UEFI UKIs, shared `/var`, backups, and pruning.
 - [Build an offline Btrfs disk image](disk-image.md) — Create a bootable GPT disk file for installers or VMs without root or loop devices.
 - [Inspect and roll back boot environments](boot-operations.md) — List, name, compare, activate, roll back, and clean up environments.
