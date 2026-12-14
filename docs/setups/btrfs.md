@@ -59,7 +59,7 @@ listed in `stage-package` always stages into a new snapshot instead of changing
 | --- | --- | --- |
 | `volume`, `environments`, `esp` | Required | Top-level Btrfs mount, root-owned environments subvolume, and writable ESP mount. |
 | `root-partuuid` | None | Boot by GPT partition UUID; omit to boot by Btrfs filesystem UUID with an initramfs. |
-| `options` | Empty | Extra kernel arguments. |
+| `options` | Empty | Extra kernel arguments. Signed UKIs add `lockdown=integrity` unless `options` names a `lockdown=` mode. |
 | `kernel`, `initrd` | `boot/vmlinuz`, none | Manual boot paths (only when not using a manifest-managed kernel). |
 | `uki` / `uefi` | `#false` | Boot signed UKIs via systemd-boot (`uki`) or directly from firmware (`uefi`). |
 | `tries` | `2` (`1` with `uefi`) | Trial boot attempts (1–99; direct UEFI always uses 1). |
@@ -121,6 +121,14 @@ Pass `--uki` to `cps boot activate --known-good` and set `uki=#true` in
 options embedded, signs and verifies it with `sbctl`, writes it to
 `EFI/cps/<id>/uki.efi`, and creates a counted systemd-boot entry. Trials and
 fallbacks must use the same boot type (split vs. UKI).
+
+Upstream Linux leaves kernel lockdown off even under Secure Boot, so CPS
+appends `lockdown=integrity` to every UKI and direct UEFI command line. To opt
+out, name a mode in `options`: `lockdown=none` for hibernation, kernel
+debugging, or unsigned self-built modules, or `lockdown=confidentiality` for a
+stricter mode. Split boots (`uki=#false`) keep the command line you give them.
+Under lockdown, a [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
+can only load a PE-signed `vmlinuz` through `kexec_file_load`.
 
 ### Direct UEFI boot for Btrfs roots
 

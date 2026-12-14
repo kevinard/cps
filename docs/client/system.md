@@ -291,7 +291,8 @@ sudo cps boot handover
 Handover still restarts userspace, interrupting ordinary workloads and dropping
 open TCP connections (cooperating services can preserve supported state such as
 a `memfd` via systemd's FD store). Both kernels need `kho=on` and
-`liveupdate=on`, systemd 261+, and a staged initramfs; after kexec,
+`liveupdate=on`, systemd 261+, a staged initramfs, and, under the
+`lockdown=integrity` that signed UKIs default to, a PE-signed `vmlinuz`; after kexec,
 `cps-handover-bless.service` promotes the root once health checks pass (see
 [cps-boot(1)](../reference/man/cps-boot.1)). When a fix is available as a
 livepatch, use livepatching instead to keep workloads running in place.

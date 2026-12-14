@@ -639,13 +639,23 @@ impl BootFiles {
     }
 }
 
-/// The kernel command line that selects a Btrfs root subvolume.
-fn command_line(root: &BootRoot, record: &BtrfsRecord, options: &str) -> String {
-    format!(
+/// The kernel command line that selects a Btrfs root subvolume. A signed
+/// UKI also gets `lockdown=integrity` unless `options` names its own
+/// `lockdown=` mode: upstream Linux leaves lockdown off under Secure Boot.
+fn command_line(root: &BootRoot, record: &BtrfsRecord, options: &str, signed: bool) -> String {
+    let mut cmdline = format!(
         "root={} rootwait rootfstype=btrfs rootflags=subvolid={} {options}",
         root.argument(),
         record.subvolid
-    )
+    );
+    if signed
+        && !options
+            .split_ascii_whitespace()
+            .any(|arg| arg.starts_with("lockdown="))
+    {
+        cmdline = format!("{} lockdown=integrity", cmdline.trim_end());
+    }
+    cmdline
 }
 
 /// Register the first, known-good environment of an offline disk on a
@@ -671,7 +681,7 @@ pub(super) fn bootstrap_offline(
         policy.is_none(),
         "the EFI partition's loader.conf already selects another boot entry"
     );
-    let cmdline = command_line(root, record, &activation.options);
+    let cmdline = command_line(root, record, &activation.options, false);
     let description = Entry {
         id,
         revision,
@@ -1012,6 +1022,32 @@ mod tests {
             uuid: format!("22222222-2222-4222-8222-{subvolid:012}"),
             subvolid,
             path: format!("@environments/{subvolid}/root"),
+        }
+    }
+
+    #[test]
+    fn signed_ukis_default_to_integrity_lockdown() {
+        let root = BootRoot::Partition("3f93dbde-d29d-4c3f-9a3b-3d165490c830".into());
+        let record = record(256);
+        let base = "root=PARTUUID=3f93dbde-d29d-4c3f-9a3b-3d165490c830 rootwait rootfstype=btrfs rootflags=subvolid=256";
+        assert_eq!(
+            super::command_line(&root, &record, "rw", false),
+            format!("{base} rw")
+        );
+        assert_eq!(
+            super::command_line(&root, &record, "", true),
+            format!("{base} lockdown=integrity")
+        );
+        assert_eq!(
+            super::command_line(&root, &record, "rw", true),
+            format!("{base} rw lockdown=integrity")
+        );
+        // An explicit mode, including none, replaces the default.
+        for mode in ["none", "confidentiality"] {
+            assert_eq!(
+                super::command_line(&root, &record, &format!("lockdown={mode}"), true),
+                format!("{base} lockdown={mode}")
+            );
         }
     }
 
