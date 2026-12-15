@@ -40,6 +40,12 @@
 .B \&resign
 \&Publish the exact current catalog again under the newest trust root
 .TP
+.B \&branch
+\&Start a release track in a new repository from a published catalog
+.TP
+.B \&end\-of\-life
+\&End the repository's track and name the track that replaces it
+.TP
 .B \&widen\-rollout
 \&Widen one profile's rollout on the exact current catalog
 .TP
@@ -534,6 +540,58 @@
 .TP
 .B \&\-\-base <BASE>
 \&Exact current catalog to build on
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo branch"
+\&Start a release track in a new repository from a published catalog
+.PP
+.B \&cps repo branch \-\-repo <REPO> \-\-from <FROM> \-\-catalog <SHA256> \-\-track <TRACK> \-\-key <KEY>
+.PP
+.B Options
+.TP
+.B \&\-\-repo <REPO>
+\&The new repository; it may hold only a publish\-policy.kdl
+.TP
+.B \&\-\-from <FROM>
+\&The repository whose catalog the track starts from
+.TP
+.B \&\-\-catalog <SHA256>
+\&The catalog of \-\-from to start from
+.TP
+.B \&\-\-track <TRACK>
+\&Name of the new track
+.TP
+.B \&\-\-key <KEY>
+\&Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.PP
+\&The new track starts with exactly the packages of the catalog, under the same package IDs. Every later publication to the new repository continues the track.
+.PP
+.B Examples
+.PP
+.B \&cps repo branch \-\-repo /srv/cps/canopa\-2027 \-\-from /srv/cps/canopa \e
+.PP
+.B \&\-\-catalog \(dq$(cat /srv/cps/canopa/current)\(dq \-\-track 2027 \-\-key catalog.der
+.SS "\&cps repo end\-of\-life"
+\&End the repository's track and name the track that replaces it
+.PP
+.B \&cps repo end\-of\-life \-\-repo <REPO> \-\-key <KEY> \-\-base <BASE> \-\-successor <SUCCESSOR>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-key <KEY>
+\&Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+.TP
+.B \&\-\-base <BASE>
+\&Exact current catalog to build on
+.TP
+.B \&\-\-successor <SUCCESSOR>
+\&The track clients should move to
 .TP
 .B \&\-h, \-\-help
 \&Print help

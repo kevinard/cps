@@ -1245,7 +1245,9 @@ publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
                 None,
                 "desktop",
             )?;
-            settings.check_catalog("canopa", &checkpoint)?;
+            let publishers = image.publishers()?;
+            let canopa = publishers.get("canopa").expect("configured publisher");
+            settings.check_catalog(canopa, &checkpoint)?;
         }
         for error in [
             plan(&f.root, Request::Update).unwrap_err(),
@@ -1779,6 +1781,7 @@ fn expired_trust_roots_stop_mirror_sync_and_deferral() -> Result<()> {
         name: "canopa".to_owned(),
         repo: cache.clone(),
         key: fs::read(&f.trust)?,
+        track: Default::default(),
         build_trust: None,
         git: None,
     };

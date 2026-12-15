@@ -17,4 +17,5 @@ reproducible builds, signed release profiles, and replicated HTTPS mirrors.
 - [Define signed release profiles](profiles.md) — Validate whole-image compositions, upgrade paths, ELF links, phased rollouts, and security advisories.
 - [Archive and verify build evidence](rebuilds.md) — Archive recipes and sources, inspect attestations, track reproducibility status, verify independent rebuilds, and enforce builder trust.
 - [Export and serve a mirror](mirrors.md) — Deploy an HTTPS origin, run full replicas and NGINX LAN caches, use external signers, and rotate TUF roots.
+- [Keep release tracks](tracks.md) — Branch a supported release from a published catalog without rebuilding, keep its fixes separate, and end it with a named successor.
 - [Rehearse and promote releases](release-process.md) — Isolate CI, rehearsal runners, and signing hosts, and advance phased rollouts safely.

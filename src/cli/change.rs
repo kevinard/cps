@@ -1304,6 +1304,9 @@ fn check_system_updates(
         for freshness in &report.publisher_freshness {
             println!("{freshness}");
         }
+        for ended in &report.end_of_life {
+            println!("{ended}");
+        }
         if let Some(deferred) = &report.phased_update {
             println!("{deferred}");
         }

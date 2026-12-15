@@ -13,7 +13,7 @@ use crate::{
     image::accounts,
     model::{
         ARCH_VARIANT, Action, Dependency, DependencyTarget, ImagePolicy, MANIFEST_FORMAT, Manifest,
-        NIL_UUID, OptionalDependency, is_uuid, validate_digest, validate_name,
+        NIL_UUID, OptionalDependency, Track, is_uuid, validate_digest, validate_name,
         validate_package_pattern, validate_publisher, validate_variant,
     },
     repo::read_limited,
@@ -861,6 +861,7 @@ pub(crate) struct PublisherConfig {
     pub name: String,
     pub repository: PathBuf,
     pub trust_key: PathBuf,
+    pub track: Track,
     pub build_trust: Option<BuildTrustConfig>,
 }
 
@@ -949,6 +950,7 @@ fn publisher_config(node: &KdlNode, name: String, parent: &Path) -> Result<Publi
         name,
         repository: parent.join(repo),
         trust_key: parent.join(key),
+        track: Track::default(),
         build_trust,
     })
 }
@@ -1212,11 +1214,14 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
         match node.name().value() {
             "schema-version" => {}
             "publisher" => {
-                let name = Fields::read(node, 1, &[], true)?.string_arg(0)?;
+                let fields = Fields::read(node, 1, &["track"], true)?;
+                let name = fields.string_arg(0)?;
                 ensure!(names.insert(name.clone()), "duplicate publisher {name}");
-                config
-                    .publishers
-                    .push(publisher_config(node, name, parent)?);
+                let mut publisher = publisher_config(node, name, parent)?;
+                if let Some(track) = fields.string("track")? {
+                    publisher.track = track.parse()?;
+                }
+                config.publishers.push(publisher);
             }
             "mirror" => {
                 let fields = Fields::read(node, 1, &["root", "metadata", "targets"], false)?;

@@ -392,6 +392,8 @@ count of valid signatures from distinct catalog keys in the newest trust root in
 | Field | Meaning |
 | --- | --- |
 | `format`, `publisher`, `sequence` | `1`, publisher name, and strictly increasing catalog sequence (starting at `1`). |
+| `track` | The [release track](tracks.md); absent for `rolling`. Successors keep it. |
+| `end_of_life` | The track that replaces this one, once the publisher ends it. Successors keep it. |
 | `shards` | Map from two-hex-digit prefix to shard SHA-256 (empty shards omitted). |
 | `file_index` | `true` when every shard carries a signed file index. |
 | `attestations_required`, `toolchains_verified`, `source_archives_required`, `profiles_required` | Protection flags; once set, successors keep them. |

@@ -16,8 +16,9 @@ use crate::{
     attestation::ATTESTATION_LIMIT,
     model::digest_reader,
     repo::{
-        CATALOG_ROOT_LIMIT, MANIFEST_LIMIT, Root, Snapshot, catalog_snapshot, path_present,
-        read_catalog, read_current_catalog, read_limited, read_trust_root, rebuild, source_archive,
+        CATALOG_ROOT_LIMIT, Catalog, MANIFEST_LIMIT, Root, Snapshot, catalog_snapshot,
+        path_present, read_catalog, read_current_catalog, read_limited, read_trust_root, rebuild,
+        source_archive,
     },
 };
 
@@ -436,6 +437,64 @@ fn export_object(root: &Root, output: &Path, object: &Reachable) -> Result<()> {
 }
 
 /// What `verify_objects` checked.
+/// Every object the catalog `hash` reaches, payloads and archived sources
+/// included.
+fn reachable_objects(repo: &Path, catalog: Catalog, hash: &str) -> Result<Vec<Reachable>> {
+    let release = catalog_snapshot(repo, catalog, hash.to_owned())?;
+    let mut blobs = BTreeMap::new();
+    let mut objects = catalog_objects(&release, &mut blobs)?;
+    objects.extend(
+        blobs
+            .iter()
+            .map(|(hash, length)| Reachable::exact("blobs", hash, *length)),
+    );
+    objects.extend(source_objects(repo, &release)?);
+    Ok(objects)
+}
+
+/// Open one object and check its size and digest.
+fn check_object(root: &Root, object: &Reachable) -> Result<()> {
+    let name = object.name();
+    let file = root
+        .file(&name)
+        .with_context(|| format!("missing object {name}"))?;
+    let size = file.metadata()?.len();
+    ensure!(
+        size <= object.limit
+            && object.length.is_none_or(|length| size == length)
+            && digest_reader(&mut file.take(object.limit))? == object.hash,
+        "corrupt object {name}"
+    );
+    Ok(())
+}
+
+/// Copy every object the catalog `hash` of `source` reaches into `repo`,
+/// checking each one, as the start of a new track. Objects are hard links
+/// where both repositories share a file system: they are immutable.
+pub(crate) fn copy_catalog_objects(
+    source: &Path,
+    repo: &Path,
+    catalog: Catalog,
+    hash: &str,
+) -> Result<usize> {
+    let objects = reachable_objects(source, catalog, hash)?;
+    let root = Root::open(source)?;
+    for object in &objects {
+        check_object(&root, object)?;
+        let name = object.name();
+        let destination = repo.join(&name);
+        if path_present(&destination)? {
+            continue;
+        }
+        std::fs::create_dir_all(repo.join(object.kind))?;
+        if std::fs::hard_link(source.join(&name), &destination).is_err() {
+            std::fs::copy(source.join(&name), &destination)
+                .with_context(|| format!("copying object {name}"))?;
+        }
+    }
+    Ok(objects.len())
+}
+
 #[derive(Debug)]
 pub(crate) struct ObjectCheck {
     pub(crate) catalog: String,
@@ -462,28 +521,10 @@ pub(crate) fn verify_objects(
             .with_context(|| format!("checking the archived rebuild inputs of {id}"))?;
     }
     let rebuild_inputs = catalog.build_inputs.len();
-    let release = catalog_snapshot(repo, catalog, hash.clone())?;
-    let mut blobs = BTreeMap::new();
-    let mut objects = catalog_objects(&release, &mut blobs)?;
-    objects.extend(
-        blobs
-            .iter()
-            .map(|(hash, length)| Reachable::exact("blobs", hash, *length)),
-    );
-    objects.extend(source_objects(repo, &release)?);
+    let objects = reachable_objects(repo, catalog, &hash)?;
     let root = Root::open(repo)?;
     for object in &objects {
-        let name = object.name();
-        let file = root
-            .file(&name)
-            .with_context(|| format!("missing object {name}"))?;
-        let size = file.metadata()?.len();
-        ensure!(
-            size <= object.limit
-                && object.length.is_none_or(|length| size == length)
-                && digest_reader(&mut file.take(object.limit))? == object.hash,
-            "corrupt object {name}"
-        );
+        check_object(&root, object)?;
     }
     Ok(ObjectCheck {
         catalog: hash,

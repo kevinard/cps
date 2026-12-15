@@ -1,11 +1,12 @@
 use super::{Canceled, args::parse_repository, output::confirm};
 use super::{Exit, args::Image, args::Target, output::print_json};
-use crate::image::publishers::PublisherTarget;
+use crate::image::publishers::{MirrorSource, PublisherTarget, TrackSwitch};
+use crate::model::Track;
 use crate::system::{self, System};
 use crate::{
     add_publisher_from_url, add_publisher_with_build_trust, audit_publisher_builds,
     list_publishers, prefer_publisher, release, remove_publisher, set_publisher_build_trust,
-    set_publisher_repositories,
+    set_publisher_repositories, set_publisher_track, set_publisher_track_from_url,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
@@ -47,6 +48,9 @@ pub(super) enum PublisherCommand {
         /// Require builder signatures from this KDL policy
         #[arg(long)]
         build_trust: Option<PathBuf>,
+        /// The release track to follow
+        #[arg(long, default_value = "rolling")]
+        track: Track,
         /// With an HTTPS mirror URL: require exactly these root key SHA-256
         /// fingerprints instead of asking (repeat for each root key)
         #[arg(long, value_name = "SHA256", conflicts_with_all = ["repo", "url"])]
@@ -61,6 +65,35 @@ pub(super) enum PublisherCommand {
         target: Target,
         #[arg(long, required = true, value_name = "PUBLISHER=PATH", value_parser = parse_repository)]
         repo: Vec<(String, PathBuf)>,
+    },
+    /// Follow another release track of a publisher
+    #[command(after_help = SET_TRACK_EXAMPLES)]
+    SetTrack {
+        #[command(flatten)]
+        target: Target,
+        /// A local repository or synchronized mirror cache of the track
+        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
+        repo: Option<PathBuf>,
+        /// Base URL of the track's TUF mirror
+        #[arg(long, requires = "tuf_root")]
+        url: Option<String>,
+        /// Trusted TUF root metadata for --url
+        #[arg(long, requires = "url")]
+        tuf_root: Option<PathBuf>,
+        /// Cache directory for --url (default: the publisher's cache with the track appended)
+        #[arg(long, requires = "url")]
+        cache: Option<PathBuf>,
+        /// Switch even when the track offers older versions of installed packages
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Report the downgrades without changing the image
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the downgrades as JSON
+        #[arg(long)]
+        json: bool,
+        name: String,
+        track: Track,
     },
     /// Show and rank the mirrors each publisher is fetched from
     Mirror {
@@ -124,6 +157,15 @@ pub(super) enum MirrorCommand {
     },
 }
 
+const SET_TRACK_EXAMPLES: &str = "Examples:
+  sudo cps publisher set-track --dry-run --url https://packages.example.org/canopa-2029/ \\
+      --tuf-root /etc/cps/keys/canopa-2029-root.json canopa 2029
+  cps publisher set-track --root image --repo /srv/cps/canopa canopa rolling
+
+The next upgrade moves installed packages to the new track. A track that offers
+an older version of an installed package usually lacks its fix, so set-track
+lists those packages and stops unless --allow-downgrade is given.";
+
 const MIRROR_LIST_EXAMPLES: &str = "Examples:
   sudo cps publisher mirror list
   sudo cps publisher mirror list canopa --json
@@ -147,12 +189,13 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                 print_json(&publishers)?;
             } else {
                 let mut out = io::stdout().lock();
-                writeln!(out, "PUBLISHER\tREPOSITORY")?;
+                writeln!(out, "PUBLISHER\tTRACK\tREPOSITORY")?;
                 for publisher in publishers {
                     writeln!(
                         out,
-                        "{}\t{}",
+                        "{}\t{}\t{}",
                         publisher.name,
+                        publisher.track,
                         publisher.repository.display()
                     )?;
                 }
@@ -166,6 +209,7 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
             cache,
             trust_root,
             build_trust,
+            track,
             expect_root_key,
             name,
         } => {
@@ -220,10 +264,13 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                     (Some(root), Some(cache)) => add_publisher_from_url(
                         root,
                         &name,
-                        &url,
-                        &tuf_root,
+                        &MirrorSource {
+                            url: &url,
+                            tuf_root: &tuf_root,
+                            cache: &cache,
+                        },
                         &trust_root,
-                        &cache,
+                        &track,
                         build_trust.as_deref(),
                     )?,
                     (Some(_), None) => bail!("use --cache with an offline image"),
@@ -237,10 +284,13 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                         add_publisher_from_url(
                             &system.running(&held),
                             &name,
-                            &url,
-                            &tuf_root,
+                            &MirrorSource {
+                                url: &url,
+                                tuf_root: &tuf_root,
+                                cache: &cache,
+                            },
                             &trust_root,
-                            &cache,
+                            &track,
                             build_trust.as_deref(),
                         )?
                     }
@@ -254,6 +304,7 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                         &name,
                         &repo,
                         &trust_root,
+                        &track,
                         build_trust.as_deref(),
                     )
                 })?;
@@ -261,6 +312,76 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
         }
         PublisherCommand::SetRepository { target, repo } => {
             edit_publishers(&target, |image| set_publisher_repositories(image, &repo))?;
+        }
+        PublisherCommand::SetTrack {
+            target,
+            repo,
+            url,
+            tuf_root,
+            cache,
+            allow_downgrade,
+            dry_run,
+            json,
+            name,
+            track,
+        } => {
+            let downgrades = match (repo, url) {
+                (Some(repo), _) => {
+                    let switch = TrackSwitch {
+                        name: &name,
+                        track: &track,
+                        repo: &repo,
+                        allow_downgrade,
+                        dry_run,
+                    };
+                    edit_publishers(&target, |image| set_publisher_track(image, &switch))?
+                }
+                (None, Some(url)) => {
+                    let tuf_root = tuf_root.context("missing trusted TUF root")?;
+                    let switch = |image: &dyn PublisherTarget, cache: &Path| {
+                        let switch = TrackSwitch {
+                            name: &name,
+                            track: &track,
+                            repo: cache,
+                            allow_downgrade,
+                            dry_run,
+                        };
+                        set_publisher_track_from_url(image, &switch, &url, &tuf_root)
+                    };
+                    let (cache, downgrades) = match (&target.root, cache) {
+                        (Some(root), Some(cache)) => switch(root, &cache)?,
+                        (Some(_), None) => bail!("use --cache with an offline image"),
+                        (None, cache) => {
+                            let system = System::load(&target.config)?;
+                            let held = system.lock()?;
+                            let cache = match cache {
+                                Some(cache) => cache,
+                                None => system.publisher_cache(&format!("{name}-{track}"))?,
+                            };
+                            switch(&system.running(&held), &cache)?
+                        }
+                    };
+                    if !dry_run {
+                        eprintln!("Synchronized track {track} into {}", cache.display());
+                    }
+                    downgrades
+                }
+                (None, None) => bail!("use --repo or --url"),
+            };
+            if json {
+                print_json(&downgrades)?;
+            } else {
+                let mut out = io::stdout().lock();
+                for downgrade in &downgrades {
+                    writeln!(out, "Downgrade {downgrade}")?;
+                }
+                if !dry_run {
+                    writeln!(
+                        out,
+                        "{name} now follows track {track}; run cps upgrade to move installed packages"
+                    )?;
+                }
+            }
         }
         PublisherCommand::Mirror { command } => {
             let (report, json) = match command {
@@ -342,10 +463,10 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
 
 /// Run a publisher edit on the offline image `--root` names, or on the
 /// running system with its environments lock held.
-fn edit_publishers(
+fn edit_publishers<T>(
     target: &Target,
-    edit: impl FnOnce(&dyn PublisherTarget) -> Result<()>,
-) -> Result<()> {
+    edit: impl FnOnce(&dyn PublisherTarget) -> Result<T>,
+) -> Result<T> {
     match &target.root {
         Some(root) => edit(root),
         None => {

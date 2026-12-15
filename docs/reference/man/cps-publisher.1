@@ -16,6 +16,9 @@
 .B \&set\-repository
 \&Replace one or more local repository paths as a single change
 .TP
+.B \&set\-track
+\&Follow another release track of a publisher
+.TP
 .B \&mirror
 \&Show and rank the mirrors each publisher is fetched from
 .TP
@@ -89,6 +92,9 @@
 .B \&\-\-build\-trust <BUILD_TRUST>
 \&Require builder signatures from this KDL policy
 .TP
+.B \&\-\-track <TRACK>
+\&The release track to follow [default: rolling]
+.TP
 .B \&\-\-expect\-root\-key <SHA256>
 \&With an HTTPS mirror URL: require exactly these root key SHA\-256 fingerprints instead of asking (repeat for each root key)
 .TP
@@ -111,6 +117,58 @@
 .TP
 .B \&\-h, \-\-help
 \&Print help
+.SS "\&cps publisher set\-track"
+\&Follow another release track of a publisher
+.PP
+.B \&cps publisher set\-track [OPTIONS] <NAME> <TRACK>
+.PP
+.B Arguments
+.PP
+.B \&<NAME>
+.PP
+.B \&<TRACK>
+.PP
+.B Options
+.TP
+.B \&\-\-root <IMAGE>
+\&Operate on this offline image instead of the running system
+.TP
+.B \&\-\-config <CONFIG>
+\&Distribution configuration of the running system [default: /etc/cps/image.kdl]
+.TP
+.B \&\-\-repo <REPO>
+\&A local repository or synchronized mirror cache of the track
+.TP
+.B \&\-\-url <URL>
+\&Base URL of the track's TUF mirror
+.TP
+.B \&\-\-tuf\-root <TUF_ROOT>
+\&Trusted TUF root metadata for \-\-url
+.TP
+.B \&\-\-cache <CACHE>
+\&Cache directory for \-\-url (default: the publisher's cache with the track appended)
+.TP
+.B \&\-\-allow\-downgrade
+\&Switch even when the track offers older versions of installed packages
+.TP
+.B \&\-\-dry\-run
+\&Report the downgrades without changing the image
+.TP
+.B \&\-\-json
+\&Print the downgrades as JSON
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.PP
+\&The next upgrade moves installed packages to the new track. A track that offers an older version of an installed package usually lacks its fix, so set\-track lists those packages and stops unless \-\-allow\-downgrade is given.
+.PP
+.B Examples
+.PP
+.B \&sudo cps publisher set\-track \-\-dry\-run \-\-url https://packages.example.org/canopa\-2029/ \e
+.PP
+.B \&\-\-tuf\-root /etc/cps/keys/canopa\-2029\-root.json canopa 2029
+.PP
+.B \&cps publisher set\-track \-\-root image \-\-repo /srv/cps/canopa canopa rolling
 .SS "\&cps publisher mirror"
 \&Show and rank the mirrors each publisher is fetched from
 .PP

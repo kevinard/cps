@@ -86,6 +86,7 @@ transport.
 - [Build attestations and independent rebuilds](publisher/rebuilds.md) — Archive build inputs, verify worker-signed attestations, track reproducibility asynchronously, and enforce client build trust.
 - [TUF mirrors, deltas, replicas, and LAN caches](publisher/mirrors.md) — Serve signed HTTPS origins with payload deltas, full replicas, and NGINX read-through caches.
 - [Multi-publisher priority and mirror ranking](client/publishers.md) — Order multiple publishers, rank mirrors by latency, sync index-only caches, and handle mirror outages gracefully.
+- [Release tracks](publisher/tracks.md) — Keep supported releases beside a rolling track under one publisher, branched without rebuilds and switched with an explicit step.
 - [Release validation and rehearsal](publisher/release-process.md) — Validate full-image compositions, upgrade paths, and ELF linkage before promoting a release.
 
 ## Scripting, reference, and testing

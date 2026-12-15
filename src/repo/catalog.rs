@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     attestation::ATTESTATION_LIMIT,
-    model::{Dependency, PackageSpec, Version, VersionConstraint, digest, validate_digest},
+    model::{Dependency, PackageSpec, Track, Version, VersionConstraint, digest, validate_digest},
 };
 
 pub(crate) fn read_catalog(
@@ -67,6 +67,17 @@ pub(crate) fn current_trust_root(
     let hash = read_current(repo)?;
     let catalog = read_root(repo, &hash, publisher, key, Freshness::Pinned)?;
     Ok(catalog.trust.verify(publisher)?.current().clone())
+}
+
+/// The track that replaces the track of the repository's current catalog,
+/// once the publisher ends it. The trust root may have expired.
+pub(crate) fn current_end_of_life(
+    repo: &Path,
+    publisher: &str,
+    key: &[u8],
+) -> Result<Option<Track>> {
+    let hash = read_current(repo)?;
+    Ok(read_root(repo, &hash, publisher, key, Freshness::Pinned)?.end_of_life)
 }
 
 pub(super) fn read_catalog_with_freshness(
@@ -220,6 +231,8 @@ fn decode_root(
     opened.verify(&verified, hash)?;
     let catalog = Catalog {
         publisher: root.publisher,
+        track: root.track,
+        end_of_life: root.end_of_life,
         entries: BTreeMap::new(),
         file_index: root.file_index,
         attestations: BTreeMap::new(),
@@ -590,15 +603,12 @@ pub(crate) fn catalog_index(
 ) -> Result<CatalogIndex> {
     let (catalog, hash) = read_selected_catalog(repo, publisher, key, pin)?;
     let file_index = catalog.file_index.then(|| catalog.file_indexes());
+    let checkpoint = catalog.checkpoint(hash);
     Ok(CatalogIndex {
         entries: catalog.entries,
         obsoletions: catalog.obsoletions,
         file_index,
-        checkpoint: CatalogCheckpoint {
-            catalog: hash,
-            sequence: catalog.sequence,
-            trust: catalog.trust,
-        },
+        checkpoint,
     })
 }
 
@@ -623,14 +633,7 @@ pub(crate) fn release_profile(
 ) -> Result<(CatalogCheckpoint, ReleaseProfile)> {
     let (mut catalog, hash) = read_pinned_or_current(repo, publisher, key, pin)?;
     let profile = take_profile(&mut catalog, &hash, name)?;
-    Ok((
-        CatalogCheckpoint {
-            catalog: hash,
-            sequence: catalog.sequence,
-            trust: catalog.trust,
-        },
-        profile,
-    ))
+    Ok((catalog.checkpoint(hash), profile))
 }
 
 /// Verify a self-contained catalog archive from [`catalog_bytes`].
