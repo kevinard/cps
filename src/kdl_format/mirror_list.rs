@@ -229,7 +229,10 @@ auth {
             "auth { }",
         ] {
             let text = format!("schema-version 1 kind=\"mirror-list\"\n{bad}\n");
-            assert!(parse_mirror_list(&text, MirrorListKind::Local).is_err(), "{bad}");
+            assert!(
+                parse_mirror_list(&text, MirrorListKind::Local).is_err(),
+                "{bad}"
+            );
         }
         assert!(
             parse_mirror_list(

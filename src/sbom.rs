@@ -98,15 +98,12 @@ pub(crate) fn export_image_sbom(
         properties.push(("cps:release-profile".to_owned(), profile.to_owned()));
     }
     let subject = SbomSubject {
-        name: state
-            .publishers
-            .release_profile()
-            .map_or_else(|| format!("cps-image-{}", state.settings.id), ToOwned::to_owned),
-        version: Some(state.settings.revision.to_string()),
-        description: format!(
-            "CPS image {} ({})",
-            state.settings.id, state.settings.arch
+        name: state.publishers.release_profile().map_or_else(
+            || format!("cps-image-{}", state.settings.id),
+            ToOwned::to_owned,
         ),
+        version: Some(state.settings.revision.to_string()),
+        description: format!("CPS image {} ({})", state.settings.id, state.settings.arch),
         properties,
     };
     render_sbom(&subject, components, format)
@@ -343,7 +340,12 @@ fn render_sbom(
     let timestamp = deterministic_timestamp()?;
     let fingerprint = content_fingerprint(subject, &components);
     match format {
-        SbomFormat::CycloneDx => Ok(render_cyclonedx(subject, &components, &timestamp, &fingerprint)),
+        SbomFormat::CycloneDx => Ok(render_cyclonedx(
+            subject,
+            &components,
+            &timestamp,
+            &fingerprint,
+        )),
         SbomFormat::Spdx => Ok(render_spdx(subject, &components, &timestamp, &fingerprint)),
     }
 }
@@ -431,10 +433,7 @@ fn render_cyclonedx(
                 obj.insert("description".to_owned(), json!(summary));
             }
             if let Some(license) = &comp.license {
-                obj.insert(
-                    "licenses".to_owned(),
-                    json!([{ "expression": license }]),
-                );
+                obj.insert("licenses".to_owned(), json!([{ "expression": license }]));
             }
             obj.insert(
                 "hashes".to_owned(),
@@ -683,12 +682,26 @@ mod tests {
         assert_eq!(lock_cdx["components"].as_array().unwrap().len(), 2);
 
         // Repo export works directly against the verified repository.
-        let repo_cdx =
-            export_repo_sbom(&f.repo, "canopa", &f.trust, None, None, SbomFormat::CycloneDx, true)?;
+        let repo_cdx = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            SbomFormat::CycloneDx,
+            true,
+        )?;
         assert_eq!(repo_cdx["components"].as_array().unwrap().len(), 2);
         // Serial number is deterministic across runs with the same content.
-        let repo_cdx_2 =
-            export_repo_sbom(&f.repo, "canopa", &f.trust, None, None, SbomFormat::CycloneDx, true)?;
+        let repo_cdx_2 = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            SbomFormat::CycloneDx,
+            true,
+        )?;
         assert_eq!(repo_cdx["serialNumber"], repo_cdx_2["serialNumber"]);
         Ok(())
     }

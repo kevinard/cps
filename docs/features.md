@@ -63,6 +63,7 @@ across machines.
 - [Mediated symlinks](client/configuration.md#choose-the-provider-of-a-mediated-link) — Pick which installed provider supplies a shared path such as `/usr/bin/editor`.
 - [Signed release profiles and phased rollouts](client/profiles.md) — Follow a pre-tested distribution base with gradual rollouts and advisories while keeping local packages.
 - [Image locks and air-gapped bundles](client/profiles.md#provisioning-the-same-composition-on-another-machine) — Lock an exact image composition and export self-contained verified bundles for offline installs.
+- [SBOM and CSAF VEX export](client/images.md#export-an-sbom) — Export deterministic CycloneDX 1.6 or SPDX 2.3 SBOMs from images, locks, or catalogs, and CSAF 2.0 VEX advisories from signed release profiles.
 
 ## Packaging and reproducible builds
 

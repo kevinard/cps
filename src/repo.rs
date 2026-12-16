@@ -275,9 +275,7 @@ pub(crate) fn validate_advisory_id(id: &str) -> Result<()> {
 
 pub(crate) fn validate_advisory_cvss(cvss: &str) -> Result<()> {
     ensure!(
-        !cvss.is_empty()
-            && cvss.len() <= 128
-            && cvss.bytes().all(|c| (0x21..=0x7e).contains(&c)),
+        !cvss.is_empty() && cvss.len() <= 128 && cvss.bytes().all(|c| (0x21..=0x7e).contains(&c)),
         "invalid advisory CVSS value {cvss:?}"
     );
     Ok(())
@@ -527,7 +525,6 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn track(&self) -> &Track {
         &self.track
     }
@@ -595,7 +592,6 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }

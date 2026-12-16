@@ -65,7 +65,10 @@ impl fmt::Debug for MirrorAuth {
         f.debug_struct("MirrorAuth")
             .field("ca_cert", &self.ca_cert)
             .field("client_cert", &self.client_cert)
-            .field("client_key", &self.client_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "client_key",
+                &self.client_key.as_ref().map(|_| "<redacted>"),
+            )
             .field(
                 "bearer_token_file",
                 &self.bearer_token_file.as_ref().map(|_| "<redacted>"),
@@ -136,8 +139,12 @@ pub(crate) fn https_client_with_auth(auth: Option<&MirrorAuth>) -> Result<Client
         }
     }
     if let (Some(cert_path), Some(key_path)) = (&auth.client_cert, &auth.client_key) {
-        let mut combined =
-            read_bounded_file(cert_path, CLIENT_CERT_LIMIT, false, "mirror client certificate")?;
+        let mut combined = read_bounded_file(
+            cert_path,
+            CLIENT_CERT_LIMIT,
+            false,
+            "mirror client certificate",
+        )?;
         if !combined.ends_with(b"\n") {
             combined.push(b'\n');
         }
@@ -159,8 +166,9 @@ pub(crate) fn https_client_with_auth(auth: Option<&MirrorAuth>) -> Result<Client
             true,
             "mirror bearer token file",
         )?;
-        let token = String::from_utf8(raw)
-            .with_context(|| format!("mirror bearer token {} is not UTF-8", token_path.display()))?;
+        let token = String::from_utf8(raw).with_context(|| {
+            format!("mirror bearer token {} is not UTF-8", token_path.display())
+        })?;
         let token = token.trim_end_matches(['\r', '\n']);
         ensure!(
             !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b)),
@@ -197,7 +205,8 @@ fn read_bounded_file(path: &Path, limit: u64, private: bool, label: &str) -> Res
         "{label} {} exceeds {limit} bytes",
         path.display()
     );
-    let mut file = File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    let mut file =
+        File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.by_ref()
         .take(limit + 1)

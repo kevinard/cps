@@ -235,11 +235,8 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                 let trusted_root = tuf_root
                     .as_deref()
                     .unwrap_or(Path::new("/etc/cps/tuf-root.json"));
-                let bootstrap = release::PublisherBootstrap::fetch_with_auth(
-                    &name,
-                    trusted_root,
-                    auth.as_ref(),
-                )?;
+                let bootstrap =
+                    release::PublisherBootstrap::fetch(&name, trusted_root, auth.as_ref())?;
                 eprintln!("Publisher trust root verified by TUF.");
                 eprintln!("Mirror: {}", bootstrap.url);
                 eprintln!("TUF root SHA-256: {}", bootstrap.tuf_root_fingerprint());

@@ -29,13 +29,9 @@ pub(crate) struct PublisherBootstrap {
 }
 
 impl PublisherBootstrap {
-    /// Discover the publisher and its trust root using a locally trusted TUF root.
-    pub(crate) fn fetch(base: &str, trusted_root: &Path) -> Result<Self> {
-        Self::fetch_with_auth(base, trusted_root, None)
-    }
-
-    /// Discover the publisher and its trust root using optional HTTPS mirror auth.
-    pub(crate) fn fetch_with_auth(
+    /// Discover the publisher and its trust root using a locally trusted TUF
+    /// root and optional HTTPS mirror authentication.
+    pub(crate) fn fetch(
         base: &str,
         trusted_root: &Path,
         auth: Option<&MirrorAuth>,

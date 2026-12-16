@@ -36,7 +36,11 @@ pub(crate) struct Build {
     #[arg(long, required_unless_present = "signer", conflicts_with = "signer")]
     signing_key: Option<String>,
     /// External module signer program that reads the unsigned .ko on stdin and writes a raw PKCS#7 signature to stdout
-    #[arg(long, required_unless_present = "signing_key", conflicts_with = "signing_key")]
+    #[arg(
+        long,
+        required_unless_present = "signing_key",
+        conflicts_with = "signing_key"
+    )]
     signer: Option<PathBuf>,
     /// Certificate corresponding to the module signing key
     #[arg(long)]
@@ -116,11 +120,8 @@ impl Build {
         let tree_lock = File::open(&tree)?;
         flock(&tree_lock, FlockOperation::NonBlockingLockExclusive)
             .context("locking the kernel tree for the livepatch build")?;
-        let signer = ModuleSigner::resolve(
-            self.signing_key.as_deref(),
-            self.signer.as_deref(),
-            &tree,
-        )?;
+        let signer =
+            ModuleSigner::resolve(self.signing_key.as_deref(), self.signer.as_deref(), &tree)?;
         let cert = self
             .signing_cert
             .canonicalize()
@@ -287,9 +288,7 @@ fn run_external_signer(program: &Path, cert: &Path, module: &Path) -> Result<Vec
         .take((EXTERNAL_SIG_LIMIT + 1) as u64)
         .read_to_end(&mut signature)
         .context("reading signature from external module signer")?;
-    let status = child
-        .wait()
-        .context("waiting for external module signer")?;
+    let status = child.wait().context("waiting for external module signer")?;
     let write_result = writer
         .join()
         .map_err(|_| anyhow::anyhow!("external module signer stdin writer panicked"))?;

@@ -24,6 +24,7 @@ The transaction and recovery model below applies equally to
 - [Replace a directory with a file or symlink](#replace-a-directory-with-a-file-or-symlink)
 - [Inspect transaction history](#inspect-transaction-history)
 - [Verify an image and locate its state](#verify-an-image-and-locate-its-state)
+- [Export an SBOM](#export-an-sbom)
 - [Who may use an image](#who-may-use-an-image)
 - [Reconcile or remove packages](#reconcile-or-remove-packages)
 - [Repair files or restore vendor defaults](#repair-files-or-restore-vendor-defaults)

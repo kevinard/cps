@@ -124,12 +124,17 @@ fn build_csaf_document(
     // Ensure companion-publisher packages referenced by advisories also have product entries.
     for advisory in &profile.advisories {
         let key = (advisory.publisher.as_str(), advisory.package.as_str());
-        if !product_ids.contains_key(&key) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = product_ids.entry(key) {
             let version = advisory
                 .fixed
                 .as_ref()
                 .map(ToString::to_string)
-                .or_else(|| profile.roots.get(&advisory.package).map(ToString::to_string))
+                .or_else(|| {
+                    profile
+                        .roots
+                        .get(&advisory.package)
+                        .map(ToString::to_string)
+                })
                 .unwrap_or_else(|| "unknown".to_owned());
             let pid = format!("cps:{}:{}@{version}", advisory.publisher, advisory.package);
             let purl = package_purl(
@@ -138,7 +143,7 @@ fn build_csaf_document(
                 &version,
                 Some(profile.architecture.as_str()),
             );
-            product_ids.insert(key, pid.clone());
+            entry.insert(pid.clone());
             full_product_names.push(json!({
                 "name": format!("cps://{}/{}@{version}", advisory.publisher, advisory.package),
                 "product_id": pid,
@@ -164,13 +169,8 @@ fn build_csaf_document(
         vulnerabilities.push(csaf_vulnerability(advisory, &pid, generated_at));
     }
 
-    let tracking_id = format!(
-        "cps-{publisher}-{track}-{profile_name}-{sequence}"
-    );
-    ensure!(
-        !tracking_id.is_empty(),
-        "empty CSAF tracking identifier"
-    );
+    let tracking_id = format!("cps-{publisher}-{track}-{profile_name}-{sequence}");
+    ensure!(!tracking_id.is_empty(), "empty CSAF tracking identifier");
 
     Ok(json!({
         "document": {
@@ -300,14 +300,14 @@ fn csaf_vulnerability(advisory: &ReleaseAdvisory, product_id: &str, fallback_dat
                 );
             } else {
                 // Non-CVSSv3 vector or numeric score: record in a threat note below.
-                score.insert(
-                    "cvss_raw".to_owned(),
-                    Value::String(cvss.clone()),
-                );
+                score.insert("cvss_raw".to_owned(), Value::String(cvss.clone()));
             }
         }
         if score.contains_key("cvss_v3") {
-            obj.insert("scores".to_owned(), Value::Array(vec![Value::Object(score)]));
+            obj.insert(
+                "scores".to_owned(),
+                Value::Array(vec![Value::Object(score)]),
+            );
         } else if let Some(sev) = advisory.severity {
             obj.insert(
                 "threats".to_owned(),
@@ -400,7 +400,10 @@ mod tests {
                     fixed: Some("2.0.0-0".parse()?),
                     summary: "Heap overflow fix".to_owned(),
                     action: Some("Restart services".to_owned()),
-                    cves: vec!["CVE-2026-11111".to_owned(), "GHSA-aaaa-bbbb-cccc".to_owned()],
+                    cves: vec![
+                        "CVE-2026-11111".to_owned(),
+                        "GHSA-aaaa-bbbb-cccc".to_owned(),
+                    ],
                     severity: Some(AdvisorySeverity::High),
                     cvss: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".to_owned()),
                     justification: None,

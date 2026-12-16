@@ -19,6 +19,9 @@
 .B \&lock
 \&Print a portable lock for an image's committed package composition
 .TP
+.B \&sbom
+\&Export an SBOM (CycloneDX or SPDX JSON) for an installed image or image lock
+.TP
 .B \&disk
 \&Write an inactive root and its known\-good boot entry to a new copy of a GPT disk
 .TP
@@ -121,6 +124,30 @@
 .TP
 .B \&\-h, \-\-help
 \&Print help
+.SS "\&cps image sbom"
+\&Export an SBOM (CycloneDX or SPDX JSON) for an installed image or image lock
+.PP
+.B \&cps image sbom [OPTIONS]
+.PP
+.B Options
+.TP
+.B \&\-\-root <ROOT>
+\&Installed image root directory (conflicts with \-\-lock)
+.TP
+.B \&\-\-lock <LOCK>
+\&Portable image lock JSON file (conflicts with \-\-root)
+.TP
+.B \&\-\-format <FORMAT>
+\&Output SBOM format Possible values: \- cyclonedx: CycloneDX 1.6 JSON \- spdx:      SPDX 2.3 JSON [default: cyclonedx]
+.TP
+.B \&\-\-include\-provenance
+\&Include archived build attestation and catalog digests when available
+.TP
+.B \&\-o, \-\-output <OUTPUT>
+\&Write the JSON document to this file instead of stdout
+.TP
+.B \&\-h, \-\-help
+\&Print help (see a summary with '\-h')
 .SS "\&cps image disk"
 \&Write an inactive root and its known\-good boot entry to a new copy of a GPT disk
 .PP
@@ -129,7 +156,7 @@
 .B Options
 .TP
 .B \&\-\-btrfs\-volume <BTRFS_VOLUME>
-\&Directory that becomes the Btrfs top level. It holds only the root, environments, and /var directories
+\&Directory that becomes the Btrfs top level. It holds only the declared root, environments, /var, and \-\-subvol directories
 .TP
 .B \&\-\-root <ROOT>
 \&Inactive CPS root in the volume directory, written as the root subvolume
@@ -139,6 +166,9 @@
 .TP
 .B \&\-\-var <VAR>
 \&Empty directory in the volume directory, written as the shared /var subvolume that the root's /etc/fstab mounts
+.TP
+.B \&\-\-subvol <DIR:MOUNTPOINT>
+\&Additional empty top\-level subvolume and mount point as DIR:MOUNTPOINT (for example volume/@var\-log:/var/log)
 .TP
 .B \&\-\-disk <DISK>
 \&GPT disk with a systemd\-boot ESP and the target Linux filesystem partition

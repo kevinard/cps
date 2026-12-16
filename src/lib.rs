@@ -51,7 +51,6 @@ pub(crate) use build::{
     fetch_toolchain, prepare_git_snapshot_ref,
 };
 pub(crate) use csaf::export_profile_csaf;
-pub(crate) use sbom::{SbomFormat, export_image_sbom, export_lock_sbom, export_repo_sbom};
 pub(crate) use debug::restore_debug;
 pub(crate) use generate::{
     check_manifest_dependencies, generate_manifest_for_architecture, generated_dependencies,
@@ -83,6 +82,7 @@ pub(crate) use repo::{
     record_reproducible_rebuild, release, repository_publisher, resign_catalog, rotate_trust,
     show_trust, sign_trust, verify_rebuild, widen_rollout, withdraw_package,
 };
+pub(crate) use sbom::{SbomFormat, export_image_sbom, export_lock_sbom, export_repo_sbom};
 pub(crate) use verify::{
     verify, verify_elf_runtime, verify_pristine, verify_quick, verify_selected,
 };

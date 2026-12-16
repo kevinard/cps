@@ -73,14 +73,8 @@ fn normalize_mountpoint(raw: &str) -> Result<String> {
         "subvolume mount point {raw:?} must not contain whitespace or control characters"
     );
     let trimmed = raw.trim_end_matches('/');
-    ensure!(
-        !trimmed.is_empty(),
-        "use --root for / instead of --subvol"
-    );
-    ensure!(
-        trimmed != "/var",
-        "use --var for /var instead of --subvol"
-    );
+    ensure!(!trimmed.is_empty(), "use --root for / instead of --subvol");
+    ensure!(trimmed != "/var", "use --var for /var instead of --subvol");
     for segment in trimmed.split('/').skip(1) {
         ensure!(
             !segment.is_empty() && segment != "." && segment != "..",
@@ -168,15 +162,22 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
     names.sort();
     ensure!(
         names == expected,
-        "the volume directory must contain only the declared root, environments, /var, and --subvol directories"
+        if extras.is_empty() {
+            "the volume directory must contain only the root, environments, and /var directories"
+        } else {
+            "the volume directory must contain only the root, environments, /var, and --subvol directories"
+        }
     );
     for (name, option) in [
         (Some(environments.as_str()), "environments"),
         (var.as_deref(), "/var"),
     ]
     .into_iter()
-    .chain(extras.iter().map(|(name, mount)| (Some(name.as_str()), *mount)))
-    {
+    .chain(
+        extras
+            .iter()
+            .map(|(name, mount)| (Some(name.as_str()), *mount)),
+    ) {
         let Some(name) = name else { continue };
         let path = volume.join(name);
         ensure!(
@@ -216,10 +217,13 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
     let id = entry_id(&image_id, revision);
     let files = BootFiles::open(&image, &state, &activation)?;
     if var.is_some() || !extras.is_empty() {
-        image
-            .root
-            .regular_entry("etc/fstab")?
-            .context("the root has no /etc/fstab to mount the declared shared subvolumes")?;
+        image.root.regular_entry("etc/fstab")?.with_context(|| {
+            if extras.is_empty() {
+                "the root has no /etc/fstab to mount the shared /var subvolume"
+            } else {
+                "the root has no /etc/fstab to mount the shared subvolumes"
+            }
+        })?;
         let fstab = String::from_utf8_lossy(&image.root.read_file("etc/fstab")?).into_owned();
         for (name, mountpoint) in var
             .as_deref()
