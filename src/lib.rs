@@ -62,7 +62,7 @@ pub(crate) use image::lock::{
 pub(crate) use image::publishers::{
     add_publisher_from_url, add_publisher_with_build_trust, audit_publisher_builds,
     list_publishers, prefer_publisher, remove_publisher, set_publisher_build_trust,
-    set_publisher_repositories,
+    set_publisher_repositories, set_publisher_track, set_publisher_track_from_url,
 };
 pub(crate) use image::{create_configured_image_at, create_image};
 pub(crate) use kdl_format::worker::read_worker_config;
@@ -73,9 +73,9 @@ pub(crate) use plan::{
 };
 pub(crate) use repo::{
     BuildWitness, ReleaseAdvisory, ReleaseMode, ReproducibilityState, TrustDraft,
-    archive_build_sources, commit_trust, draft_trust, enable_file_index, export_rebuild_inputs,
-    fetch_build_sources, init_trust, list_obsoletions, list_reproducibility, list_withdrawals,
-    mark_non_reproducible, pinned_publisher, prune_withdrawals, read_attestation,
+    archive_build_sources, branch_catalog, commit_trust, draft_trust, enable_file_index, end_track,
+    export_rebuild_inputs, fetch_build_sources, init_trust, list_obsoletions, list_reproducibility,
+    list_withdrawals, mark_non_reproducible, pinned_publisher, prune_withdrawals, read_attestation,
     record_reproducible_rebuild, release, repository_publisher, resign_catalog, rotate_trust,
     show_trust, sign_trust, verify_rebuild, widen_rollout, withdraw_package,
 };

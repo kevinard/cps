@@ -515,6 +515,8 @@ fn catalog_successors_preserve_signed_publication_records() -> Result<()> {
     let attestation = digest(b"build evidence");
     let previous = Catalog {
         publisher: "canopa".to_owned(),
+        track: Track::default(),
+        end_of_life: None,
         entries: BTreeMap::from([(active.clone(), manifest.clone())]),
         file_index: false,
         attestations: BTreeMap::from([(active.clone(), attestation.clone())]),
@@ -648,6 +650,20 @@ fn catalog_successors_preserve_signed_publication_records() -> Result<()> {
         format!("{error:#}")
             .contains("claims toolchain verification after packages were published")
     );
+
+    next.track = "2027".parse()?;
+    let error = previous.check_successor(&next).unwrap_err();
+    assert!(format!("{error:#}").contains("from track rolling to track 2027"));
+    next.track = Track::default();
+    let mut ended = previous.clone();
+    ended.end_of_life = Some("2029".parse()?);
+    let error = ended.check_successor(&next).unwrap_err();
+    assert!(format!("{error:#}").contains("revokes or changes the end of life"));
+    next.end_of_life = Some("2030".parse()?);
+    assert!(ended.check_successor(&next).is_err());
+    next.end_of_life = Some("2029".parse()?);
+    ended.check_successor(&next)?;
+    next.end_of_life = None;
 
     next.profiles_required = false;
     assert!(previous.check_successor(&next).is_err());

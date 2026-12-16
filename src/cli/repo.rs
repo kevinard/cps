@@ -1,5 +1,6 @@
 use super::output::print_json;
 use super::output::print_lines;
+use crate::model::Track;
 use crate::{
     ReproducibilityState, archive_build_sources, export_rebuild_inputs, list_obsoletions,
     list_reproducibility, list_withdrawals, mark_non_reproducible, pinned_publisher,
@@ -17,6 +18,13 @@ use std::{
 
 mod client;
 mod server;
+
+const BRANCH_EXAMPLES: &str = "Examples:
+  cps repo branch --repo /srv/cps/canopa-2027 --from /srv/cps/canopa \\
+      --catalog \"$(cat /srv/cps/canopa/current)\" --track 2027 --key catalog.der
+
+The new track starts with exactly the packages of the catalog, under the same
+package IDs. Every later publication to the new repository continues the track.";
 
 #[derive(Subcommand)]
 pub(super) enum RepoCommand {
@@ -82,6 +90,39 @@ pub(super) enum RepoCommand {
         /// Exact current catalog to build on
         #[arg(long)]
         base: String,
+    },
+    /// Start a release track in a new repository from a published catalog
+    #[command(after_help = BRANCH_EXAMPLES)]
+    Branch {
+        /// The new repository; it may hold only a publish-policy.kdl
+        #[arg(long)]
+        repo: PathBuf,
+        /// The repository whose catalog the track starts from
+        #[arg(long)]
+        from: PathBuf,
+        /// The catalog of --from to start from
+        #[arg(long, value_name = "SHA256")]
+        catalog: String,
+        /// Name of the new track
+        #[arg(long)]
+        track: Track,
+        /// Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+        #[arg(long, value_name = "KEY", required = true)]
+        key: Vec<PathBuf>,
+    },
+    /// End the repository's track and name the track that replaces it
+    EndOfLife {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Catalog key: PATH, file:PATH, or command:DESCRIPTOR (repeat to meet the catalog threshold)
+        #[arg(long, value_name = "KEY", required = true)]
+        key: Vec<PathBuf>,
+        /// Exact current catalog to build on
+        #[arg(long)]
+        base: String,
+        /// The track clients should move to
+        #[arg(long)]
+        successor: Track,
     },
     /// Widen one profile's rollout on the exact current catalog
     WidenRollout {
@@ -210,6 +251,30 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
             println!(
                 "Catalog {}",
                 crate::enable_file_index(&repo, &publisher, &key)?
+            );
+        }
+        RepoCommand::Branch {
+            repo,
+            from,
+            catalog,
+            track,
+            key,
+        } => {
+            println!(
+                "Published catalog {} of track {track}",
+                crate::branch_catalog(&from, &repo, &key, &catalog, &track)?
+            );
+        }
+        RepoCommand::EndOfLife {
+            repo,
+            key,
+            base,
+            successor,
+        } => {
+            let publisher = repository_publisher(&repo)?;
+            println!(
+                "Published catalog {}",
+                crate::end_track(&repo, &publisher, &key, &base, &successor)?
             );
         }
         RepoCommand::Resign { repo, key, base } => {

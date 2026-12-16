@@ -3,10 +3,10 @@
 mod catalog;
 pub(crate) use catalog::{
     Candidate, CandidateSnapshot, PackageInfo, archived_catalog_hash, candidates, catalog_bytes,
-    catalog_index, catalog_objects, catalog_shards, current_trust_root, decode_archived_catalog,
-    export_locked_repository, list_obsoletions, read_catalog, read_current_catalog,
-    read_fresh_catalog, read_package, read_selected_catalog, release_profile, snapshot,
-    take_profile,
+    catalog_index, catalog_objects, catalog_shards, current_end_of_life, current_trust_root,
+    decode_archived_catalog, export_locked_repository, list_obsoletions, read_catalog,
+    read_current_catalog, read_fresh_catalog, read_package, read_selected_catalog, release_profile,
+    snapshot, take_profile,
 };
 use catalog::{candidate_snapshot, catalog_snapshot, read_catalog_with_freshness, read_root};
 
@@ -30,8 +30,8 @@ use crate::{
     image::root::Root,
     kdl_format::parse_manifest,
     model::{
-        Dependency, Manifest, Node, PackageSpec, Version, copy_payload, digest, validate_digest,
-        validate_name, validate_publisher, validate_summary,
+        Dependency, Manifest, Node, PackageSpec, Track, Version, copy_payload, digest,
+        validate_digest, validate_name, validate_publisher, validate_summary,
     },
 };
 
@@ -52,9 +52,9 @@ pub(crate) use evidence::{
     BuildAudit, BuildEvidence, BuildReceipt, audit_installed_builds, read_attestation,
 };
 pub(crate) use publish::{
-    BuildWitness, PackageInput, PublishRequest, ReleaseInput, ReleaseMode, enable_file_index,
-    prune_withdrawals, publish_packages, publish_release, resign_catalog, widen_rollout,
-    withdraw_package,
+    BuildWitness, PackageInput, PublishRequest, ReleaseInput, ReleaseMode, branch_catalog,
+    enable_file_index, end_track, prune_withdrawals, publish_packages, publish_release,
+    resign_catalog, widen_rollout, withdraw_package,
 };
 #[cfg(test)]
 use publish::{Publication, publication_catalog, write_catalog};
@@ -92,6 +92,8 @@ pub(crate) use source_archive::{archive_build_sources, fetch_build_sources};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Catalog {
     publisher: String,
+    track: Track,
+    end_of_life: Option<Track>,
     entries: BTreeMap<String, CatalogEntry>,
     file_index: bool,
     attestations: BTreeMap<String, String>,
@@ -323,14 +325,57 @@ impl Catalog {
     pub(crate) fn checkpoint(&self, catalog: String) -> CatalogCheckpoint {
         CatalogCheckpoint {
             catalog,
+            track: self.track.clone(),
             sequence: self.sequence,
             trust: self.trust.clone(),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn track(&self) -> &Track {
+        &self.track
+    }
+
+    /// The version of each package an image of this catalog would get: the
+    /// one a signed `profile` composition names, or else the newest active
+    /// one.
+    pub(crate) fn offered_versions(
+        &self,
+        profile: Option<&ReleaseProfile>,
+    ) -> Result<BTreeMap<&str, Version>> {
+        let mut offered = BTreeMap::<&str, Version>::new();
+        for (id, entry) in &self.entries {
+            let spec = PackageSpec::parse(id)?;
+            let version = spec.version.context("catalog entry without a version")?;
+            match profile.and_then(|profile| profile.composition.get(spec.name)) {
+                Some(digest) if digest != entry.manifest_digest() => {}
+                Some(_) => {
+                    offered.insert(spec.name, version);
+                }
+                None => {
+                    if offered
+                        .get(spec.name)
+                        .is_none_or(|seen| seen.semantic() < version.semantic())
+                    {
+                        offered.insert(spec.name, version);
+                    }
+                }
+            }
+        }
+        Ok(offered)
+    }
+
+    /// The track that replaces this one, once the publisher ends it.
+    #[cfg(test)]
+    pub(crate) fn end_of_life(&self) -> Option<&Track> {
+        self.end_of_life.as_ref()
+    }
+
     fn empty(publisher: &str) -> Self {
         Self {
             publisher: publisher.to_owned(),
+            track: Track::default(),
+            end_of_life: None,
             entries: BTreeMap::new(),
             file_index: false,
             attestations: BTreeMap::new(),
@@ -467,7 +512,9 @@ impl Catalog {
         Ok(shards::Root {
             format: shards::ROOT_FORMAT,
             publisher: self.publisher.clone(),
+            track: self.track.clone(),
             sequence: self.sequence,
+            end_of_life: self.end_of_life.clone(),
             shards: self.layout.committed.clone(),
             file_index: self.file_index,
             attestations_required: self.attestations_required,
@@ -682,6 +729,12 @@ impl Catalog {
         self.entries.contains_key(id)
     }
 
+    /// Whether the catalog has a record of the package ID: active,
+    /// withdrawn, or retired.
+    pub(crate) fn has_record(&self, id: &str) -> bool {
+        self.package_record(id).is_some() || self.retired.contains_key(id)
+    }
+
     pub(crate) fn check_installed(&self, package: &Published) -> Result<Option<&str>> {
         let id = package.manifest.id();
         if let Some(retired) = self.retired.get(&id) {
@@ -730,6 +783,7 @@ impl Catalog {
             publisher_keys,
             history: CatalogCheckpoint {
                 catalog: hash.to_owned(),
+                track: self.track.clone(),
                 sequence: self.sequence,
                 trust: std::mem::take(&mut self.trust),
             },
@@ -958,6 +1012,17 @@ impl Catalog {
     }
 
     pub(crate) fn check_successor(&self, next: &Self) -> Result<()> {
+        ensure!(
+            next.track == self.track,
+            "release moves the catalog from track {} to track {}",
+            self.track,
+            next.track
+        );
+        ensure!(
+            self.end_of_life.is_none() || next.end_of_life == self.end_of_life,
+            "release revokes or changes the end of life of track {}",
+            self.track
+        );
         check_catalog_sequence(self.sequence, next.sequence)?;
         self.trust.check_successor(&next.trust)?;
         ensure!(
@@ -1375,6 +1440,8 @@ pub(crate) struct Snapshot {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CatalogCheckpoint {
     pub(crate) catalog: String,
+    #[serde(default, skip_serializing_if = "Track::is_rolling")]
+    pub(crate) track: Track,
     sequence: u64,
     /// The trust root history of the catalog: the highest verified version.
     trust: TrustChain,
@@ -1395,19 +1462,38 @@ impl CatalogCheckpoint {
     ) -> Result<Catalog> {
         let catalog = decode_archived_catalog(bytes, &self.catalog, publisher, key)?;
         ensure!(
-            self.sequence == catalog.sequence && self.trust == catalog.trust,
+            self.track == catalog.track
+                && self.sequence == catalog.sequence
+                && self.trust == catalog.trust,
             "catalog checkpoint metadata mismatch"
         );
         Ok(catalog)
     }
 
-    pub(crate) fn check(&self, next: &Self) -> Result<()> {
-        if self.catalog == next.catalog {
-            ensure!(self == next, "catalog checkpoint metadata mismatch");
+    /// Check that a client whose publisher follows `following` may accept
+    /// this catalog after `previous`, its last accepted one. Within a track
+    /// the catalog must move forward. A client moves to another track only
+    /// after the publisher's configured track changes (`cps publisher
+    /// set-track`), and then only the trust root history must continue:
+    /// each track keeps its own sequence.
+    pub(crate) fn check_follows(&self, previous: Option<&Self>, following: &Track) -> Result<()> {
+        ensure!(
+            self.track == *following,
+            "catalog {} belongs to track {}, but the publisher follows track {following}; switch tracks with `cps publisher set-track`",
+            self.catalog,
+            self.track
+        );
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        if previous.catalog == self.catalog {
+            ensure!(previous == self, "catalog checkpoint metadata mismatch");
             return Ok(());
         }
-        check_catalog_sequence(self.sequence, next.sequence)?;
-        self.trust.check_successor(&next.trust)
+        if previous.track == self.track {
+            check_catalog_sequence(previous.sequence, self.sequence)?;
+        }
+        previous.trust.check_successor(&self.trust)
     }
 }
 

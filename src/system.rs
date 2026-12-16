@@ -31,7 +31,7 @@ use crate::{
     },
     fetch_plan,
     git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
-    image::publishers::{PublisherTarget, register_git_publisher},
+    image::publishers::{EndedTrack, PublisherTarget, ended_tracks, register_git_publisher},
     image::root::Root,
     image::{Image, Settings},
     kdl_format::{BtrfsConfig, ImageDefinition, UnattendedUpgradeConfig, read_image_definition},
@@ -178,6 +178,9 @@ pub(crate) struct UpdateReport {
     pub publisher_freshness: Vec<PublisherFreshness>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<ReleaseAdvisory>,
+    /// Followed tracks their publishers have ended, with their successors.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub end_of_life: Vec<EndedTrack>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phased_update: Option<PhasedUpdateDeferred>,
     pub blockers: Vec<String>,
@@ -335,6 +338,7 @@ impl UpdateReport {
             deferred_publishers,
             publisher_freshness: Vec::new(),
             advisories,
+            end_of_life: Vec::new(),
             phased_update,
             blockers,
             reboot_required: (status != UpdateStatus::Blocked)
@@ -808,6 +812,7 @@ impl System {
         let mut advisories = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut freshness = Vec::new();
+        let mut end_of_life = Vec::new();
         let mut staged_trial = None;
         let mut payload_cache = None;
         let result = (|| {
@@ -820,6 +825,7 @@ impl System {
             // Report freshness even when a refresh fails under the policy.
             freshness = system.publisher_freshness().unwrap_or_default();
             deferred = refreshed?;
+            end_of_life = ended_tracks(Path::new(ROOT))?;
             let diagnostics = UpdateDiagnostics {
                 held_back: &mut held_back,
                 explain,
@@ -854,7 +860,13 @@ impl System {
             payload_cache,
         );
         report.publisher_freshness = freshness;
+        report.end_of_life = end_of_life;
         report
+    }
+
+    /// The followed tracks their publishers have ended, read offline.
+    pub(crate) fn ended_tracks(&self) -> Result<Vec<EndedTrack>> {
+        ended_tracks(Path::new(ROOT))
     }
 
     /// Refresh policy and cache age of each URL-added publisher, without network access.

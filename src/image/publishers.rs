@@ -15,10 +15,11 @@ use crate::{
     boot::is_registered_btrfs,
     git_install::GitSource,
     kdl_format::read_build_trust,
-    model::{Selection, validate_publisher},
+    model::{Selection, Track, validate_publisher},
     repo::{
-        BuildAudit, BuildReceipt, CatalogCheckpoint, CatalogPin, Published, ReleaseProfile,
-        audit_installed_builds, canonical_repo, catalog_index, read_selected_catalog,
+        BuildAudit, BuildReceipt, Catalog, CatalogCheckpoint, CatalogPin, Published,
+        ReleaseProfile, audit_installed_builds, canonical_repo, catalog_index, current_end_of_life,
+        read_current_catalog, read_selected_catalog,
         release::{image_config_dir, sync_url_publisher},
         release_profile,
     },
@@ -62,11 +63,56 @@ pub(crate) fn register_git_publisher(
 pub(crate) struct PublisherInfo {
     pub name: String,
     pub repository: PathBuf,
+    pub track: String,
+}
+
+/// A publisher whose followed track has reached its end of life.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct EndedTrack {
+    pub publisher: String,
+    pub track: String,
+    /// The track the publisher names as its replacement.
+    pub successor: String,
+}
+
+impl std::fmt::Display for EndedTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Track {} of {} has reached its end of life; move to track {} with cps publisher set-track.",
+            self.track, self.publisher, self.successor
+        )
+    }
+}
+
+/// The configured publishers whose current catalog marks their track as
+/// ended, read offline from their repositories or mirror caches.
+pub(crate) fn ended_tracks(root: &Path) -> Result<Vec<EndedTrack>> {
+    let image = Image::open_query(root)?;
+    let mut ended = Vec::new();
+    for publisher in image.publishers()?.as_slice() {
+        if publisher.git.is_some() {
+            continue;
+        }
+        if let Some(successor) =
+            current_end_of_life(&publisher.repo, &publisher.name, &publisher.key)
+                .with_context(|| format!("reading the catalog of {}", publisher.name))?
+        {
+            ended.push(EndedTrack {
+                publisher: publisher.name.clone(),
+                track: publisher.track.to_string(),
+                successor: successor.to_string(),
+            });
+        }
+    }
+    Ok(ended)
 }
 
 pub(crate) struct SelectedProfile {
     primary: CatalogPin,
     pub record: ReleaseProfile,
+    /// The primary catalog that signs the profile.
+    checkpoint: CatalogCheckpoint,
 }
 
 impl SelectedProfile {
@@ -92,7 +138,7 @@ impl Image {
             checkpoint,
         )?;
         if let Some(selected) = &selected {
-            self.check_catalog_transition(settings, primary, &selected.primary.sha256)?;
+            self.check_catalog_transition(settings, primary, &selected.checkpoint)?;
         }
         Ok(selected)
     }
@@ -133,19 +179,20 @@ impl Publishers {
             primary_pin,
             name,
         )?;
-        if let Some(previous) = previous {
-            previous.check(&checkpoint).with_context(|| {
+        checkpoint
+            .check_follows(previous, &primary.track)
+            .with_context(|| {
                 format!("checking installed catalog checkpoint for {}", primary.name)
             })?;
-        }
         profile.check_image(
             name,
             selection,
             companions.iter().map(|publisher| publisher.name.as_str()),
         )?;
         Ok(Some(SelectedProfile {
-            primary: CatalogPin::primary(primary.name.clone(), checkpoint.catalog),
+            primary: CatalogPin::primary(primary.name.clone(), checkpoint.catalog.clone()),
             record: profile,
+            checkpoint,
         }))
     }
 }
@@ -204,6 +251,7 @@ pub(crate) fn list_publishers(root: &Path) -> Result<Vec<PublisherInfo>> {
         .map(|publisher| PublisherInfo {
             name: publisher.name.clone(),
             repository: publisher.repo.clone(),
+            track: publisher.track.to_string(),
         })
         .collect())
 }
@@ -215,26 +263,96 @@ pub(crate) fn add_publisher(
     repo: &Path,
     key: &Path,
 ) -> Result<()> {
-    add_publisher_with_build_trust(target, name, repo, key, None)
+    add_publisher_with_build_trust(target, name, repo, key, &Track::default(), None)
 }
 
 /// Verify a URL mirror before admitting its publisher to the image.
+/// A TUF mirror of a publisher and the local cache it synchronizes into.
+pub(crate) struct MirrorSource<'a> {
+    pub url: &'a str,
+    /// The trusted TUF root metadata of the mirror.
+    pub tuf_root: &'a Path,
+    pub cache: &'a Path,
+}
+
 pub(crate) fn add_publisher_from_url(
     target: &(impl PublisherTarget + ?Sized),
+    name: &str,
+    mirror: &MirrorSource<'_>,
+    key: &Path,
+    track: &Track,
+    policy: Option<&Path>,
+) -> Result<PathBuf> {
+    validate_publisher(name)?;
+    let image = Image::open_query(target.root())?;
+    image.require_clean()?;
+    let configured = image.publishers()?;
+    check_new_publisher(&image, &configured, name)?;
+    drop(image);
+    let cache = sync_mirror_cache(
+        target.root(),
+        &configured,
+        name,
+        mirror.url,
+        mirror.tuf_root,
+        key,
+        mirror.cache,
+    )?;
+    add_publisher_with_build_trust(target, name, &cache, key, track, policy)?;
+    Ok(cache)
+}
+
+/// Make `switch.name` follow `switch.track` from a TUF mirror, synchronized
+/// into the cache `switch.repo`. See [`set_publisher_track`].
+pub(crate) fn set_publisher_track_from_url(
+    target: &(impl PublisherTarget + ?Sized),
+    switch: &TrackSwitch<'_>,
+    url: &str,
+    trusted_root: &Path,
+) -> Result<(PathBuf, Vec<TrackDowngrade>)> {
+    let image = Image::open_query(target.root())?;
+    image.require_clean()?;
+    let configured = image.publishers()?;
+    let pinned = tempfile::NamedTempFile::new()?;
+    fs::write(
+        pinned.path(),
+        &configured
+            .get(switch.name)
+            .with_context(|| format!("publisher {} is not configured", switch.name))?
+            .key,
+    )?;
+    drop(image);
+    let cache = sync_mirror_cache(
+        target.root(),
+        &configured,
+        switch.name,
+        url,
+        trusted_root,
+        pinned.path(),
+        switch.repo,
+    )?;
+    let downgrades = set_publisher_track(
+        target,
+        &TrackSwitch {
+            repo: &cache,
+            ..*switch
+        },
+    )?;
+    Ok((cache, downgrades))
+}
+
+/// Synchronize the mirror cache `cache` of publisher `name` from `url`,
+/// creating it atomically when it does not exist yet. It may not overlap
+/// the repository of another publisher in `configured`.
+fn sync_mirror_cache(
+    root: &Path,
+    configured: &Publishers,
     name: &str,
     url: &str,
     trusted_root: &Path,
     key: &Path,
     cache: &Path,
-    policy: Option<&Path>,
 ) -> Result<PathBuf> {
-    validate_publisher(name)?;
-    let root = target.root();
-    let image = Image::open_query(root)?;
-    image.require_clean()?;
-    let configured = image.publishers()?;
-    check_new_publisher(&image, &configured, name)?;
-
     let leaf = cache
         .file_name()
         .context("expected a mirror cache directory")?;
@@ -245,14 +363,17 @@ pub(crate) fn add_publisher_from_url(
     fs::create_dir_all(parent)?;
     let parent = fs::canonicalize(parent)?;
     let cache = parent.join(leaf);
-    for publisher in configured.as_slice() {
+    for publisher in configured
+        .as_slice()
+        .iter()
+        .filter(|publisher| publisher.name != name)
+    {
         ensure!(
             !cache.starts_with(&publisher.repo) && !publisher.repo.starts_with(&cache),
             "mirror cache overlaps the configured repository for {}",
             publisher.name
         );
     }
-    drop(image);
     let config_dir = image_config_dir(root);
 
     match cache.symlink_metadata() {
@@ -284,7 +405,6 @@ pub(crate) fn add_publisher_from_url(
         }
         Err(error) => return Err(error.into()),
     }
-    add_publisher_with_build_trust(target, name, &cache, key, policy)?;
     Ok(cache)
 }
 
@@ -293,12 +413,17 @@ pub(crate) fn add_publisher_with_build_trust(
     name: &str,
     repo: &Path,
     key: &Path,
+    track: &Track,
     policy: Option<&Path>,
 ) -> Result<()> {
     target.edit(&mut |image, registered| {
         let configured = image.publishers()?;
         check_new_publisher(image, &configured, name)?;
         let mut publisher = Publisher::from_config(name, repo, key)?;
+        publisher.track = track.clone();
+        catalog_index(&publisher.repo, name, &publisher.key, None)
+            .and_then(|index| index.checkpoint.check_follows(None, track))
+            .with_context(|| format!("verifying signed catalog for {name}"))?;
         if let Some(path) = policy {
             let trust = read_build_trust(path)?.load(&publisher.key)?;
             audit_installed_builds(
@@ -311,9 +436,6 @@ pub(crate) fn add_publisher_with_build_trust(
                 [],
             )?;
             publisher.build_trust = Some(trust);
-        } else {
-            catalog_index(&publisher.repo, name, &publisher.key, None)
-                .with_context(|| format!("verifying signed catalog for {name}"))?;
         }
         let mut publishers = configured.as_slice().to_vec();
         publishers.push(publisher);
@@ -352,6 +474,148 @@ pub(crate) fn set_publisher_repositories(
         "specify at least one repository to change"
     );
     target.edit(&mut |image, registered| replace_repositories(image, replacements, registered))
+}
+
+/// An installed package that the target track offers only in an older
+/// version, or not at all.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct TrackDowngrade {
+    pub name: String,
+    pub installed: String,
+    /// The newest version the target track offers.
+    pub available: Option<String>,
+}
+
+impl std::fmt::Display for TrackDowngrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.available {
+            Some(available) => write!(f, "{} {} -> {available}", self.name, self.installed),
+            None => write!(f, "{} {} -> (not offered)", self.name, self.installed),
+        }
+    }
+}
+
+/// A request to make a publisher follow another track.
+pub(crate) struct TrackSwitch<'a> {
+    pub name: &'a str,
+    pub track: &'a Track,
+    /// A repository or synchronized mirror cache of the track.
+    pub repo: &'a Path,
+    pub allow_downgrade: bool,
+    /// Report the downgrades without changing the image.
+    pub dry_run: bool,
+}
+
+/// Make a publisher follow another track from a repository or mirror cache
+/// of it, and report the installed packages the new track would move to an
+/// older version or drop. A downgrade usually means the target track lacks
+/// a fix the current one has, so it is refused without `allow_downgrade`.
+///
+/// Installed packages stay as they are until the next upgrade moves them to
+/// the new track. Until then the image keeps its archived catalog of the old
+/// track, so verification and repair keep working.
+pub(crate) fn set_publisher_track(
+    target: &(impl PublisherTarget + ?Sized),
+    switch: &TrackSwitch<'_>,
+) -> Result<Vec<TrackDowngrade>> {
+    let mut report = Vec::new();
+    target.edit(&mut |image, registered| {
+        let state = image.state()?;
+        let mut publishers = state.publishers.as_slice().to_vec();
+        let index = position(&publishers, switch.name)?;
+        ensure!(
+            index == 0 || index >= state.publishers.signed_publishers().len(),
+            "{} is a signed companion of the release profile, which pins its catalog",
+            switch.name
+        );
+        let publisher = &mut publishers[index];
+        ensure!(
+            publisher.git.is_none(),
+            "{} is a Git publisher, which has no tracks",
+            switch.name
+        );
+        publisher.repo = canonical_repo(switch.repo)?;
+        publisher.track = switch.track.clone();
+        let publisher = &publishers[index];
+        let (catalog, hash) =
+            read_current_catalog(&publisher.repo, &publisher.name, &publisher.key)
+                .with_context(|| format!("reading the catalog of track {}", switch.track))?;
+        catalog
+            .checkpoint(hash)
+            .check_follows(
+                state.settings.catalog_checkpoints.get(switch.name),
+                &publisher.track,
+            )
+            .with_context(|| format!("checking the catalog of track {}", switch.track))?;
+        if let Some(trust) = &publisher.build_trust {
+            for key in catalog.publisher_keys() {
+                trust.check_publisher_key(&key)?;
+            }
+        }
+        let publishers = state.publishers.with_publishers(publishers)?;
+        // The new track must sign the profile the image follows, and its
+        // composition decides the versions of the packages it protects.
+        let profile = if index == 0 {
+            publishers.select_profile(state.settings.selection(), None, None)?
+        } else {
+            None
+        };
+        report = track_downgrades(
+            &catalog,
+            profile.as_ref().map(|profile| &profile.record),
+            &state,
+            switch.name,
+        )?;
+        if !report.is_empty() && !switch.allow_downgrade && !switch.dry_run {
+            let list = report.iter().map(ToString::to_string).collect::<Vec<_>>();
+            bail!(
+                "track {} offers older versions of {} installed package(s), which usually means it lacks their fixes; pass --allow-downgrade to switch anyway:\n  {}",
+                switch.track,
+                report.len(),
+                list.join("\n  ")
+            );
+        }
+        if switch.dry_run {
+            return Ok(());
+        }
+        save(image, publishers, &[], registered)
+    })?;
+    Ok(report)
+}
+
+/// The installed packages of `publisher` that `catalog`, under its signed
+/// `profile` if the image follows one, offers only in an older version or
+/// not at all. A package ID both tracks offer must be the same package in
+/// both.
+fn track_downgrades(
+    catalog: &Catalog,
+    profile: Option<&ReleaseProfile>,
+    state: &State,
+    publisher: &str,
+) -> Result<Vec<TrackDowngrade>> {
+    let offered = catalog.offered_versions(profile)?;
+    let mut downgrades = Vec::new();
+    for (name, installed) in &state.installed {
+        let package = &installed.published;
+        if package.manifest.publisher != publisher {
+            continue;
+        }
+        ensure!(
+            !catalog.has_record(&package.manifest.id()) || catalog.check_installed(package).is_ok(),
+            "{} differs from the installed package of the same ID",
+            package.manifest.id()
+        );
+        let version = &package.manifest.version;
+        let available = offered.get(name.as_str());
+        if available.is_none_or(|available| available.semantic() < version.semantic()) {
+            downgrades.push(TrackDowngrade {
+                name: name.clone(),
+                installed: version.to_string(),
+                available: available.map(ToString::to_string),
+            });
+        }
+    }
+    Ok(downgrades)
 }
 
 fn replace_repositories(

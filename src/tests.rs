@@ -4738,6 +4738,7 @@ fn builder_keys_must_differ_from_every_key_of_the_pinned_trust_root() -> Result<
             "extras",
             &extra.repo,
             &extra.trust,
+            &Default::default(),
             Some(&policy),
         );
         if rejected {

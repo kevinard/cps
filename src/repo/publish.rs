@@ -34,8 +34,8 @@ use crate::{
     image::root::Root,
     kdl_format::{manifest_text, parse_manifest, publish_policy, publish_release},
     model::{
-        FileDigest, Manifest, PackageSpec, digest, digest_reader, validate_digest, validate_name,
-        validate_publisher,
+        FileDigest, Manifest, PackageSpec, Track, digest, digest_reader, validate_digest,
+        validate_name, validate_publisher,
     },
     systemd::{self, Action as SystemdAction},
 };
@@ -194,6 +194,97 @@ pub(crate) fn resign_catalog(
     // Only the root changes: every shard and file index is reused.
     let catalog = publication_root(repo, publisher, &key, Some(&current))?;
     write_catalog_document(repo, catalog, &key, ReleaseMode::Publish)
+}
+
+/// Start the track `track` in the new repository `repo` from the catalog
+/// `base` of `source`. Every object `base` reaches and the publisher's trust
+/// root history are copied, and a successor of `base` that names the track
+/// becomes the new repository's first catalog: the track starts with the
+/// very packages `source` published, under the same package IDs, without a
+/// rebuild. Write the new repository's `publish-policy.kdl` first when
+/// `base` requires one for later publications.
+pub(crate) fn branch_catalog(
+    source: &Path,
+    repo: &Path,
+    keys: &(impl KeySpecs + ?Sized),
+    base: &str,
+    track: &Track,
+) -> Result<String> {
+    validate_digest(base)?;
+    ensure!(
+        !track.is_rolling(),
+        "a branch starts a named track; rolling is the default"
+    );
+    let source_trust =
+        trust::Store::read(source)?.context("the source repository has no trust root")?;
+    let publisher = source_trust.verified.current().publisher.clone();
+    let _lock = lock_repo(repo)?;
+    ensure!(
+        publication_base(repo)?.is_none() && !path_present(&repo.join("catalogs"))?,
+        "repository {} already has catalogs; branch into a new repository",
+        repo.display()
+    );
+    ensure!(
+        trust::Store::read(repo)?.is_none(),
+        "repository {} already has a trust root; the branch copies the source's",
+        repo.display()
+    );
+    let trust_dir = repo.join(trust::TRUST_DIR);
+    std::fs::create_dir(&trust_dir)?;
+    for entry in std::fs::read_dir(source.join(trust::TRUST_DIR))? {
+        let entry = entry?;
+        if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+            std::fs::copy(entry.path(), trust_dir.join(entry.file_name()))?;
+        }
+    }
+    File::open(&trust_dir)?.sync_all()?;
+    let key = Publication::open(repo, keys)?;
+    let catalog =
+        read_catalog_with_freshness(source, base, &publisher, key.anchor(), Freshness::Pinned)?;
+    ensure!(
+        catalog.track != *track,
+        "catalog {base} already belongs to track {track}"
+    );
+    super::release::copy_catalog_objects(source, repo, catalog, base)?;
+    let mut catalog = publication_root(repo, &publisher, &key, Some(base))?;
+    catalog.track = track.clone();
+    write_catalog(repo, catalog, &key)
+}
+
+/// Mark the repository's track as ended, naming the track that replaces
+/// it. Clients report the end of life and its successor; the repository
+/// can still publish fixes, and every later catalog keeps the mark.
+pub(crate) fn end_track(
+    repo: &Path,
+    publisher: &str,
+    keys: &(impl KeySpecs + ?Sized),
+    base: &str,
+    successor: &Track,
+) -> Result<String> {
+    validate_publisher(publisher)?;
+    validate_digest(base)?;
+    let key = Publication::open(repo, keys)?;
+    let _lock = lock_repo(repo)?;
+    let current = publication_base(repo)?.context("repository has no catalog to end")?;
+    ensure!(
+        current == base,
+        "end-of-life base is stale: expected {base}, current is {current}"
+    );
+    let mut catalog = publication_root(repo, publisher, &key, Some(&current))?;
+    ensure!(
+        catalog.track != *successor,
+        "track {successor} cannot succeed itself"
+    );
+    if let Some(previous) = &catalog.end_of_life {
+        ensure!(
+            previous == successor,
+            "track {} already ended with successor {previous}",
+            catalog.track
+        );
+        return Ok(current);
+    }
+    catalog.end_of_life = Some(successor.clone());
+    write_catalog(repo, catalog, &key)
 }
 
 /// Lock the repository and read its trust root history.

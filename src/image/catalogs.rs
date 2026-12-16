@@ -243,9 +243,12 @@ impl Image {
         checkpoint: &CatalogCheckpoint,
     ) -> Result<()> {
         let settings = &state.settings;
-        settings.check_catalog(&publisher.name, checkpoint)?;
+        settings.check_catalog(publisher, checkpoint)?;
+        // Each track keeps its own history, so a catalog of the track the
+        // publisher now follows succeeds only the catalogs of that track.
         if let Some(point) = settings.catalog_checkpoints.get(&publisher.name)
             && point.catalog != checkpoint.catalog
+            && point.track == checkpoint.track
         {
             read_checkpoint(&self.db, publisher, point)?.check_successor(next)?;
         }
@@ -264,25 +267,32 @@ impl Image {
         {
             return Ok(());
         }
-        settings.check_catalog(&publisher.name, next)?;
-        self.check_catalog_transition(settings, publisher, &next.catalog)
+        settings.check_catalog(publisher, next)?;
+        self.check_catalog_transition(settings, publisher, next)
     }
 
+    /// Check that the catalog `next` succeeds the image's archived catalog of
+    /// the same track. A move to another track has no successor relation.
     pub(super) fn check_catalog_transition(
         &self,
         settings: &Settings,
         publisher: &Publisher,
-        next: &str,
+        next: &CatalogCheckpoint,
     ) -> Result<()> {
         let Some(point) = settings
             .catalog_checkpoints
             .get(&publisher.name)
-            .filter(|point| point.catalog != next)
+            .filter(|point| point.catalog != next.catalog && point.track == next.track)
         else {
             return Ok(());
         };
         let previous = read_checkpoint(&self.db, publisher, point)?;
-        let next = read_catalog(&publisher.repo, next, &publisher.name, &publisher.key)?;
+        let next = read_catalog(
+            &publisher.repo,
+            &next.catalog,
+            &publisher.name,
+            &publisher.key,
+        )?;
         previous
             .check_successor(&next)
             .with_context(|| format!("checking catalog successor for {}", publisher.name))

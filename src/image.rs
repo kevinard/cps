@@ -34,8 +34,8 @@ use crate::{
     git_install::GitSource,
     kdl_format::{ImageDefinition, PublisherConfig, read_image_definition},
     model::{
-        ImagePolicy, Node, Ownership, PackageFacets, Selection, validate_digest, validate_name,
-        validate_publisher,
+        ImagePolicy, Node, Ownership, PackageFacets, Selection, Track, validate_digest,
+        validate_name, validate_publisher,
     },
     repo::{
         BuildReceipt, CatalogCheckpoint, Published, canonical_repo, catalog_index, read_trust_root,
@@ -233,13 +233,21 @@ impl Settings {
         Ok(())
     }
 
-    pub(crate) fn check_catalog(&self, publisher: &str, next: &CatalogCheckpoint) -> Result<()> {
-        if let Some(previous) = self.catalog_checkpoints.get(publisher) {
-            previous.check(next).with_context(|| {
-                format!("checking installed catalog checkpoint for {publisher}")
-            })?;
-        }
-        Ok(())
+    pub(crate) fn check_catalog(
+        &self,
+        publisher: &Publisher,
+        next: &CatalogCheckpoint,
+    ) -> Result<()> {
+        next.check_follows(
+            self.catalog_checkpoints.get(&publisher.name),
+            &publisher.track,
+        )
+        .with_context(|| {
+            format!(
+                "checking installed catalog checkpoint for {}",
+                publisher.name
+            )
+        })
     }
 
     pub(crate) fn check_profile_intent(
@@ -285,6 +293,9 @@ pub(crate) struct Publisher {
     pub name: String,
     pub repo: PathBuf,
     pub key: Vec<u8>,
+    /// The release track this image follows; its catalogs must carry it.
+    #[serde(default, skip_serializing_if = "Track::is_rolling")]
+    pub(crate) track: Track,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) build_trust: Option<BuildTrust>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -462,6 +473,7 @@ impl Publisher {
             name: name.to_owned(),
             repo: canonical_repo(repo)?,
             key: read_trust_root(key)?,
+            track: Track::default(),
             build_trust: None,
             git: None,
         })
@@ -881,9 +893,11 @@ fn configured_publishers(config: &ImageDefinition) -> Result<Vec<Publisher>> {
                  name,
                  repository,
                  trust_key,
+                 track,
                  build_trust,
              }| {
                 let mut publisher = Publisher::from_config(name, repository, trust_key)?;
+                publisher.track = track.clone();
                 publisher.build_trust = build_trust
                     .as_ref()
                     .map(|config| config.load(&publisher.key))

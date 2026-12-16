@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     CatalogEntry, ReleaseProfile, Retired, Withdrawal, exact_publisher, keys, read_object, rebuild,
 };
-use crate::model::{PackageSpec, Version, digest, validate_digest, validate_name};
+use crate::model::{PackageSpec, Track, Version, digest, validate_digest, validate_name};
 
 pub(crate) const SHARD_OBJECTS: &str = "catalog-shards";
 pub(crate) const SHARD_LIMIT: u64 = 16 * 1024 * 1024;
@@ -76,7 +76,13 @@ impl Opened {
 pub(super) struct Root {
     pub(super) format: u32,
     pub(super) publisher: String,
+    /// The release track of this catalog lineage; absent for `rolling`.
+    #[serde(default, skip_serializing_if = "Track::is_rolling")]
+    pub(super) track: Track,
     pub(super) sequence: u64,
+    /// The track that replaces this one once it reaches end of life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) end_of_life: Option<Track>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) shards: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -125,6 +131,10 @@ impl Root {
             "catalog root payload is not canonical"
         );
         ensure!(root.sequence > 0, "invalid publisher catalog sequence");
+        ensure!(
+            root.end_of_life.as_ref() != Some(&root.track),
+            "a track cannot name itself as its successor"
+        );
         ensure!(
             root.pruned_through < root.sequence,
             "catalog prunes history beyond its own sequence"

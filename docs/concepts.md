@@ -144,7 +144,16 @@ integrity and freshness. Clients sync mirrors locally (or index-only, fetching
 payloads on demand). **Publisher order** picks which publisher supplies a new
 package, while installed packages stay **sticky** to their publisher.
 
+A publisher can keep several **release tracks**, such as `rolling` and a
+supported release `2027`. Each track is its own repository and catalog
+lineage under the same publisher and trust root, and every catalog names its
+track. A client follows one track per publisher and accepts only that track's
+catalogs; moving to another track is an explicit step, and the next upgrade
+moves installed packages to it. A new track starts as a copy of a published
+catalog, so its packages keep their package IDs and are not rebuilt.
+
 See [Publish and retire packages](publisher/publishing.md),
+[Release tracks](publisher/tracks.md),
 [Configure trusted publishers](client/publishers.md),
 [Serve a mirror](publisher/mirrors.md), and [Sync mirrors](client/mirrors.md).
 

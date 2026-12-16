@@ -804,6 +804,7 @@ publisher "canopa" archive-build-inputs={archive} {{
         name: "canopa".into(),
         repo: protected_cache.clone(),
         key: read_trust_root(&f.trust)?,
+        track: Default::default(),
         build_trust: None,
         git: None,
     };

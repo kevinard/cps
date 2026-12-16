@@ -401,6 +401,7 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             None
         };
     let freshness = system.publisher_freshness();
+    let ended = system.ended_tracks();
     if json {
         /// The `--root` status fields, plus the running system's boot and
         /// publisher state.
@@ -417,10 +418,16 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             publishers: Vec<crate::repo::release::PublisherFreshness>,
             #[serde(skip_serializing_if = "Option::is_none")]
             publisher_error: Option<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            end_of_life: Vec<crate::image::publishers::EndedTrack>,
         }
         let (publishers, publisher_error) = match freshness {
             Ok(report) => (report, None),
             Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        };
+        let (end_of_life, publisher_error) = match ended {
+            Ok(ended) => (ended, publisher_error),
+            Err(error) => (Vec::new(), publisher_error.or(Some(format!("{error:#}")))),
         };
         return print_json(&SystemStatus {
             transaction: &status,
@@ -431,6 +438,7 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             prefetched_upgrade,
             publishers,
             publisher_error,
+            end_of_life,
         });
     }
     let mut out = io::stdout().lock();
@@ -475,6 +483,14 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
             }
         }
         Err(error) => eprintln!("cps: cannot report publisher freshness: {error:#}"),
+    }
+    match ended {
+        Ok(ended) => {
+            for ended in ended {
+                writeln!(out, "{ended}")?;
+            }
+        }
+        Err(error) => eprintln!("cps: cannot report publisher tracks: {error:#}"),
     }
     Ok(())
 }

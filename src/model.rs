@@ -15,6 +15,7 @@ use crate::{file_caps::FileCapabilities, image::accounts};
 mod metadata;
 mod recorded;
 mod selection;
+mod track;
 mod version;
 
 pub(crate) use recorded::Recorded;
@@ -26,6 +27,7 @@ pub(crate) use selection::{
     validate_policy, validate_variant,
 };
 pub(crate) use selection::{FacetSource, ImagePolicy, PackageFacets};
+pub(crate) use track::Track;
 pub(crate) use version::Version;
 
 pub(crate) const MANIFEST_FORMAT: u32 = 1;

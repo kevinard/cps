@@ -16,6 +16,7 @@ policy, or manage multiple publishers on an image.
 - [Refresh policy for mirror publishers](#refresh-policy-for-mirror-publishers)
 - [Publisher order](#publisher-order)
 - [Move publisher repositories](#move-publisher-repositories)
+- [Follow a release track](#follow-a-release-track)
 - [Pinned trust roots](#pinned-trust-roots)
   - [Rotation and revocation](#rotation-and-revocation)
 - [Require build evidence](#require-build-evidence)
@@ -171,6 +172,48 @@ CPS verifies the replacement catalogs against your pinned trust roots and
 checkpoints, invalidates outstanding saved plans, and preserves installed
 packages and boot identity. Update the paths in your KDL config for future
 syncs as well.
+
+## Follow a release track
+
+A publisher can keep several [release tracks](../publisher/tracks.md),
+such as `rolling` and a supported release `2027`, each from its own repository
+or mirror. An image follows one track per publisher, `rolling` unless
+`image.kdl` names another:
+
+```kdl
+publisher "canopa" track="2027" {
+    repository "/var/lib/cps/canopa-2027"
+    trust-root "/etc/cps/keys/canopa.trust.json"
+}
+```
+
+`cps publisher add` takes `--track` for the same purpose. CPS refuses a
+catalog of any other track, even one signed by the publisher, so a mirror
+cannot move an image to another track.
+
+To move to another track, point the publisher at a repository, mirror cache,
+or mirror of it, then upgrade:
+
+```sh
+sudo cps publisher set-track --dry-run canopa 2029 \
+    --url https://packages.example.org/canopa-2029/ --tuf-root /etc/cps/keys/canopa-2029-root.json
+sudo cps publisher set-track canopa 2029 \
+    --url https://packages.example.org/canopa-2029/ --tuf-root /etc/cps/keys/canopa-2029-root.json
+sudo cps upgrade
+```
+
+`set-track` lists every installed package the new track offers only in an
+older version, or not at all, and stops unless you pass `--allow-downgrade`;
+an older version usually means the new track lacks a fix. On a profile image
+the new track must sign the same profile, and its composition decides those
+versions. With `--url`, CPS synchronizes a new mirror cache, by default next
+to the old one with the track in its name (`--cache` chooses another). Saved
+plans stop applying, installed packages stay as they are until the upgrade,
+and the old cache is no longer used. A track's own sequence may be lower than
+the one you leave; CPS only requires the trust root history to continue.
+
+When a publisher ends the track you follow, `cps upgrade --check` and
+`cps status` name the track to move to.
 
 ## Pinned trust roots
 

@@ -27,6 +27,7 @@ mod builds;
 mod mirrors;
 mod profiles;
 mod publishers;
+mod tracks;
 mod withdrawals;
 
 /// Rotate the catalog key to `next` with the root key, then re-sign `base`

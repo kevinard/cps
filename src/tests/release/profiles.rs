@@ -958,7 +958,18 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     )?;
     create_configured_image(&main.root, &config)?;
     let add = |key: &Path, cache: &Path| {
-        crate::add_publisher_from_url(&main.root, "extras", url, &anchor, key, cache, None)
+        crate::add_publisher_from_url(
+            &main.root,
+            "extras",
+            &crate::image::publishers::MirrorSource {
+                url,
+                tuf_root: &anchor,
+                cache,
+            },
+            key,
+            &Default::default(),
+            None,
+        )
     };
     assert!(add(&extras.trust, &cache).is_err());
     assert!(!cache.exists());
