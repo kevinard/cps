@@ -12,8 +12,8 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::repo::{
-    AdvisoryStatus, Catalog, Published, ReleaseAdvisory, ReleaseProfile, load_catalog_packages,
-    pinned_publisher, read_trust_root, read_verified_catalog,
+    AdvisoryStatus, Catalog, Published, ReleaseAdvisory, ReleaseProfile, is_valid_cve_id,
+    load_catalog_packages, pinned_publisher, read_trust_root, read_verified_catalog,
 };
 
 /// Companion repository and pinned trust root passed as `REPO:TRUST_ROOT`.
@@ -286,7 +286,7 @@ fn build_csaf_document(
                     advisory.id, advisory.publisher, advisory.package
                 )
             })?;
-        let key = match advisory.cves.iter().find(|id| id.starts_with("CVE-")) {
+        let key = match advisory.cves.iter().find(|id| is_valid_cve_id(id)) {
             Some(cve) => VulnGroupKey::Cve(cve.clone()),
             None => VulnGroupKey::Standalone(advisory.id.clone(), advisory.package.clone()),
         };
@@ -302,7 +302,7 @@ fn build_csaf_document(
             };
             csaf_vulnerability_group(primary_cve, &entries, generated_at)
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     // Each per-catalog tracking ID is a fresh CSAF document, so its revision
     // history starts at version "1" per CSAF 2.0 section 6.1.21.
@@ -358,9 +358,10 @@ fn csaf_vulnerability_group(
     primary_cve: Option<&str>,
     entries: &[(&ReleaseAdvisory, String)],
     fallback_date: &str,
-) -> Value {
+) -> Result<Value> {
     let mut seen_ids: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut ids = Vec::new();
+    let mut seen_status: BTreeMap<&str, (AdvisoryStatus, &str)> = BTreeMap::new();
     let mut fixed_products: BTreeSet<&str> = BTreeSet::new();
     let mut not_affected_products: BTreeSet<&str> = BTreeSet::new();
     let mut under_investigation_products: BTreeSet<&str> = BTreeSet::new();
@@ -372,7 +373,7 @@ fn csaf_vulnerability_group(
     let mut flags_by_label: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut threats: Vec<Value> = Vec::new();
     let mut remediations_by_action: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut earliest_date: Option<&str> = None;
+    let mut earliest_date: Option<(Timestamp, &str)> = None;
 
     for (advisory, product_id) in entries {
         if seen_ids.insert(("CPS Advisory ID", advisory.id.as_str())) {
@@ -382,7 +383,7 @@ fn csaf_vulnerability_group(
             }));
         }
         for alias in &advisory.cves {
-            let system = if alias.starts_with("CVE-") {
+            let system = if is_valid_cve_id(alias) {
                 "CVE"
             } else if alias.starts_with("GHSA-") {
                 "GHSA"
@@ -395,6 +396,22 @@ fn csaf_vulnerability_group(
                     "text": alias,
                 }));
             }
+        }
+
+        if let Some(&(existing_status, existing_id)) = seen_status.get(product_id.as_str()) {
+            ensure!(
+                existing_status == advisory.status,
+                "conflicting advisory statuses for {product_id}{}: {} says {} while {} says {}",
+                primary_cve
+                    .map(|cve| format!(" ({cve})"))
+                    .unwrap_or_default(),
+                existing_id,
+                existing_status.as_str(),
+                advisory.id,
+                advisory.status.as_str(),
+            );
+        } else {
+            seen_status.insert(product_id.as_str(), (advisory.status, advisory.id.as_str()));
         }
 
         match advisory.status {
@@ -423,10 +440,13 @@ fn csaf_vulnerability_group(
             }));
         }
 
-        if let Some(published) = advisory.published.as_deref()
-            && earliest_date.is_none_or(|current| published < current)
-        {
-            earliest_date = Some(published);
+        if let Some(published) = advisory.published.as_deref() {
+            let instant: Timestamp = published
+                .parse()
+                .with_context(|| format!("invalid advisory publication timestamp {published:?}"))?;
+            if earliest_date.is_none_or(|(current, _)| instant < current) {
+                earliest_date = Some((instant, published));
+            }
         }
 
         let mut emitted_cvss_v3 = false;
@@ -520,7 +540,12 @@ fn csaf_vulnerability_group(
     obj.insert("product_status".to_owned(), Value::Object(product_status));
     obj.insert(
         "release_date".to_owned(),
-        Value::String(earliest_date.unwrap_or(fallback_date).to_owned()),
+        Value::String(
+            earliest_date
+                .map(|(_, raw)| raw)
+                .unwrap_or(fallback_date)
+                .to_owned(),
+        ),
     );
 
     if !cvss_scores.is_empty() {
@@ -572,7 +597,7 @@ fn csaf_vulnerability_group(
         obj.insert("remediations".to_owned(), Value::Array(remediations));
     }
 
-    Value::Object(obj)
+    Ok(Value::Object(obj))
 }
 
 #[derive(Clone, Copy)]
@@ -848,7 +873,8 @@ mod tests {
                     severity: Some(AdvisorySeverity::Medium),
                     cvss: None,
                     justification: Some("vulnerable_code_not_present".to_owned()),
-                    published: Some("2026-12-15T12:00:00Z".to_owned()),
+                    // Earlier instant than 00:00:00Z despite sorting later lexicographically.
+                    published: Some("2026-12-15T01:00:00+02:00".to_owned()),
                 },
                 // not_affected without justification or severity must still emit an impact threat
                 // to satisfy CSAF 2.0 mandatory test 6.1.27.9, and preserve CVSS 4.0 in notes.
@@ -911,6 +937,7 @@ mod tests {
         assert_eq!(shared["scores"][0]["cvss_v3"]["baseSeverity"], "CRITICAL");
         assert_eq!(shared["flags"][0]["label"], "vulnerable_code_not_present");
         assert_eq!(shared["remediations"][0]["details"], "Restart services");
+        assert_eq!(shared["release_date"], "2026-12-15T01:00:00+02:00");
 
         // CSAF 6.1.27.9 impact threat and CVSS 4.0 note preserved.
         let second = &vulns[1];
@@ -924,6 +951,109 @@ mod tests {
         assert!(notes.iter().any(|n| {
             n["title"] == "CVSS" && n["text"].as_str().unwrap().starts_with("CVSS:4.0/")
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn csaf_rejects_conflicting_statuses_for_same_product_and_cve() -> Result<()> {
+        let mut roots = BTreeMap::new();
+        roots.insert("library/runtime".to_owned(), "2.0.0-0".parse()?);
+        let profile = ReleaseProfile {
+            architecture: "x86_64".to_owned(),
+            roots,
+            facets: BTreeMap::new(),
+            variants: BTreeMap::new(),
+            facet_overrides: BTreeSet::new(),
+            composition: BTreeMap::new(),
+            companions: Vec::new(),
+            elf_library_dirs: Vec::new(),
+            elf_symbol_versions: false,
+            elf_require_declarations: false,
+            rollout_percentage: None,
+            advisories: vec![
+                ReleaseAdvisory {
+                    id: "CPS-2026-10".to_owned(),
+                    package: "library/runtime".to_owned(),
+                    publisher: "canopa".to_owned(),
+                    status: AdvisoryStatus::Fixed,
+                    affected: "<2.0.0-0".to_owned(),
+                    fixed: Some("2.0.0-0".parse()?),
+                    summary: "Fixed in 2.0.0".to_owned(),
+                    action: None,
+                    cves: vec!["CVE-2026-44444".to_owned()],
+                    severity: None,
+                    cvss: None,
+                    justification: None,
+                    published: None,
+                },
+                ReleaseAdvisory {
+                    id: "CPS-2026-11".to_owned(),
+                    package: "library/runtime".to_owned(),
+                    publisher: "canopa".to_owned(),
+                    status: AdvisoryStatus::UnderInvestigation,
+                    affected: "*".to_owned(),
+                    fixed: None,
+                    summary: "Still triaging".to_owned(),
+                    action: None,
+                    cves: vec!["CVE-2026-44444".to_owned()],
+                    severity: None,
+                    cvss: None,
+                    justification: None,
+                    published: None,
+                },
+            ],
+        };
+
+        let err = build_csaf_document(
+            "canopa",
+            "2027",
+            1,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "server",
+            &profile,
+            &[],
+            "2026-12-16T00:00:00Z",
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("CPS-2026-10"), "error was: {message}");
+        assert!(message.contains("CPS-2026-11"), "error was: {message}");
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_validation_enforces_cve_format_while_keeping_other_aliases() -> Result<()> {
+        let mut advisory = ReleaseAdvisory {
+            id: "CPS-2026-20".to_owned(),
+            package: "library/runtime".to_owned(),
+            publisher: "canopa".to_owned(),
+            status: AdvisoryStatus::UnderInvestigation,
+            affected: "*".to_owned(),
+            fixed: None,
+            summary: "Triage".to_owned(),
+            action: None,
+            cves: vec![
+                "GHSA-1111-2222-3333".to_owned(),
+                "RUSTSEC-2026-0001".to_owned(),
+            ],
+            severity: None,
+            cvss: None,
+            justification: None,
+            published: None,
+        };
+        advisory.validate()?;
+
+        for bad in [
+            "CVE-invalid",
+            "CVE-2026-123",
+            "CVE-26-1234",
+            "CVE-2026-1234-1",
+        ] {
+            advisory.cves = vec![bad.to_owned()];
+            assert!(advisory.validate().is_err(), "expected {bad} to fail");
+        }
+        advisory.cves = vec!["CVE-2026-1234".to_owned(), "CVE-2026-1234567".to_owned()];
+        advisory.validate()?;
         Ok(())
     }
 }

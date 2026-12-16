@@ -12,8 +12,8 @@ use crate::{
         PackageSpec, Version, validate_digest, validate_name, validate_path, validate_publisher,
     },
     repo::{
-        AdvisorySeverity, AdvisoryStatus, validate_advisory_cvss, validate_advisory_id,
-        validate_advisory_justification, validate_advisory_timestamp,
+        AdvisorySeverity, AdvisoryStatus, validate_advisory_cve, validate_advisory_cvss,
+        validate_advisory_id, validate_advisory_justification, validate_advisory_timestamp,
     },
 };
 
@@ -174,7 +174,7 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
                     let mut seen = BTreeSet::new();
                     for part in raw_cves.split(',') {
                         let cve = part.trim();
-                        validate_advisory_id(cve)
+                        validate_advisory_cve(cve)
                             .with_context(|| format!("invalid advisory CVE/alias {cve:?}"))?;
                         ensure!(
                             seen.insert(cve.to_owned()),

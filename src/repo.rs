@@ -190,6 +190,14 @@ impl AdvisoryStatus {
         *value == Self::Fixed
     }
 
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::NotAffected => "not_affected",
+            Self::UnderInvestigation => "under_investigation",
+        }
+    }
+
     pub(crate) fn parse_kdl(value: &str) -> Result<Self> {
         match value {
             "fixed" => Ok(Self::Fixed),
@@ -273,6 +281,30 @@ pub(crate) fn validate_advisory_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_valid_cve_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("CVE-") else {
+        return false;
+    };
+    let Some((year, number)) = rest.split_once('-') else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && number.len() >= 4
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn validate_advisory_cve(id: &str) -> Result<()> {
+    validate_advisory_id(id)?;
+    if id.starts_with("CVE-") {
+        ensure!(
+            is_valid_cve_id(id),
+            "invalid CVE identifier {id:?} (expected CVE-YYYY-NNNN+)"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_advisory_cvss(cvss: &str) -> Result<()> {
     ensure!(
         !cvss.is_empty() && cvss.len() <= 128 && cvss.bytes().all(|c| (0x21..=0x7e).contains(&c)),
@@ -317,7 +349,7 @@ impl ReleaseAdvisory {
         );
         let mut seen = BTreeSet::new();
         for cve in &self.cves {
-            validate_advisory_id(cve).with_context(|| format!("invalid CVE/alias ID {cve:?}"))?;
+            validate_advisory_cve(cve).with_context(|| format!("invalid CVE/alias ID {cve:?}"))?;
             ensure!(
                 seen.insert(cve.as_str()),
                 "duplicate vulnerability ID {cve:?} on advisory {}",
