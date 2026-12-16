@@ -140,6 +140,14 @@ with SHA-256, and places it under `usr/lib/livepatch/<kernel-build-id>/`. Each
 new cumulative livepatch for the same kernel must include earlier fixes and use
 a new `--module` name.
 
+To keep the module signing key inside an HSM or KMS instead of on disk, pass a
+`pkcs11:` URI to `--signing-key` (forwarded directly to `scripts/sign-file`) or
+pass `--signer PROGRAM` instead of `--signing-key`. An external signer receives
+the unsigned `.ko` bytes on stdin along with `CPS_SIGNER_PROTOCOL=1`,
+`CPS_SIGNER_CONTEXT=kernel-module`, `CPS_SIGNER_ALGORITHM=sha256`, and
+`CPS_SIGNER_CERT=<path>` in its environment, and writes the raw detached
+PKCS#7/CMS signature to stdout for `scripts/sign-file -s` to attach.
+
 > **Warning:** Keep the kernel module signing key outside both the source tree
 > and the published package, and preserve the signed module's exact bytes
 > through packaging.
