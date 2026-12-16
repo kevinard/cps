@@ -1311,13 +1311,30 @@ fn check_system_updates(
             println!("{deferred}");
         }
         for advisory in &report.advisories {
+            let fixed = advisory
+                .fixed
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string);
+            let mut meta = Vec::new();
+            if let Some(severity) = advisory.severity {
+                meta.push(format!("severity: {}", severity.as_str()));
+            }
+            if !advisory.cves.is_empty() {
+                meta.push(advisory.cves.join(", "));
+            }
+            let suffix = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", meta.join("; "))
+            };
             println!(
-                "{} affects cps://{}/{} {}. Fixed in {}. {}",
+                "{}{} affects cps://{}/{} {}. Fixed in {}. {}",
                 advisory.id,
+                suffix,
                 advisory.publisher,
                 advisory.package,
                 advisory.affected,
-                advisory.fixed,
+                fixed,
                 advisory.summary
             );
             if let Some(action) = &advisory.action {

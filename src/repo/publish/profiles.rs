@@ -321,13 +321,15 @@ fn check_advisories(
     previous: Option<&ReleaseProfile>,
     target: &BTreeMap<String, Installed>,
 ) -> Result<Vec<ReleaseAdvisory>> {
+    use crate::repo::AdvisoryStatus;
     let mut advisories = BTreeMap::new();
     for advisory in previous.into_iter().flat_map(|profile| &profile.advisories) {
         if let Some(package) = target.get(&advisory.package)
             && package.published.manifest.publisher == advisory.publisher
         {
             let mut advisory = advisory.clone();
-            advisory.fixed = package.published.manifest.version.clone();
+            advisory.fixed = (advisory.status == AdvisoryStatus::Fixed)
+                .then(|| package.published.manifest.version.clone());
             advisories.insert((advisory.id.clone(), advisory.package.clone()), advisory);
         }
     }
@@ -342,26 +344,36 @@ fn check_advisories(
             })?
             .published
             .manifest;
+        let fixed = (advisory.status == AdvisoryStatus::Fixed).then(|| package.version.clone());
         advisories.insert(
             (advisory.id.clone(), advisory.package.clone()),
             ReleaseAdvisory {
                 id: advisory.id.clone(),
                 package: advisory.package.clone(),
                 publisher: package.publisher.clone(),
+                status: advisory.status,
                 affected: advisory.affected.clone(),
-                fixed: package.version.clone(),
+                fixed,
                 summary: advisory.summary.clone(),
                 action: advisory.action.clone(),
+                cves: advisory.cves.clone(),
+                severity: advisory.severity,
+                cvss: advisory.cvss.clone(),
+                justification: advisory.justification.clone(),
+                published: advisory.published.clone(),
             },
         );
     }
     for advisory in advisories.values() {
-        ensure!(
-            !VersionConstraint::parse(Some(&advisory.affected))?.matches(&advisory.fixed),
-            "advisory {} affects the selected version of {} in profile {name}",
-            advisory.id,
-            advisory.package
-        );
+        advisory.validate()?;
+        if let Some(fixed) = &advisory.fixed {
+            ensure!(
+                !VersionConstraint::parse(Some(&advisory.affected))?.matches(fixed),
+                "advisory {} affects the selected version of {} in profile {name}",
+                advisory.id,
+                advisory.package
+            );
+        }
     }
     Ok(advisories.into_values().collect())
 }

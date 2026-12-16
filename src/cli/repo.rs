@@ -1,5 +1,4 @@
-use super::output::print_json;
-use super::output::print_lines;
+use super::output::{print_json, print_lines, write_json_output};
 use crate::model::Track;
 use crate::{
     ReproducibilityState, archive_build_sources, export_rebuild_inputs, list_obsoletions,
@@ -203,6 +202,23 @@ pub(super) enum RepoCommand {
     Reproducibility {
         #[command(subcommand)]
         command: ReproducibilityCommand,
+    },
+    /// Export signed release profile advisories as a CSAF 2.0 VEX JSON document
+    Csaf {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Signed release profile name
+        #[arg(long)]
+        profile: String,
+        /// Select a historical signed catalog by SHA-256
+        #[arg(long, value_name = "SHA256")]
+        catalog: Option<String>,
+        /// Write the JSON document to this file instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Check that every object a signed catalog reaches is present and intact
     Verify {
@@ -452,6 +468,22 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                     println!("{id}\t{hash}");
                 }
             }
+        }
+        RepoCommand::Csaf {
+            repo,
+            trust_root,
+            profile,
+            catalog,
+            output,
+        } => {
+            let document = crate::export_profile_csaf(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                &profile,
+                catalog.as_deref(),
+            )?;
+            write_json_output(&document, output.as_deref())?;
         }
         RepoCommand::Verify {
             repo,

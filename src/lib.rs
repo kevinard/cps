@@ -8,6 +8,7 @@ mod boot;
 mod build;
 pub mod cli;
 mod clock;
+mod csaf;
 mod debug;
 mod file_caps;
 #[cfg(fuzzing)]
@@ -48,6 +49,7 @@ pub(crate) use build::{
     BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout, develop,
     fetch_toolchain, prepare_git_snapshot_ref,
 };
+pub(crate) use csaf::export_profile_csaf;
 pub(crate) use debug::restore_debug;
 pub(crate) use generate::{
     check_manifest_dependencies, generate_manifest_for_architecture, generated_dependencies,

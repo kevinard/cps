@@ -303,8 +303,31 @@ fn decode_root(
                 pin.publisher
             );
         }
+        for advisory in &profile.advisories {
+            advisory
+                .validate()
+                .with_context(|| format!("invalid signed advisory in profile {name}"))?;
+        }
     }
     Ok(catalog)
+}
+
+pub(crate) fn read_verified_catalog(
+    repo: &Path,
+    publisher: &str,
+    key: &[u8],
+    pinned: Option<&str>,
+) -> Result<(Catalog, String)> {
+    read_pinned_or_current(repo, publisher, key, pinned)
+}
+
+pub(crate) fn load_catalog_packages(repo: &Path, catalog: &mut Catalog) -> Result<Vec<Published>> {
+    catalog.load_all(repo)?;
+    let mut packages = Vec::with_capacity(catalog.entries.len());
+    for (id, entry) in &catalog.entries {
+        packages.push(read_package(repo, &catalog.publisher, id, entry)?);
+    }
+    Ok(packages)
 }
 
 pub(crate) fn snapshot(
