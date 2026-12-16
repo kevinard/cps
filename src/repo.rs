@@ -604,6 +604,10 @@ impl Catalog {
         self.release_profiles.get(name)
     }
 
+    pub(crate) fn attestation_digest(&self, id: &str) -> Option<&str> {
+        self.attestations.get(id).map(String::as_str)
+    }
+
     /// True when the publisher has never published a package.
     fn is_unpublished(&self) -> bool {
         self.layout.committed.is_empty()

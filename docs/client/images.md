@@ -301,6 +301,20 @@ prepared kernels, and pending vendor config proposals under
 `/usr/lib/sysimage/cps/` on the image root's own filesystem so each snapshot
 carries the exact state matching its files.
 
+## Export an SBOM
+
+Export a deterministic CycloneDX 1.6 (default) or SPDX 2.3 JSON SBOM from an
+installed image, a portable image lock, or a verified repository catalog or
+signed release profile:
+
+```sh
+cps image sbom --root image --include-provenance -o image.cdx.json
+cps image sbom --lock desktop.lock.json --format spdx -o image.spdx.json
+cps repo sbom --repo repo --trust-root canopa.trust.json --profile server
+```
+
+Set `SOURCE_DATE_EPOCH` for reproducible timestamps across independent exports.
+
 ## Who may use an image
 
 Because CPS trusts an image's publishers, trust roots, and journal as the

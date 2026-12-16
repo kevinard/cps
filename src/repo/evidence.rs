@@ -48,6 +48,10 @@ impl BuildReceipt {
         &self.history.catalog
     }
 
+    pub(crate) fn attestation(&self) -> &str {
+        &self.attestation
+    }
+
     pub(crate) fn check_attestation(&self, expected: &str) -> Result<()> {
         ensure!(
             self.attestation == expected,

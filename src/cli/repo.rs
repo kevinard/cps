@@ -203,6 +203,29 @@ pub(super) enum RepoCommand {
         #[command(subcommand)]
         command: ReproducibilityCommand,
     },
+    /// Export a CycloneDX or SPDX JSON SBOM for a verified catalog or signed release profile
+    Sbom {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Scope the SBOM to one signed release profile composition
+        #[arg(long)]
+        profile: Option<String>,
+        /// Select a historical signed catalog by SHA-256
+        #[arg(long, value_name = "SHA256")]
+        catalog: Option<String>,
+        /// Output SBOM format
+        #[arg(long, value_enum, default_value_t = crate::SbomFormat::CycloneDx)]
+        format: crate::SbomFormat,
+        /// Include build attestation and catalog digests when available
+        #[arg(long)]
+        include_provenance: bool,
+        /// Write the JSON document to this file instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Export signed release profile advisories as a CSAF 2.0 VEX JSON document
     Csaf {
         #[arg(long)]
@@ -468,6 +491,26 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                     println!("{id}\t{hash}");
                 }
             }
+        }
+        RepoCommand::Sbom {
+            repo,
+            trust_root,
+            profile,
+            catalog,
+            format,
+            include_provenance,
+            output,
+        } => {
+            let document = crate::export_repo_sbom(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                profile.as_deref(),
+                catalog.as_deref(),
+                format,
+                include_provenance,
+            )?;
+            write_json_output(&document, output.as_deref())?;
         }
         RepoCommand::Csaf {
             repo,

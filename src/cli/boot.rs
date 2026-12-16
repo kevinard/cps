@@ -1,11 +1,15 @@
 use super::transaction::load_plan;
-use super::{Exit, args::Image, output::print_json};
+use super::{
+    Exit,
+    args::Image,
+    output::{print_json, write_json_output},
+};
 use crate::system::{self, System};
 use crate::{
-    Activation, BootImage, capture_boot_environment, create_boot_image, create_image,
-    destroy_btrfs_boot_environment, list_boot_environments, mount_boot_environment,
-    pinned_publisher, rename_boot_environment, rollback_btrfs_boot_environment,
-    stage_btrfs_boot_environment, unmount_boot_environment,
+    Activation, BootImage, SbomFormat, capture_boot_environment, create_boot_image, create_image,
+    destroy_btrfs_boot_environment, export_image_sbom, export_lock_sbom, list_boot_environments,
+    mount_boot_environment, pinned_publisher, rename_boot_environment,
+    rollback_btrfs_boot_environment, stage_btrfs_boot_environment, unmount_boot_environment,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -83,6 +87,24 @@ pub(super) enum ImageCommand {
         /// Export the lock and its verified provisioning objects to a new directory
         #[arg(long)]
         export: Option<PathBuf>,
+    },
+    /// Export an SBOM (CycloneDX or SPDX JSON) for an installed image or image lock
+    Sbom {
+        /// Installed image root directory (conflicts with --lock)
+        #[arg(long, conflicts_with = "lock")]
+        root: Option<PathBuf>,
+        /// Portable image lock JSON file (conflicts with --root)
+        #[arg(long, conflicts_with = "root")]
+        lock: Option<PathBuf>,
+        /// Output SBOM format
+        #[arg(long, value_enum, default_value_t = SbomFormat::CycloneDx)]
+        format: SbomFormat,
+        /// Include archived build attestation and catalog digests when available
+        #[arg(long)]
+        include_provenance: bool,
+        /// Write the JSON document to this file instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Write an inactive root and its known-good boot entry to a new copy of a GPT disk
     Disk {
@@ -576,6 +598,23 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
                 _ => anyhow::bail!("select either --lock or --bundle with --config"),
             };
             println!("Created image {id} at {}", root.display());
+        }
+        ImageCommand::Sbom {
+            root,
+            lock,
+            format,
+            include_provenance,
+            output,
+        } => {
+            let document = match lock {
+                Some(lock_path) => export_lock_sbom(&lock_path, format)?,
+                None => export_image_sbom(
+                    root.as_deref().unwrap_or(Path::new("/")),
+                    format,
+                    include_provenance,
+                )?,
+            };
+            write_json_output(&document, output.as_deref())?;
         }
         ImageCommand::Disk {
             btrfs_volume,

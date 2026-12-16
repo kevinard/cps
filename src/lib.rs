@@ -26,6 +26,7 @@ mod orchestrate;
 mod plan;
 mod query;
 mod repo;
+mod sbom;
 mod selinux;
 mod system;
 mod systemd;
@@ -50,6 +51,7 @@ pub(crate) use build::{
     fetch_toolchain, prepare_git_snapshot_ref,
 };
 pub(crate) use csaf::export_profile_csaf;
+pub(crate) use sbom::{SbomFormat, export_image_sbom, export_lock_sbom, export_repo_sbom};
 pub(crate) use debug::restore_debug;
 pub(crate) use generate::{
     check_manifest_dependencies, generate_manifest_for_architecture, generated_dependencies,
