@@ -574,7 +574,63 @@ fn read_only_classification_excludes_mutating_commands() {
         &["apply", "--root", "img", "plan.json"],
         &["image", "lock", "--root", "img", "--export", "out"],
         &["publisher", "mirror", "rank", "--root", "img"],
+        &["tree", "build"],
+        &["tree", "bump", "apps/foo"],
     ] {
         assert!(!parse_cmd(args).is_read_only(), "{args:?}");
+    }
+}
+
+#[test]
+fn tree_subcommands_parse_and_check_is_read_only() {
+    for args in [
+        &["tree", "check"][..],
+        &[
+            "tree",
+            "check",
+            "--distfiles",
+            "--config",
+            "repo.kdl",
+            "--cache",
+            "/tmp/c",
+        ],
+        &["tree", "lint"],
+        &["tree", "bump", "apps/foo", "library/bar"],
+        &["tree", "update-pins"],
+        &["tree", "update-pins", "recipes/apps/foo"],
+        &[
+            "tree",
+            "try",
+            "--upstream",
+            "canopa=../canopa/.cache",
+            "apps/foo",
+        ],
+        &[
+            "tree",
+            "build",
+            "--keep-going",
+            "--check-reproducible",
+            "--key",
+            "k.der",
+            "apps/foo",
+        ],
+        &["tree", "mint-track", "--key", "k.der", "2027"],
+        &[
+            "tree",
+            "resign",
+            "--key",
+            "k.der",
+            "--source-repo",
+            "upstream/repo",
+        ],
+        &["tree", "image", "--root", "img", "apps/foo"],
+    ] {
+        assert!(parse(args).is_ok(), "{args:?}: {:?}", parse(args));
+    }
+    for args in [&["tree", "check"][..], &["tree", "lint"]] {
+        let cmd = Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied()))
+            .unwrap()
+            .command;
+        assert!(cmd.is_read_only(), "{args:?}");
     }
 }

@@ -27,6 +27,7 @@ pub(crate) mod mirror_list;
 pub(crate) mod publish_policy;
 pub(crate) mod publish_release;
 pub(crate) mod signer;
+pub(crate) mod tree;
 pub(crate) mod worker;
 
 /// A kind of KDL document CPS reads, named by its `schema-version` header.
@@ -46,6 +47,7 @@ pub(crate) enum Kind {
     MirrorList,
     PublishPolicy,
     PublishRelease,
+    RecipeTree,
     Signer,
 }
 
@@ -64,6 +66,7 @@ impl Kind {
             Self::MirrorList => "mirror-list",
             Self::PublishPolicy => "publish-policy",
             Self::PublishRelease => "publish-release",
+            Self::RecipeTree => "recipe-tree",
             Self::Signer => "signer",
         }
     }
@@ -82,6 +85,7 @@ impl Kind {
             | Self::MirrorList
             | Self::PublishPolicy
             | Self::PublishRelease
+            | Self::RecipeTree
             | Self::Signer => 1,
         }
     }
