@@ -86,7 +86,7 @@ pub(super) enum ImageCommand {
     },
     /// Write an inactive root and its known-good boot entry to a new copy of a GPT disk
     Disk {
-        /// Directory that becomes the Btrfs top level. It holds only the root, environments, and /var directories.
+        /// Directory that becomes the Btrfs top level. It holds only the declared root, environments, /var, and --subvol directories.
         #[arg(long)]
         btrfs_volume: PathBuf,
         /// Inactive CPS root in the volume directory, written as the root subvolume
@@ -98,6 +98,9 @@ pub(super) enum ImageCommand {
         /// Empty directory in the volume directory, written as the shared /var subvolume that the root's /etc/fstab mounts
         #[arg(long)]
         var: Option<PathBuf>,
+        /// Additional empty top-level subvolume and mount point as DIR:MOUNTPOINT (for example volume/@var-log:/var/log)
+        #[arg(long = "subvol", value_name = "DIR:MOUNTPOINT")]
+        subvolumes: Vec<crate::boot::ExtraSubvolume>,
         /// GPT disk with a systemd-boot ESP and the target Linux filesystem partition
         #[arg(long)]
         disk: PathBuf,
@@ -579,6 +582,7 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
             root,
             environments,
             var,
+            subvolumes,
             disk,
             root_partuuid,
             output,
@@ -591,6 +595,7 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
                 root: &root,
                 environments: &environments,
                 var: var.as_deref(),
+                subvolumes: &subvolumes,
                 disk: &disk,
                 root_partuuid: &root_partuuid,
                 output: &output,

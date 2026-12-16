@@ -46,6 +46,23 @@ When passing `--var`, `/etc/fstab` must have one `btrfs` `/var` entry whose
 source names the root partition (`PARTUUID=`) or the root's image UUID
 (`UUID=`) with `subvol=/@var` (no `subvolid=` or `noauto`).
 
+To isolate additional directories with stricter mount options (for example,
+`/home`, `/var/tmp`, `/var/log`, and `/var/log/audit` with `nodev,nosuid,noexec`),
+create empty sibling directories under `volume/` and pass repeatable
+`--subvol DIR:MOUNTPOINT` arguments alongside matching `/etc/fstab` entries:
+
+```sh
+mkdir -p volume/@home volume/@var-log volume/@var-log-audit volume/@var-tmp
+cps image disk --btrfs-volume volume --root volume/@ \
+    --environments volume/@environments --var volume/@var \
+    --subvol volume/@home:/home \
+    --subvol volume/@var-log:/var/log \
+    --subvol volume/@var-log-audit:/var/log/audit \
+    --subvol volume/@var-tmp:/var/tmp \
+    --disk template.raw --root-partuuid "$root_partuuid" \
+    --output disk.raw --options rw
+```
+
 > **Note (building without root):** Run as root for production images so files
 > carry their manifest owners. If you build unprivileged (like the VM tests),
 > root must adopt the image once on first boot with
