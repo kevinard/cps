@@ -723,7 +723,7 @@ pub(crate) fn rank_publisher_mirrors(
     for (name, repo, sources) in mirrored_publishers(root, names)? {
         let ranked = (|| {
             let _lock = lock_repo(&repo)?;
-            let state = Root::open(&repo.join(".tuf"))?;
+            let state = open_state(&repo)?;
             let ranking = rank(&state, &sources)?;
             write_atomic(
                 &repo.join(".tuf").join(RANKING),
