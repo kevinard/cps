@@ -31,6 +31,7 @@ mod selinux;
 mod system;
 mod systemd;
 mod transport;
+mod tree;
 mod triggers;
 mod verify;
 

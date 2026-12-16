@@ -12,6 +12,7 @@ mod repo;
 #[cfg(test)]
 mod tests;
 mod transaction;
+mod tree;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -79,6 +80,11 @@ enum Command {
     },
     #[command(flatten)]
     Build(build::BuildCommand),
+    /// Check, bump, build, and branch a recipe repository configured by repo.kdl
+    Tree {
+        #[command(subcommand)]
+        command: tree::TreeCommand,
+    },
     /// Publish manifests, build bundles, or releases to a local repository
     Publish {
         #[command(subcommand)]
@@ -97,6 +103,7 @@ fn run(command: Command) -> Result<Exit> {
         Command::Transaction(command) => transaction::run(command),
         Command::Query(command) => query::run(command),
         Command::Build(command) => build::run(command),
+        Command::Tree { command } => tree::run(command),
         Command::Facet { command } => config::run_facet(command),
         Command::Variant { command } => config::run_variant(command),
         Command::Mediator { command } => config::run_mediator(command),
@@ -161,7 +168,9 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ("Images and boot environments", &["image", "boot", "kernel"]),
     (
         "Build packages",
-        &["source", "recipe", "manifest", "build", "develop", "debug"],
+        &[
+            "source", "recipe", "manifest", "build", "develop", "debug", "tree",
+        ],
     ),
     ("Publish packages", &["publish", "repo"]),
 ];
@@ -294,6 +303,9 @@ impl Command {
                 }
                 | Self::Boot {
                     command: boot::BootCommand::List { .. }
+                }
+                | Self::Tree {
+                    command: tree::TreeCommand::Check { .. } | tree::TreeCommand::Lint { .. }
                 }
         )
     }
