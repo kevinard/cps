@@ -4,9 +4,9 @@ mod catalog;
 pub(crate) use catalog::{
     Candidate, CandidateSnapshot, PackageInfo, archived_catalog_hash, candidates, catalog_bytes,
     catalog_index, catalog_objects, catalog_shards, current_end_of_life, current_trust_root,
-    decode_archived_catalog, export_locked_repository, list_obsoletions, read_catalog,
-    read_current_catalog, read_fresh_catalog, read_package, read_selected_catalog, release_profile,
-    snapshot, take_profile,
+    decode_archived_catalog, export_locked_repository, list_obsoletions, load_catalog_packages,
+    read_catalog, read_current_catalog, read_fresh_catalog, read_package, read_selected_catalog,
+    read_verified_catalog, release_profile, snapshot, take_profile,
 };
 use catalog::{candidate_snapshot, catalog_snapshot, read_catalog_with_freshness, read_root};
 
@@ -166,17 +166,243 @@ pub(crate) struct ReleaseProfile {
     pub advisories: Vec<ReleaseAdvisory>,
 }
 
+/// Standard VEX justification labels for `not_affected` advisories (CSAF 2.0 / OpenVEX).
+pub(crate) const VEX_JUSTIFICATIONS: &[&str] = &[
+    "component_not_present",
+    "vulnerable_code_not_present",
+    "vulnerable_code_cannot_be_controlled_by_adversary",
+    "vulnerable_code_not_in_execute_path",
+    "inline_mitigations_already_exist",
+];
+
+/// VEX lifecycle state of a signed release advisory.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AdvisoryStatus {
+    #[default]
+    Fixed,
+    NotAffected,
+    UnderInvestigation,
+}
+
+impl AdvisoryStatus {
+    fn is_default(value: &Self) -> bool {
+        *value == Self::Fixed
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::NotAffected => "not_affected",
+            Self::UnderInvestigation => "under_investigation",
+        }
+    }
+
+    pub(crate) fn parse_kdl(value: &str) -> Result<Self> {
+        match value {
+            "fixed" => Ok(Self::Fixed),
+            "not_affected" | "not-affected" => Ok(Self::NotAffected),
+            "under_investigation" | "under-investigation" => Ok(Self::UnderInvestigation),
+            other => anyhow::bail!(
+                "invalid advisory status {other:?} (expected fixed, not_affected, or under_investigation)"
+            ),
+        }
+    }
+}
+
+/// Qualitative severity of a signed release advisory.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AdvisorySeverity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl AdvisorySeverity {
+    pub(crate) fn parse_kdl(value: &str) -> Result<Self> {
+        match value {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "critical" => Ok(Self::Critical),
+            other => anyhow::bail!(
+                "invalid advisory severity {other:?} (expected low, medium, high, or critical)"
+            ),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseAdvisory {
     pub id: String,
     pub package: String,
     pub publisher: String,
+    #[serde(default, skip_serializing_if = "AdvisoryStatus::is_default")]
+    pub status: AdvisoryStatus,
     pub affected: String,
-    pub fixed: Version,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<Version>,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<AdvisorySeverity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvss: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+}
+
+pub(crate) fn validate_advisory_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
+        "invalid advisory ID {id:?}"
+    );
+    Ok(())
+}
+
+pub(crate) fn is_valid_cve_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("CVE-") else {
+        return false;
+    };
+    let Some((year, number)) = rest.split_once('-') else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && number.len() >= 4
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn validate_advisory_cve(id: &str) -> Result<()> {
+    validate_advisory_id(id)?;
+    if id.starts_with("CVE-") {
+        ensure!(
+            is_valid_cve_id(id),
+            "invalid CVE identifier {id:?} (expected CVE-YYYY-NNNN+)"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_advisory_cvss(cvss: &str) -> Result<()> {
+    ensure!(
+        !cvss.is_empty() && cvss.len() <= 128 && cvss.bytes().all(|c| (0x21..=0x7e).contains(&c)),
+        "invalid advisory CVSS value {cvss:?}"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_advisory_justification(justification: &str) -> Result<()> {
+    ensure!(
+        VEX_JUSTIFICATIONS.contains(&justification),
+        "invalid advisory VEX justification {justification:?} (expected one of: {})",
+        VEX_JUSTIFICATIONS.join(", ")
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_advisory_timestamp(value: &str) -> Result<()> {
+    value
+        .parse::<jiff::Timestamp>()
+        .with_context(|| format!("invalid advisory RFC 3339 timestamp {value:?}"))?;
+    Ok(())
+}
+
+impl ReleaseAdvisory {
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_advisory_id(&self.id)?;
+        validate_name(&self.package).context("invalid advisory package")?;
+        validate_publisher(&self.publisher).context("invalid advisory publisher")?;
+        crate::model::validate_summary(&self.affected).context("invalid advisory range")?;
+        if self.status == AdvisoryStatus::Fixed || self.affected != "*" {
+            crate::model::VersionConstraint::parse(Some(&self.affected))?;
+        }
+        crate::model::validate_summary(&self.summary).context("invalid advisory summary")?;
+        if let Some(action) = &self.action {
+            crate::model::validate_summary(action).context("invalid advisory operator action")?;
+        }
+        ensure!(
+            self.cves.len() <= 32,
+            "advisory {} lists more than 32 external vulnerability IDs",
+            self.id
+        );
+        let mut seen = BTreeSet::new();
+        for cve in &self.cves {
+            validate_advisory_cve(cve).with_context(|| format!("invalid CVE/alias ID {cve:?}"))?;
+            ensure!(
+                seen.insert(cve.as_str()),
+                "duplicate vulnerability ID {cve:?} on advisory {}",
+                self.id
+            );
+        }
+        if let Some(cvss) = &self.cvss {
+            validate_advisory_cvss(cvss)?;
+        }
+        if let Some(published) = &self.published {
+            validate_advisory_timestamp(published)?;
+        }
+        match self.status {
+            AdvisoryStatus::Fixed => {
+                ensure!(
+                    self.fixed.is_some(),
+                    "fixed advisory {} for {} is missing its fixed version",
+                    self.id,
+                    self.package
+                );
+                ensure!(
+                    self.justification.is_none(),
+                    "advisory {} justification is only valid when status is not_affected",
+                    self.id
+                );
+            }
+            AdvisoryStatus::NotAffected => {
+                ensure!(
+                    self.fixed.is_none(),
+                    "not_affected advisory {} for {} must not set a fixed version",
+                    self.id,
+                    self.package
+                );
+                if let Some(justification) = &self.justification {
+                    validate_advisory_justification(justification)?;
+                }
+            }
+            AdvisoryStatus::UnderInvestigation => {
+                ensure!(
+                    self.fixed.is_none(),
+                    "under_investigation advisory {} for {} must not set a fixed version",
+                    self.id,
+                    self.package
+                );
+                ensure!(
+                    self.justification.is_none(),
+                    "advisory {} justification is only valid when status is not_affected",
+                    self.id
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ReleaseProfile {
@@ -331,7 +557,6 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn track(&self) -> &Track {
         &self.track
     }
@@ -399,9 +624,16 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
+    }
+
+    pub(crate) fn release_profile(&self, name: &str) -> Option<&ReleaseProfile> {
+        self.release_profiles.get(name)
+    }
+
+    pub(crate) fn attestation_digest(&self, id: &str) -> Option<&str> {
+        self.attestations.get(id).map(String::as_str)
     }
 
     /// True when the publisher has never published a package.

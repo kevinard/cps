@@ -98,6 +98,18 @@
 .B \&\-\-expect\-root\-key <SHA256>
 \&With an HTTPS mirror URL: require exactly these root key SHA\-256 fingerprints instead of asking (repeat for each root key)
 .TP
+.B \&\-\-ca\-cert <FILE>
+\&Additional PEM CA bundle trusted when connecting to HTTPS mirrors
+.TP
+.B \&\-\-client\-cert <FILE>
+\&Client TLS certificate PEM file for mTLS authentication
+.TP
+.B \&\-\-client\-key <FILE>
+\&Client TLS private key PEM file for mTLS authentication (mode 0600)
+.TP
+.B \&\-\-bearer\-token\-file <FILE>
+\&File containing an HTTP Bearer token for authenticated mirrors (mode 0600)
+.TP
 .B \&\-h, \-\-help
 \&Print help
 .SS "\&cps publisher set\-repository"

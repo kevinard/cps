@@ -1,5 +1,4 @@
-use super::output::print_json;
-use super::output::print_lines;
+use super::output::{print_json, print_lines, write_json_output};
 use crate::model::Track;
 use crate::{
     ReproducibilityState, archive_build_sources, export_rebuild_inputs, list_obsoletions,
@@ -17,6 +16,7 @@ use std::{
 };
 
 mod client;
+pub(super) use client::MirrorAuthArgs;
 mod server;
 
 const BRANCH_EXAMPLES: &str = "Examples:
@@ -203,6 +203,52 @@ pub(super) enum RepoCommand {
     Reproducibility {
         #[command(subcommand)]
         command: ReproducibilityCommand,
+    },
+    /// Export a CycloneDX or SPDX JSON SBOM for a verified catalog or signed release profile
+    Sbom {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Scope the SBOM to one signed release profile composition
+        #[arg(long)]
+        profile: Option<String>,
+        /// Select a historical signed catalog by SHA-256
+        #[arg(long, value_name = "SHA256")]
+        catalog: Option<String>,
+        /// Companion repository and trust root for profiles with companion publishers (REPO:TRUST_ROOT)
+        #[arg(long = "companion", value_name = "REPO:TRUST_ROOT")]
+        companions: Vec<crate::CompanionRepo>,
+        /// Output SBOM format
+        #[arg(long, value_enum, default_value_t = crate::SbomFormat::CycloneDx)]
+        format: crate::SbomFormat,
+        /// Include build attestation and catalog digests when available
+        #[arg(long)]
+        include_provenance: bool,
+        /// Write the JSON document to this file instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Export signed release profile advisories as a CSAF 2.0 VEX JSON document
+    Csaf {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Signed release profile name
+        #[arg(long)]
+        profile: String,
+        /// Select a historical signed catalog by SHA-256
+        #[arg(long, value_name = "SHA256")]
+        catalog: Option<String>,
+        /// Companion repository and trust root for profiles with companion publishers (REPO:TRUST_ROOT)
+        #[arg(long = "companion", value_name = "REPO:TRUST_ROOT")]
+        companions: Vec<crate::CompanionRepo>,
+        /// Write the JSON document to this file instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Check that every object a signed catalog reaches is present and intact
     Verify {
@@ -452,6 +498,46 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                     println!("{id}\t{hash}");
                 }
             }
+        }
+        RepoCommand::Sbom {
+            repo,
+            trust_root,
+            profile,
+            catalog,
+            companions,
+            format,
+            include_provenance,
+            output,
+        } => {
+            let document = crate::export_repo_sbom(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                profile.as_deref(),
+                catalog.as_deref(),
+                &companions,
+                format,
+                include_provenance,
+            )?;
+            write_json_output(&document, output.as_deref())?;
+        }
+        RepoCommand::Csaf {
+            repo,
+            trust_root,
+            profile,
+            catalog,
+            companions,
+            output,
+        } => {
+            let document = crate::export_profile_csaf(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                &profile,
+                catalog.as_deref(),
+                &companions,
+            )?;
+            write_json_output(&document, output.as_deref())?;
         }
         RepoCommand::Verify {
             repo,

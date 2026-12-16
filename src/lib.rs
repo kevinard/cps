@@ -8,6 +8,7 @@ mod boot;
 mod build;
 pub mod cli;
 mod clock;
+mod csaf;
 mod debug;
 mod file_caps;
 #[cfg(fuzzing)]
@@ -25,6 +26,7 @@ mod orchestrate;
 mod plan;
 mod query;
 mod repo;
+mod sbom;
 mod selinux;
 mod system;
 mod systemd;
@@ -48,6 +50,7 @@ pub(crate) use build::{
     BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout, develop,
     fetch_toolchain, prepare_git_snapshot_ref,
 };
+pub(crate) use csaf::{CompanionRepo, export_profile_csaf};
 pub(crate) use debug::restore_debug;
 pub(crate) use generate::{
     check_manifest_dependencies, generate_manifest_for_architecture, generated_dependencies,
@@ -79,6 +82,7 @@ pub(crate) use repo::{
     record_reproducible_rebuild, release, repository_publisher, resign_catalog, rotate_trust,
     show_trust, sign_trust, verify_rebuild, widen_rollout, withdraw_package,
 };
+pub(crate) use sbom::{SbomFormat, export_image_sbom, export_lock_sbom, export_repo_sbom};
 pub(crate) use verify::{
     verify, verify_elf_runtime, verify_pristine, verify_quick, verify_selected,
 };

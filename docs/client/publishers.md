@@ -94,6 +94,35 @@ region "eu"
 signed-mirrors #true
 ```
 
+For private, air-gapped, or subscription-gated HTTPS mirrors, add a local
+`auth` block pointing to absolute paths for a private CA bundle, mTLS client
+certificate and key, or a bearer token file (never embedded inline, and ignored
+in signed publisher lists):
+
+```kdl
+schema-version 1 kind="mirror-list"
+mirror "https://packages.internal.example.eu/canopa/"
+signed-mirrors #false
+auth {
+    ca-cert "/etc/cps/pki/ca.pem"
+    client-cert "/etc/cps/pki/node.crt"
+    client-key "/etc/cps/pki/node.key"
+    bearer-token-file "/etc/cps/pki/canopa.token"
+}
+```
+
+CPS requires `signed-mirrors #false` whenever client credentials (`client-cert`/
+`client-key` or `bearer-token-file`) are configured, and skips signed public
+mirrors when CLI credentials are active so secrets are never sent to third-party
+mirrors (CA-only `ca-cert` configs carry no secrets and keep signed failover).
+`client-key` and `bearer-token-file` must be regular files with no group or
+world permissions (`chmod 600`), credentials are never exported in locks or
+offline bundles, and CPS continues to verify every TUF and publisher signature.
+Explicit `cps repo sync` and `cps publisher add` calls accept the same settings
+as `--ca-cert`, `--client-cert`, `--client-key`, and `--bearer-token-file`,
+resolving relative paths to absolute paths and binding cached credentials to the
+mirror's origin across refreshes and same-origin track switches.
+
 Changes take effect on the next operation. Each refresh or fetch tries up to
 **five** candidates with independent deadlines, failing over on outages,
 timeouts, missing files, or verification/expiry/rollback errors. If every

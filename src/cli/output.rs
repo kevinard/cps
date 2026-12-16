@@ -1,7 +1,11 @@
 use crate::PackageChange;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::io::{self, IsTerminal, Write};
+use std::{
+    fs,
+    io::{self, IsTerminal, Write},
+    path::Path,
+};
 
 pub(super) fn print_package_changes(changes: &[PackageChange]) {
     let mut out = io::stdout().lock();
@@ -32,6 +36,18 @@ pub(super) fn print_json(value: &impl Serialize) -> Result<()> {
     serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     Ok(())
+}
+
+pub(super) fn write_json_output(value: &impl Serialize, output: Option<&Path>) -> Result<()> {
+    match output {
+        Some(path) => {
+            let mut bytes = serde_json::to_vec_pretty(value)?;
+            bytes.push(b'\n');
+            fs::write(path, bytes)
+                .with_context(|| format!("writing JSON output to {}", path.display()))
+        }
+        None => print_json(value),
+    }
 }
 
 pub(super) fn print_lines(lines: Vec<String>, json: bool) -> Result<()> {

@@ -24,6 +24,7 @@ The transaction and recovery model below applies equally to
 - [Replace a directory with a file or symlink](#replace-a-directory-with-a-file-or-symlink)
 - [Inspect transaction history](#inspect-transaction-history)
 - [Verify an image and locate its state](#verify-an-image-and-locate-its-state)
+- [Export an SBOM](#export-an-sbom)
 - [Who may use an image](#who-may-use-an-image)
 - [Reconcile or remove packages](#reconcile-or-remove-packages)
 - [Repair files or restore vendor defaults](#repair-files-or-restore-vendor-defaults)
@@ -300,6 +301,22 @@ Every image stores its SQLite database (`state.sqlite`), staging directory,
 prepared kernels, and pending vendor config proposals under
 `/usr/lib/sysimage/cps/` on the image root's own filesystem so each snapshot
 carries the exact state matching its files.
+
+## Export an SBOM
+
+Export a deterministic CycloneDX 1.6 (default) or SPDX 2.3 JSON SBOM from an
+installed image, a portable image lock, or a verified repository catalog or
+signed release profile:
+
+```sh
+cps image sbom --root image --include-provenance -o image.cdx.json
+cps image sbom --lock desktop.lock.json --format spdx -o image.spdx.json
+cps repo sbom --repo repo --trust-root canopa.trust.json --profile server
+```
+
+For signed profiles that include companion publishers, pass repeatable
+`--companion REPO:TRUST_ROOT` arguments to `cps repo sbom`. Set
+`SOURCE_DATE_EPOCH` for reproducible timestamps across independent exports.
 
 ## Who may use an image
 

@@ -360,7 +360,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     assert!(error.downcast_ref::<PhasedUpdateDeferred>().is_some());
     assert_eq!(advisories.len(), 1);
     assert_eq!(advisories[0].publisher, "seed");
-    assert_eq!(advisories[0].fixed.to_string(), "2.0.0-0");
+    assert_eq!(advisories[0].fixed.as_ref().unwrap().to_string(), "2.0.0-0");
     let boot_one = f.dir.path().join("boot-one");
     let boot_two = f.dir.path().join("boot-two");
     for (source, target, package) in [
@@ -965,6 +965,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
                 url,
                 tuf_root: &anchor,
                 cache,
+                auth: None,
             },
             key,
             &Default::default(),
@@ -2179,5 +2180,235 @@ publisher "canopa" {{
     crate::boot::stage_directory_copy(&f.root, &staged, &upgrade)?;
     assert_eq!(fs::read_to_string(staged.join(payload))?, "new");
     assert_eq!(fs::read_to_string(f.root.join(payload))?, "old");
+    Ok(())
+}
+
+#[test]
+fn vex_advisories_gate_only_on_fixed_entries_and_export_csaf() -> Result<()> {
+    let f = Fixture::new()?;
+    let publish_profile = |policy: &str| -> Result<String> {
+        fs::write(f.repo.join("publish-policy.kdl"), policy)?;
+        let base = fs::read_to_string(f.repo.join("current"))?;
+        let release = f.dir.path().join("refresh.kdl");
+        fs::write(
+            &release,
+            format!(
+                "schema-version 1 kind=\"publish-release\"\nrelease \"canopa\" base-sha256={:?} refresh-profiles=#true\n",
+                base.trim()
+            ),
+        )?;
+        publish_release(&f.repo, &f.private, &release)
+    };
+
+    f.package("library/runtime", "1.0.0-0", String::new())?;
+    f.package("library/runtime", "2.0.0-0", String::new())?;
+    f.package("library/unchanged", "1.0.0-0", String::new())?;
+    let first = publish_profile(
+        r#"schema-version 1 kind="publish-policy"
+publisher "canopa" {
+    builder-key "unused.der"
+    profile "server" architecture="x86_64" {
+        package "library/runtime@1.0.0-0"
+        package "library/unchanged@1.0.0-0"
+        advisory "CPS-2026-VEX-1" package="library/runtime" status="not_affected" \
+            cve="CVE-2026-99999" justification="vulnerable_code_not_present" \
+            published="2026-12-15T00:00:00Z" \
+            summary="Optional feature disabled in Canopa build"
+        advisory "CPS-2026-VEX-2" package="library/unchanged" status="under_investigation" \
+            cve="CVE-2026-88888" severity="medium" \
+            summary="Evaluating upstream disclosure"
+    }
+}
+"#,
+    )?;
+    let config = f.dir.path().join("image.kdl");
+    fs::write(
+        &config,
+        format!(
+            r#"schema-version 1 kind="image-config"
+architecture "x86_64"
+release-profile "server"
+publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
+"#,
+            f.repo, f.trust
+        ),
+    )?;
+    create_configured_image(&f.root, &config)?;
+    apply(&f.root, &plan(&f.root, Request::InstallProfile)?)?;
+
+    // Neither not_affected nor under_investigation triggers matching_advisories.
+    assert!(crate::plan::matching_advisories(&f.root)?.is_empty());
+
+    // Bump library/runtime to 2.0.0-0 with a fixed advisory; leave library/unchanged as-is.
+    let second = publish_profile(&format!(
+        r#"schema-version 1 kind="publish-policy"
+publisher "canopa" {{
+    builder-key "unused.der"
+    profile "server" architecture="x86_64" upgrade-from-sha256="{first}" {{
+        package "library/runtime@2.0.0-0"
+        package "library/unchanged@1.0.0-0"
+        advisory "CPS-2026-FIX-1" package="library/runtime" affected="<2.0.0-0" \
+            cve="CVE-2026-12345,GHSA-1111-2222-3333" severity="high" \
+            cvss="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" \
+            published="2026-12-16T00:00:00Z" \
+            summary="Memory safety fix" action="Restart server daemons"
+    }}
+}}
+"#
+    ))?;
+
+    let matching = crate::plan::matching_advisories(&f.root)?;
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].id, "CPS-2026-FIX-1");
+    assert_eq!(
+        matching[0].cves,
+        vec!["CVE-2026-12345", "GHSA-1111-2222-3333"]
+    );
+    assert_eq!(matching[0].fixed.as_ref().unwrap().to_string(), "2.0.0-0");
+
+    let csaf =
+        crate::export_profile_csaf(&f.repo, "canopa", &f.trust, "server", Some(&second), &[])?;
+    assert_eq!(csaf["document"]["csaf_version"], "2.0");
+    assert_eq!(csaf["document"]["category"], "csaf_vex");
+    let vulns = csaf["vulnerabilities"].as_array().unwrap();
+    // CPS-2026-VEX-1 on library/runtime was dropped when library/runtime changed to 2.0.0-0;
+    // CPS-2026-VEX-2 on library/unchanged carried forward; CPS-2026-FIX-1 was added.
+    assert_eq!(vulns.len(), 2);
+    assert!(vulns.iter().any(|v| {
+        v["cve"] == "CVE-2026-12345"
+            && v["product_status"]["fixed"].is_array()
+            && v["scores"][0]["cvss_v3"]["baseScore"] == 9.8
+    }));
+    assert!(!vulns.iter().any(|v| v["cve"] == "CVE-2026-99999"));
+    assert!(vulns.iter().any(|v| {
+        v["cve"] == "CVE-2026-88888" && v["product_status"]["under_investigation"].is_array()
+    }));
+    Ok(())
+}
+
+#[test]
+fn profile_sbom_and_csaf_require_and_resolve_companion_catalogs() -> Result<()> {
+    let f = Fixture::new()?;
+    let companion = Fixture::new()?;
+    companion.file("usr/lib/libssl.so", "ssl", "0644", "")?;
+    let comp_manifest = crate::generate_manifest_for_architecture(
+        &companion.proto,
+        "seed",
+        "library/openssl",
+        "3.4.0-1",
+        "root",
+        "root",
+        Some("x86_64"),
+    )?;
+    fs::write(&companion.recipe, comp_manifest)?;
+    companion.trust_publisher("seed")?;
+    publish(
+        &companion.repo,
+        &companion.proto,
+        &companion.recipe,
+        &companion.private,
+    )?;
+    let companion_pin = fs::read_to_string(companion.repo.join("current"))?;
+    f.package(
+        "apps/server",
+        "1.0.0-1",
+        "    require \"library/openssl\"\n".into(),
+    )?;
+    fs::write(
+        f.repo.join("publish-policy.kdl"),
+        format!(
+            r#"schema-version 1 kind="publish-policy"
+publisher "canopa" {{
+    builder-key "unused.der"
+    profile "server" architecture="x86_64" {{
+        publisher "seed" catalog-sha256={:?} {{
+            repository {:?}
+            trust-root {:?}
+        }}
+        package "apps/server"
+        advisory "CPS-2026-COMP-1" package="library/openssl" status="not_affected" \
+            cve="CVE-2026-77777" justification="vulnerable_code_not_present" \
+            summary="Companion package unaffected in this build"
+    }}
+}}
+"#,
+            companion_pin.trim(),
+            companion.repo,
+            companion.trust,
+        ),
+    )?;
+    let base = fs::read_to_string(f.repo.join("current"))?;
+    let release = f.dir.path().join("refresh.kdl");
+    fs::write(
+        &release,
+        format!(
+            "schema-version 1 kind=\"publish-release\"\nrelease \"canopa\" base-sha256={:?} refresh-profiles=#true\n",
+            base.trim()
+        ),
+    )?;
+    let catalog_hash = publish_release(&f.repo, &f.private, &release)?;
+
+    // Without --companion, SBOM and CSAF must fail instead of silently omitting companion packages.
+    let sbom_err = crate::export_repo_sbom(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        Some("server"),
+        Some(&catalog_hash),
+        &[],
+        crate::SbomFormat::CycloneDx,
+        false,
+    )
+    .unwrap_err();
+    assert!(format!("{sbom_err:#}").contains("--companion"));
+    let csaf_err = crate::export_profile_csaf(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        "server",
+        Some(&catalog_hash),
+        &[],
+    )
+    .unwrap_err();
+    assert!(format!("{csaf_err:#}").contains("--companion"));
+
+    // With --companion, both resolve the companion package with exact version and digest.
+    let companions = [crate::CompanionRepo {
+        repo: companion.repo.clone(),
+        trust_root: companion.trust.clone(),
+    }];
+    let sbom = crate::export_repo_sbom(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        Some("server"),
+        Some(&catalog_hash),
+        &companions,
+        crate::SbomFormat::CycloneDx,
+        false,
+    )?;
+    let names: Vec<&str> = sbom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["apps/server", "library/openssl"]);
+
+    let csaf = crate::export_profile_csaf(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        "server",
+        Some(&catalog_hash),
+        &companions,
+    )?;
+    let products = csaf["product_tree"]["full_product_names"]
+        .as_array()
+        .unwrap();
+    assert!(products.iter().any(|p| {
+        p["product_id"] == "cps:seed:library/openssl@3.4.0-1"
+            && p["product_identification_helper"]["hashes"].is_array()
+    }));
     Ok(())
 }

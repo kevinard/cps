@@ -26,6 +26,8 @@ nothing matches.
 | `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff |
 | `kernel livepatch status` | The running kernel's `release`, `build_id` when available, `supported` flag, and `patches` with their `enabled` and `transition` flags |
 | `image diff` | Both images' metadata and their package and path changes |
+| `image sbom`, `repo sbom` | Deterministic CycloneDX 1.6 (default) or SPDX 2.3 JSON SBOM for an installed image, image lock, catalog, or signed release profile |
+| `repo csaf` | CSAF 2.0 `csaf_vex` JSON document for a signed release profile's advisories and VEX statements |
 | `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, `changes`, optional `payloads_cached` and `download_bytes` when updates are available, and optional `staged_trial` when a pending auto-staged trial already matches the planned upgrade, and optional `end_of_life`, an array of ended tracks with `publisher`, `track`, and `successor` |
 | `recipe order` | An array of recipes, each with its packages and the recipes it follows |
 | `recipe rebuilds` | The changed packages, the packages to rebuild, and their recipes |

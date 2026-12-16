@@ -192,16 +192,40 @@ cps upgrade --root image --force-rollout -n --save-plan upgrade.json
 
 ## Security advisories
 
-Attach security advisories inside the profile that ships the fix:
+Attach security advisories (including VEX statements) inside the profile:
 
 ```kdl
-advisory "CPS-2026-01" package="library/runtime" affected="<2.0.0-0" summary="Runtime security fix" action="Restart dependent applications"
+advisory "CPS-2026-01" package="library/runtime" affected="<2.0.0-0" \
+    cve="CVE-2026-12345" severity="high" \
+    cvss="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" \
+    published="2026-12-15T00:00:00Z" \
+    summary="Runtime security fix" action="Restart dependent applications"
+
+advisory "CPS-2026-02" package="library/runtime" status="not_affected" \
+    cve="CVE-2026-99999" justification="vulnerable_code_not_present" \
+    summary="Affected optional module is disabled in this build"
 ```
 
 At publication time, CPS verifies that `package` is in the resolved composition
-and outside the `affected` range (`id` is 1–64 bytes of `[A-Za-z0-9._-]`;
-`affected`, `summary`, and optional `action` are single lines up to 256 bytes).
-Clients see matching advisories in `cps upgrade --check`, even while a rollout
-is deferred. Later releases carry the advisory forward automatically (and reject
-versions matching `affected`); redeclare with the same `id` and `package` to
-revise the notice.
+and, for `status="fixed"` (the default), outside the `affected` range (`id` is
+1–64 bytes of `[A-Za-z0-9._-]`; `affected`, `summary`, and optional `action`
+are single lines up to 256 bytes; `cve` accepts a comma-separated list of up to
+32 external IDs; `severity` is `low`, `medium`, `high`, or `critical`;
+`status` is `fixed`, `not_affected`, or `under_investigation`; `justification`
+uses standard CSAF/OpenVEX labels and is allowed only with `not_affected`).
+
+Clients see matching `fixed` advisories in `cps upgrade --check`, even while a
+rollout is deferred, and `advisories-only` unattended upgrades gate solely on
+matching `fixed` advisories (never `not_affected` or `under_investigation` VEX
+notices). Later releases carry `fixed` advisories forward automatically (and
+reject versions matching `affected`); `not_affected` and `under_investigation`
+statements carry forward only while the package build is unchanged unless
+restated in `publish-policy.kdl`. Redeclare with the same `id` and `package` to
+revise a notice.
+
+To export a profile's signed advisories as a CSAF 2.0 VEX JSON document (pass
+`--companion REPO:TRUST_ROOT` for any companion publishers in the profile):
+
+```sh
+cps repo csaf --repo repo --trust-root canopa.trust.json --profile server
+```

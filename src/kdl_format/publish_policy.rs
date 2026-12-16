@@ -11,6 +11,10 @@ use crate::{
     model::{
         PackageSpec, Version, validate_digest, validate_name, validate_path, validate_publisher,
     },
+    repo::{
+        AdvisorySeverity, AdvisoryStatus, validate_advisory_cve, validate_advisory_cvss,
+        validate_advisory_id, validate_advisory_justification, validate_advisory_timestamp,
+    },
 };
 
 use super::{Fields, PublisherConfig, document, one, publisher_config, schema};
@@ -51,9 +55,15 @@ pub(crate) struct Profile {
 pub(crate) struct ProfileAdvisory {
     pub id: String,
     pub package: String,
+    pub status: AdvisoryStatus,
     pub affected: String,
     pub summary: String,
     pub action: Option<String>,
+    pub cves: Vec<String>,
+    pub severity: Option<AdvisorySeverity>,
+    pub cvss: Option<String>,
+    pub justification: Option<String>,
+    pub published: Option<String>,
 }
 
 pub(crate) fn validate_elf_dirs(arch: &str, dirs: &[String]) -> Result<()> {
@@ -119,29 +129,83 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
                 let fields = Fields::read(
                     child,
                     1,
-                    &["package", "affected", "summary", "action"],
+                    &[
+                        "package",
+                        "affected",
+                        "summary",
+                        "action",
+                        "status",
+                        "cve",
+                        "severity",
+                        "cvss",
+                        "justification",
+                        "published",
+                    ],
                     false,
                 )?;
                 let id = fields.string_arg(0)?;
-                ensure!(
-                    !id.is_empty()
-                        && id.len() <= 64
-                        && id
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
-                    "invalid advisory ID {id:?}"
-                );
+                validate_advisory_id(&id)?;
                 let package = fields.required_string("package")?;
                 validate_name(&package)?;
-                let affected = fields.required_string("affected")?;
+                let status = match fields.string("status")? {
+                    Some(raw) => AdvisoryStatus::parse_kdl(&raw)?,
+                    None => AdvisoryStatus::Fixed,
+                };
+                let affected = match fields.string("affected")? {
+                    Some(range) => range,
+                    None if status == AdvisoryStatus::Fixed => {
+                        bail!("advisory {id} missing required affected property")
+                    }
+                    None => "*".to_owned(),
+                };
                 crate::model::validate_summary(&affected).context("invalid advisory range")?;
-                crate::model::VersionConstraint::parse(Some(&affected))?;
+                if status == AdvisoryStatus::Fixed || affected != "*" {
+                    crate::model::VersionConstraint::parse(Some(&affected))?;
+                }
                 let summary = fields.required_string("summary")?;
                 crate::model::validate_summary(&summary).context("invalid advisory summary")?;
                 let action = fields.string("action")?;
                 if let Some(action) = &action {
                     crate::model::validate_summary(action)
                         .context("invalid advisory operator action")?;
+                }
+                let mut cves = Vec::new();
+                if let Some(raw_cves) = fields.string("cve")? {
+                    let mut seen = BTreeSet::new();
+                    for part in raw_cves.split(',') {
+                        let cve = part.trim();
+                        validate_advisory_cve(cve)
+                            .with_context(|| format!("invalid advisory CVE/alias {cve:?}"))?;
+                        ensure!(
+                            seen.insert(cve.to_owned()),
+                            "duplicate CVE/alias {cve:?} on advisory {id}"
+                        );
+                        cves.push(cve.to_owned());
+                    }
+                    ensure!(
+                        cves.len() <= 32,
+                        "advisory {id} lists more than 32 CVE/alias IDs"
+                    );
+                }
+                let severity = fields
+                    .string("severity")?
+                    .map(|raw| AdvisorySeverity::parse_kdl(&raw))
+                    .transpose()?;
+                let cvss = fields.string("cvss")?;
+                if let Some(cvss) = &cvss {
+                    validate_advisory_cvss(cvss)?;
+                }
+                let justification = fields.string("justification")?;
+                if let Some(justification) = &justification {
+                    ensure!(
+                        status == AdvisoryStatus::NotAffected,
+                        "advisory {id} justification requires status=\"not_affected\""
+                    );
+                    validate_advisory_justification(justification)?;
+                }
+                let published = fields.string("published")?;
+                if let Some(published) = &published {
+                    validate_advisory_timestamp(published)?;
                 }
                 ensure!(
                     advisories
@@ -150,9 +214,15 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
                             ProfileAdvisory {
                                 id,
                                 package,
+                                status,
                                 affected,
                                 summary,
-                                action
+                                action,
+                                cves,
+                                severity,
+                                cvss,
+                                justification,
+                                published,
                             }
                         )
                         .is_none(),

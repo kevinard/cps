@@ -27,6 +27,9 @@ pub(super) fn matching_advisories(
 ) -> Result<Vec<ReleaseAdvisory>> {
     let mut matching = Vec::new();
     for advisory in &profile.advisories {
+        if advisory.status != crate::repo::AdvisoryStatus::Fixed {
+            continue;
+        }
         if let Some(installed) = state.installed.get(&advisory.package) {
             let manifest = &installed.published.manifest;
             if manifest.publisher == advisory.publisher

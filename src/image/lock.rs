@@ -276,6 +276,18 @@ impl ImageLock {
         Ok(())
     }
 
+    /// Iterate over locked packages as `(name, publisher, version, manifest_sha256)`.
+    pub(crate) fn locked_packages(&self) -> impl Iterator<Item = (&str, &str, &Version, &str)> {
+        self.packages.iter().map(|(name, pkg)| {
+            (
+                name.as_str(),
+                pkg.publisher.as_str(),
+                &pkg.version,
+                pkg.manifest_sha256.as_str(),
+            )
+        })
+    }
+
     /// The lock's composition policy. Locked provisioning reproduces it exactly.
     pub(crate) fn policy(&self) -> ImagePolicy {
         ImagePolicy {

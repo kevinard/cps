@@ -1,11 +1,15 @@
 use super::transaction::load_plan;
-use super::{Exit, args::Image, output::print_json};
+use super::{
+    Exit,
+    args::Image,
+    output::{print_json, write_json_output},
+};
 use crate::system::{self, System};
 use crate::{
-    Activation, BootImage, capture_boot_environment, create_boot_image, create_image,
-    destroy_btrfs_boot_environment, list_boot_environments, mount_boot_environment,
-    pinned_publisher, rename_boot_environment, rollback_btrfs_boot_environment,
-    stage_btrfs_boot_environment, unmount_boot_environment,
+    Activation, BootImage, SbomFormat, capture_boot_environment, create_boot_image, create_image,
+    destroy_btrfs_boot_environment, export_image_sbom, export_lock_sbom, list_boot_environments,
+    mount_boot_environment, pinned_publisher, rename_boot_environment,
+    rollback_btrfs_boot_environment, stage_btrfs_boot_environment, unmount_boot_environment,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -84,9 +88,27 @@ pub(super) enum ImageCommand {
         #[arg(long)]
         export: Option<PathBuf>,
     },
+    /// Export an SBOM (CycloneDX or SPDX JSON) for an installed image or image lock
+    Sbom {
+        /// Installed image root directory (conflicts with --lock)
+        #[arg(long, conflicts_with = "lock")]
+        root: Option<PathBuf>,
+        /// Portable image lock JSON file (conflicts with --root)
+        #[arg(long, conflicts_with = "root")]
+        lock: Option<PathBuf>,
+        /// Output SBOM format
+        #[arg(long, value_enum, default_value_t = SbomFormat::CycloneDx)]
+        format: SbomFormat,
+        /// Include archived build attestation and catalog digests when available
+        #[arg(long, conflicts_with = "lock")]
+        include_provenance: bool,
+        /// Write the JSON document to this file instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Write an inactive root and its known-good boot entry to a new copy of a GPT disk
     Disk {
-        /// Directory that becomes the Btrfs top level. It holds only the root, environments, and /var directories.
+        /// Directory that becomes the Btrfs top level. It holds only the declared root, environments, /var, and --subvol directories.
         #[arg(long)]
         btrfs_volume: PathBuf,
         /// Inactive CPS root in the volume directory, written as the root subvolume
@@ -98,6 +120,9 @@ pub(super) enum ImageCommand {
         /// Empty directory in the volume directory, written as the shared /var subvolume that the root's /etc/fstab mounts
         #[arg(long)]
         var: Option<PathBuf>,
+        /// Additional empty top-level subvolume and mount point as DIR:MOUNTPOINT (for example volume/@var-log:/var/log)
+        #[arg(long = "subvol", value_name = "DIR:MOUNTPOINT")]
+        subvolumes: Vec<crate::boot::ExtraSubvolume>,
         /// GPT disk with a systemd-boot ESP and the target Linux filesystem partition
         #[arg(long)]
         disk: PathBuf,
@@ -574,11 +599,29 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
             };
             println!("Created image {id} at {}", root.display());
         }
+        ImageCommand::Sbom {
+            root,
+            lock,
+            format,
+            include_provenance,
+            output,
+        } => {
+            let document = match lock {
+                Some(lock_path) => export_lock_sbom(&lock_path, format)?,
+                None => export_image_sbom(
+                    root.as_deref().unwrap_or(Path::new("/")),
+                    format,
+                    include_provenance,
+                )?,
+            };
+            write_json_output(&document, output.as_deref())?;
+        }
         ImageCommand::Disk {
             btrfs_volume,
             root,
             environments,
             var,
+            subvolumes,
             disk,
             root_partuuid,
             output,
@@ -591,6 +634,7 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
                 root: &root,
                 environments: &environments,
                 var: var.as_deref(),
+                subvolumes: &subvolumes,
                 disk: &disk,
                 root_partuuid: &root_partuuid,
                 output: &output,

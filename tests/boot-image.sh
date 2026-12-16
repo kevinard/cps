@@ -273,3 +273,19 @@ btrfs restore -S -x -m -r "$(subvolume_id @)" var.btrfs restored-var ||
 test -d restored-var/var && test -z "$(ls -A restored-var/var)" ||
     fail 'restored-var/var is missing or non-empty'
 echo 'Verified the shared /var subvolume beside the root'
+
+# Additional top-level subvolumes for hardened mount layouts.
+mkdir volume/@var-log volume/@home
+printf 'PARTUUID=%s / btrfs defaults 0 0\nPARTUUID=%s /var btrfs nodev,nosuid,subvol=/@var 0 0\nPARTUUID=%s /var/log btrfs nodev,nosuid,noexec,subvol=/@var-log 0 0\nPARTUUID=%s /home btrfs nodev,nosuid,noexec,subvol=/@home 0 0\n' \
+    "$root_uuid" "$root_uuid" "$root_uuid" "$root_uuid" > "$root/etc/fstab"
+image hardened.raw template.raw --var volume/@var \
+    --subvol volume/@var-log:/var/log --subvol volume/@home:/home >/dev/null
+partition hardened.raw hardened.btrfs
+if ! btrfs_check_out=$(btrfs check --readonly hardened.btrfs 2>&1); then
+    printf '%s\n' "$btrfs_check_out" >&2
+    fail 'btrfs check --readonly hardened.btrfs failed'
+fi
+btrfs inspect-internal dump-tree -t root hardened.btrfs > root-tree.txt
+test -n "$(subvolume_id @var)" -a -n "$(subvolume_id @var-log)" -a -n "$(subvolume_id @home)" ||
+    fail 'missing extra subvolume IDs in hardened.btrfs'
+echo 'Verified additional hardened Btrfs subvolumes beside the root'

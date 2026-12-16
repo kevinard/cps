@@ -23,7 +23,7 @@ use crate::{
     build::sources::publish_verified,
     image::{Image, Publisher, State},
     model::{FileDigest, digest, digest_reader, validate_digest, validate_publisher},
-    transport::{self, TransferBudget, TransferLimits, https_client},
+    transport::{self, MirrorAuth, TransferBudget, TransferLimits, https_client_with_auth},
 };
 
 use crate::repo::{
@@ -383,10 +383,12 @@ pub(crate) fn sync_url_publisher(
     trusted_root: &Path,
     publisher: &str,
     trust_key: &Path,
+    auth: Option<&MirrorAuth>,
 ) -> Result<()> {
     let source = SyncSource::new(
         trusted_root,
-        MirrorSources::publisher(Mirror::from_base(base)?, config_dir, publisher),
+        MirrorSources::publisher(Mirror::from_base(base)?, config_dir, publisher)
+            .with_auth(auth.cloned()),
         publisher,
         trust_key,
     )?;
@@ -1090,9 +1092,18 @@ fn stage_release(
     let mirror = source.sources.resolve(&directory)?;
     let runtime = crate::transport::runtime()?;
     let (release, verified, scratch) = try_mirrors(source.publisher, &mirror, |endpoint| {
+        let auth = source
+            .sources
+            .resolved_auth_for_endpoint(&directory, endpoint)?;
         runtime.block_on(async {
-            let (verified, scratch) =
-                load_mirror(&state, &directory, endpoint, Some(source.anchor.clone())).await?;
+            let (verified, scratch) = load_mirror(
+                &state,
+                &directory,
+                endpoint,
+                Some(source.anchor.clone()),
+                auth.as_ref(),
+            )
+            .await?;
             prepare_objects(repo)?;
             let release = match selection {
                 SyncSelection::Current {
@@ -1135,12 +1146,13 @@ async fn load_mirror(
     directory: &Root,
     endpoint: &Endpoint,
     anchor: Option<Vec<u8>>,
+    auth: Option<&MirrorAuth>,
 ) -> Result<(Repository, TempDir)> {
     let scratch = TempDir::new_in(state)?;
     // Each attempt has its own deadline, so a stalled mirror leaves time for the next.
     let transport = MirrorTransport::new(
         (endpoint.metadata.scheme() == "https" || endpoint.targets.scheme() == "https")
-            .then(|| https_client().build())
+            .then(|| -> Result<Client> { Ok(https_client_with_auth(auth)?.build()?) })
             .transpose()?,
     )?;
     let trusted = state.join("trusted");
@@ -1264,10 +1276,15 @@ fn fetch_payload_set<'a>(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
+    let local_list = root.map(|root| {
+        mirrors::local_list_path(&image_config_dir(&Root::fd_path(root.as_file())), publisher)
+    });
     let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
+        let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, local_list.as_deref())?;
         runtime.block_on(async {
-            let (verified, _scratch) = load_mirror(&state, &directory, endpoint, None).await?;
+            let (verified, _scratch) =
+                load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
             let mut full = Vec::new();
             for &(hash, length, base) in &missing {
                 // An earlier mirror may have delivered it before failing.
@@ -1464,8 +1481,10 @@ pub(in crate::repo) fn fetch_source_archives(
     let mirror = Mirror::read(&directory)?;
     let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
+        let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, None)?;
         runtime.block_on(async {
-            let (verified, _scratch) = load_mirror(&state, &directory, endpoint, None).await?;
+            let (verified, _scratch) =
+                load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
             let output = Root::fd_path(destination.as_file());
             let verified = &verified;
             let output = &output;

@@ -67,6 +67,12 @@
 .B \&reproducibility
 \&Inspect and update the repository's package reproducibility registry
 .TP
+.B \&sbom
+\&Export a CycloneDX or SPDX JSON SBOM for a verified catalog or signed release profile
+.TP
+.B \&csaf
+\&Export signed release profile advisories as a CSAF 2.0 VEX JSON document
+.TP
 .B \&verify
 \&Check that every object a signed catalog reaches is present and intact
 .TP
@@ -811,6 +817,64 @@
 .TP
 .B \&\-h, \-\-help
 \&Print help
+.SS "\&cps repo sbom"
+\&Export a CycloneDX or SPDX JSON SBOM for a verified catalog or signed release profile
+.PP
+.B \&cps repo sbom [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-\-profile <PROFILE>
+\&Scope the SBOM to one signed release profile composition
+.TP
+.B \&\-\-catalog <SHA256>
+\&Select a historical signed catalog by SHA\-256
+.TP
+.B \&\-\-companion <REPO:TRUST_ROOT>
+\&Companion repository and trust root for profiles with companion publishers (REPO:TRUST_ROOT)
+.TP
+.B \&\-\-format <FORMAT>
+\&Output SBOM format Possible values: \- cyclonedx: CycloneDX 1.6 JSON \- spdx:      SPDX 2.3 JSON [default: cyclonedx]
+.TP
+.B \&\-\-include\-provenance
+\&Include build attestation and catalog digests when available
+.TP
+.B \&\-o, \-\-output <OUTPUT>
+\&Write the JSON document to this file instead of stdout
+.TP
+.B \&\-h, \-\-help
+\&Print help (see a summary with '\-h')
+.SS "\&cps repo csaf"
+\&Export signed release profile advisories as a CSAF 2.0 VEX JSON document
+.PP
+.B \&cps repo csaf [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT> \-\-profile <PROFILE>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-\-profile <PROFILE>
+\&Signed release profile name
+.TP
+.B \&\-\-catalog <SHA256>
+\&Select a historical signed catalog by SHA\-256
+.TP
+.B \&\-\-companion <REPO:TRUST_ROOT>
+\&Companion repository and trust root for profiles with companion publishers (REPO:TRUST_ROOT)
+.TP
+.B \&\-o, \-\-output <OUTPUT>
+\&Write the JSON document to this file instead of stdout
+.TP
+.B \&\-h, \-\-help
+\&Print help
 .SS "\&cps repo verify"
 \&Check that every object a signed catalog reaches is present and intact
 .PP
@@ -960,6 +1024,18 @@
 .TP
 .B \&\-\-fallback\-url <URL>
 \&Additional base URL for the same signed mirror (repeat in preference order, at most 4)
+.TP
+.B \&\-\-ca\-cert <FILE>
+\&Additional PEM CA bundle trusted when connecting to HTTPS mirrors
+.TP
+.B \&\-\-client\-cert <FILE>
+\&Client TLS certificate PEM file for mTLS authentication
+.TP
+.B \&\-\-client\-key <FILE>
+\&Client TLS private key PEM file for mTLS authentication (mode 0600)
+.TP
+.B \&\-\-bearer\-token\-file <FILE>
+\&File containing an HTTP Bearer token for authenticated mirrors (mode 0600)
 .TP
 .B \&\-\-trust\-root <TRUST_ROOT>
 \&Pinned trust root of the publisher, which also names it

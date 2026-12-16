@@ -52,7 +52,7 @@
 .SS "\&cps kernel livepatch build"
 \&Build and sign a module and prepare it for signed CPS publication
 .PP
-.B \&cps kernel livepatch build [OPTIONS] \-\-kernel\-tree <KERNEL_TREE> \-\-vmlinux <VMLINUX> \-\-module <MODULE> \-\-signing\-key <SIGNING_KEY> \-\-signing\-cert <SIGNING_CERT> \-\-publisher <PUBLISHER> \-\-package <PACKAGE> \-\-version <VERSION> \-\-output <OUTPUT> <PATCH>...
+.B \&cps kernel livepatch build [OPTIONS] \-\-kernel\-tree <KERNEL_TREE> \-\-vmlinux <VMLINUX> \-\-module <MODULE> \-\-signing\-cert <SIGNING_CERT> \-\-publisher <PUBLISHER> \-\-package <PACKAGE> \-\-version <VERSION> \-\-output <OUTPUT> <PATCH>...
 .PP
 .B Arguments
 .TP
@@ -71,7 +71,10 @@
 \&Module name, using ASCII letters, digits and underscores
 .TP
 .B \&\-\-signing\-key <SIGNING_KEY>
-\&Kernel\-trusted module signing private key, kept outside the build tree
+\&Kernel\-trusted module signing private key path (or file:PATH) outside the build tree, or a pkcs11: URI
+.TP
+.B \&\-\-signer <SIGNER>
+\&External module signer program that reads the unsigned .ko on stdin and writes a raw PKCS#7 signature to stdout
 .TP
 .B \&\-\-signing\-cert <SIGNING_CERT>
 \&Certificate corresponding to the module signing key

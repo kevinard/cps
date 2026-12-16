@@ -1305,6 +1305,17 @@ impl Image {
         Ok(settings)
     }
 
+    /// Read the archived build receipt for an installed manifest digest, if any.
+    pub(crate) fn read_build_receipt(
+        &self,
+        manifest: &str,
+    ) -> Result<Option<crate::repo::BuildReceipt>> {
+        if !builds::exists(&self.db)? {
+            return Ok(None);
+        }
+        Ok(builds::read(&self.db, manifest)?.map(|(receipt, _)| receipt))
+    }
+
     pub(crate) fn state(&self) -> Result<State> {
         let settings = self.settings()?;
         let publishers = self.publishers()?;

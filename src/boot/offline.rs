@@ -6,12 +6,13 @@
 //! `cps boot activate --known-good` would write on a mounted system.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
+    str::FromStr,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -36,6 +37,53 @@ use crate::{
 
 const FILESYSTEM: &str = "root.btrfs";
 
+/// An additional empty top-level Btrfs subvolume and its `/etc/fstab` mount point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExtraSubvolume {
+    pub path: PathBuf,
+    pub mountpoint: String,
+}
+
+impl FromStr for ExtraSubvolume {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let (path, mountpoint) = raw
+            .rsplit_once(':')
+            .context("expected DIR:MOUNTPOINT (for example volume/@var-log:/var/log)")?;
+        ensure!(
+            !path.is_empty(),
+            "missing subvolume directory path before ':' in {raw:?}"
+        );
+        let mountpoint = normalize_mountpoint(mountpoint)?;
+        Ok(Self {
+            path: PathBuf::from(path),
+            mountpoint,
+        })
+    }
+}
+
+fn normalize_mountpoint(raw: &str) -> Result<String> {
+    ensure!(
+        raw.starts_with('/'),
+        "subvolume mount point {raw:?} must be an absolute path"
+    );
+    ensure!(
+        !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "subvolume mount point {raw:?} must not contain whitespace or control characters"
+    );
+    let trimmed = raw.trim_end_matches('/');
+    ensure!(!trimmed.is_empty(), "use --root for / instead of --subvol");
+    ensure!(trimmed != "/var", "use --var for /var instead of --subvol");
+    for segment in trimmed.split('/').skip(1) {
+        ensure!(
+            !segment.is_empty() && segment != "." && segment != "..",
+            "subvolume mount point {raw:?} contains an invalid path component"
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// What `cps image disk` turns into a bootable disk.
 pub(crate) struct BootImage<'a> {
     /// Directory that becomes the Btrfs top-level volume.
@@ -47,6 +95,8 @@ pub(crate) struct BootImage<'a> {
     /// Empty directory in the volume directory, for the shared /var subvolume
     /// that the root's `/etc/fstab` mounts.
     pub var: Option<&'a Path>,
+    /// Additional empty top-level subvolumes and their `/etc/fstab` mount points.
+    pub subvolumes: &'a [ExtraSubvolume],
     /// GPT disk with a systemd-boot ESP and the root partition.
     pub disk: &'a Path,
     pub root_partuuid: &'a str,
@@ -81,13 +131,29 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
         .var
         .map(|path| child_name(&volume, path, "--var"))
         .transpose()?;
+    let mut extras = Vec::with_capacity(spec.subvolumes.len());
+    let mut seen_mounts = BTreeSet::new();
+    if var.is_some() {
+        seen_mounts.insert("/var");
+    }
+    for extra in spec.subvolumes {
+        let name = child_name(&volume, &extra.path, "--subvol")?;
+        ensure!(
+            seen_mounts.insert(extra.mountpoint.as_str()),
+            "duplicate subvolume mount point {}",
+            extra.mountpoint
+        );
+        extras.push((name, extra.mountpoint.as_str()));
+    }
+    let expected_count = 2 + usize::from(var.is_some()) + extras.len();
     let mut expected = vec![root_name.clone(), environments.clone()];
     expected.extend(var.clone());
+    expected.extend(extras.iter().map(|(name, _)| name.clone()));
     expected.sort();
     expected.dedup();
     ensure!(
-        expected.len() == 2 + usize::from(var.is_some()),
-        "the root, environments, and /var directories must differ"
+        expected.len() == expected_count,
+        "the root, environments, /var, and --subvol directories must differ"
     );
     let mut names = Vec::new();
     for entry in fs::read_dir(&volume)? {
@@ -96,12 +162,22 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
     names.sort();
     ensure!(
         names == expected,
-        "the volume directory must contain only the root, environments, and /var directories"
+        if extras.is_empty() {
+            "the volume directory must contain only the root, environments, and /var directories"
+        } else {
+            "the volume directory must contain only the root, environments, /var, and --subvol directories"
+        }
     );
     for (name, option) in [
-        (Some(&environments), "environments"),
-        (var.as_ref(), "/var"),
-    ] {
+        (Some(environments.as_str()), "environments"),
+        (var.as_deref(), "/var"),
+    ]
+    .into_iter()
+    .chain(
+        extras
+            .iter()
+            .map(|(name, mount)| (Some(name.as_str()), *mount)),
+    ) {
         let Some(name) = name else { continue };
         let path = volume.join(name);
         ensure!(
@@ -140,20 +216,31 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
     let revision = settings.boot_revision();
     let id = entry_id(&image_id, revision);
     let files = BootFiles::open(&image, &state, &activation)?;
-    if let Some(var) = &var {
-        image
-            .root
-            .regular_entry("etc/fstab")?
-            .context("the root has no /etc/fstab to mount the shared /var subvolume")?;
-        let fstab = image.root.read_file("etc/fstab")?;
-        check_var_mount(&String::from_utf8_lossy(&fstab), var, &partuuid, &image_id).with_context(
-            || {
-                format!(
-                    "the root's /etc/fstab must mount subvolume {var} of the new filesystem at \
-                     /var, for example\n  PARTUUID={partuuid} /var btrfs subvol=/{var} 0 0"
-                )
-            },
-        )?;
+    if var.is_some() || !extras.is_empty() {
+        image.root.regular_entry("etc/fstab")?.with_context(|| {
+            if extras.is_empty() {
+                "the root has no /etc/fstab to mount the shared /var subvolume"
+            } else {
+                "the root has no /etc/fstab to mount the shared subvolumes"
+            }
+        })?;
+        let fstab = String::from_utf8_lossy(&image.root.read_file("etc/fstab")?).into_owned();
+        for (name, mountpoint) in var
+            .as_deref()
+            .map(|name| (name, "/var"))
+            .into_iter()
+            .chain(extras.iter().map(|(name, mount)| (name.as_str(), *mount)))
+        {
+            check_subvol_mount(&fstab, mountpoint, name, &partuuid, &image_id).with_context(
+                || {
+                    format!(
+                        "the root's /etc/fstab must mount subvolume {name} of the new filesystem \
+                         at {mountpoint}, for example\n  PARTUUID={partuuid} {mountpoint} btrfs \
+                         subvol=/{name} 0 0"
+                    )
+                },
+            )?;
+        }
     }
     check_tree(&image.root)?;
     let fingerprint = tree::digest(&image.root).context("fingerprinting the root")?;
@@ -181,6 +268,7 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
         mkfs.env("SOURCE_DATE_EPOCH", epoch.to_string())
             .env("DETERMINISTIC_SEED", "1");
     }
+    let extra_names: Vec<&str> = extras.iter().map(|(name, _)| name.as_str()).collect();
     run(
         mkfs.args(["-q", "-f", "-U", &image_id, "--rootdir"])
             .arg(&volume)
@@ -190,7 +278,9 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
             .arg(format!("rw:{environments}"))
             .args(
                 var.iter()
-                    .flat_map(|var| ["--subvol".into(), format!("rw:{var}")]),
+                    .map(String::as_str)
+                    .chain(extra_names.iter().copied())
+                    .flat_map(|subvol| ["--subvol".into(), format!("rw:{subvol}")]),
             )
             .arg(FILESYSTEM),
         "formatting the root filesystem with mkfs.btrfs",
@@ -205,7 +295,13 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
         disk_helper("btrfs", &work)?.args(["check", "--readonly", FILESYSTEM]),
         "checking the root filesystem with btrfs check",
     )?;
-    let identity = Identity::read(&work, &root_name, &environments, var.as_deref())?;
+    let identity = Identity::read(
+        &work,
+        &root_name,
+        &environments,
+        var.as_deref(),
+        &extra_names,
+    )?;
     ensure!(
         identity.fsid == image_id,
         "mkfs.btrfs did not apply the filesystem UUID {image_id}"
@@ -256,10 +352,16 @@ pub(crate) fn create_boot_image(spec: BootImage<'_>) -> Result<String> {
     Ok(id)
 }
 
-/// Check that an fstab has exactly one /var entry, and that it mounts the
-/// top-level subvolume `name` of the filesystem that the image creates,
-/// named by its root partition UUID or its filesystem UUID.
-fn check_var_mount(fstab: &str, name: &str, partuuid: &str, fsid: &str) -> Result<()> {
+/// Check that an fstab has exactly one entry for `mountpoint`, and that it
+/// mounts the top-level subvolume `name` of the filesystem that the image
+/// creates, named by its root partition UUID or its filesystem UUID.
+fn check_subvol_mount(
+    fstab: &str,
+    mountpoint: &str,
+    name: &str,
+    partuuid: &str,
+    fsid: &str,
+) -> Result<()> {
     let mut entries = fstab
         .lines()
         .map(|line| line.split('#').next().unwrap_or_default())
@@ -267,14 +369,16 @@ fn check_var_mount(fstab: &str, name: &str, partuuid: &str, fsid: &str) -> Resul
         .filter(|fields| {
             fields
                 .get(1)
-                .is_some_and(|target| target.trim_end_matches('/') == "/var")
+                .is_some_and(|target| target.trim_end_matches('/') == mountpoint)
         });
-    let fields = entries.next().context("no /var entry")?;
-    ensure!(entries.next().is_none(), "more than one /var entry");
+    let fields = entries
+        .next()
+        .with_context(|| format!("no {mountpoint} entry"))?;
+    ensure!(entries.next().is_none(), "more than one {mountpoint} entry");
     let [source, _, kind, options, ..] = fields[..] else {
-        bail!("the /var entry has no mount options");
+        bail!("the {mountpoint} entry has no mount options");
     };
-    ensure!(kind == "btrfs", "/var is not a btrfs mount");
+    ensure!(kind == "btrfs", "{mountpoint} is not a btrfs mount");
     let identity = |value: &str, expected: &str| value.eq_ignore_ascii_case(expected);
     let source_matches = match source.split_once('=') {
         Some(("PARTUUID", value)) => identity(value, partuuid),
@@ -287,13 +391,13 @@ fn check_var_mount(fstab: &str, name: &str, partuuid: &str, fsid: &str) -> Resul
     };
     ensure!(
         source_matches,
-        "/var mounts {source}, not PARTUUID={partuuid} or UUID={fsid}"
+        "{mountpoint} mounts {source}, not PARTUUID={partuuid} or UUID={fsid}"
     );
     let mut subvolumes = Vec::new();
     for option in options.split(',') {
         ensure!(
             !option.starts_with("subvolid=") && option != "noauto",
-            "the /var entry has the conflicting option {option}"
+            "the {mountpoint} entry has the conflicting option {option}"
         );
         if let Some(subvolume) = option.strip_prefix("subvol=") {
             subvolumes.push(subvolume.trim_start_matches('/'));
@@ -301,7 +405,7 @@ fn check_var_mount(fstab: &str, name: &str, partuuid: &str, fsid: &str) -> Resul
     }
     ensure!(
         subvolumes == [name],
-        "the /var entry must have exactly one option subvol=/{name}"
+        "the {mountpoint} entry must have exactly one option subvol=/{name}"
     );
     Ok(())
 }
@@ -398,7 +502,13 @@ struct Identity {
 }
 
 impl Identity {
-    fn read(work: &Path, root: &str, environments: &str, var: Option<&str>) -> Result<Self> {
+    fn read(
+        work: &Path,
+        root: &str,
+        environments: &str,
+        var: Option<&str>,
+        extras: &[&str],
+    ) -> Result<Self> {
         let dump = |args: &[&str]| -> Result<String> {
             let output = run(
                 disk_helper("btrfs", work)?
@@ -419,6 +529,12 @@ impl Identity {
             var.is_none_or(|var| subvolumes.contains_key(var)),
             "mkfs.btrfs did not create the /var subvolume"
         );
+        for extra in extras {
+            ensure!(
+                subvolumes.contains_key(*extra),
+                "mkfs.btrfs did not create the {extra} subvolume"
+            );
+        }
         let (root_id, root_uuid) = subvolumes
             .get(root)
             .cloned()
@@ -612,14 +728,14 @@ fs uuid 11111111-2222-4333-8444-555555555555
     fn fstab_must_mount_the_shared_var_subvolume_of_the_new_filesystem() {
         const PARTUUID: &str = "3f93dbde-d29d-4c3f-9a3b-3d165490c830";
         const FSID: &str = "11111111-1111-4111-8111-111111111111";
-        let check = |fstab: &str| check_var_mount(fstab, "@var", PARTUUID, FSID);
+        let check = |fstab: &str| check_subvol_mount(fstab, "/var", "@var", PARTUUID, FSID);
         let fstab = format!(
             "# comment /var btrfs subvol=/@var\n\
              PARTUUID={PARTUUID} / btrfs defaults 0 0\n\
              PARTUUID={PARTUUID} /var btrfs noatime,subvol=/@var 0 0\n"
         );
         assert!(check(&fstab).is_ok());
-        assert!(check_var_mount(&fstab, "@other", PARTUUID, FSID).is_err());
+        assert!(check_subvol_mount(&fstab, "/var", "@other", PARTUUID, FSID).is_err());
         // Either identity of the new filesystem, in any of its forms.
         for source in [
             format!("UUID={}", FSID.to_uppercase()),
@@ -657,6 +773,48 @@ fs uuid 11111111-2222-4333-8444-555555555555
         assert!(child_name(&volume, &volume, "--root").is_err());
         fs::create_dir(volume.join("rw:@"))?;
         assert!(child_name(&volume, &volume.join("rw:@"), "--root").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_extra_subvolumes_and_validates_hardened_fstab_mounts() -> Result<()> {
+        const PARTUUID: &str = "3f93dbde-d29d-4c3f-9a3b-3d165490c830";
+        const FSID: &str = "11111111-1111-4111-8111-111111111111";
+
+        let parsed: ExtraSubvolume = "volume/@var-log:/var/log/".parse()?;
+        assert_eq!(parsed.path, PathBuf::from("volume/@var-log"));
+        assert_eq!(parsed.mountpoint, "/var/log");
+
+        for invalid in [
+            "volume/@home",
+            ":/home",
+            "volume/@home:home",
+            "volume/@root:/",
+            "volume/@var:/var",
+            "volume/@var:/var/",
+            "volume/@bad:/var/../tmp",
+            "volume/@bad:/var//log",
+            "volume/@bad:/var/ log",
+        ] {
+            assert!(invalid.parse::<ExtraSubvolume>().is_err(), "{invalid}");
+        }
+
+        let fstab = format!(
+            "PARTUUID={PARTUUID} / btrfs defaults 0 0\n\
+             PARTUUID={PARTUUID} /var btrfs nodev,nosuid,subvol=/@var 0 0\n\
+             PARTUUID={PARTUUID} /var/log btrfs nodev,nosuid,noexec,subvol=/@var-log 0 0\n\
+             PARTUUID={PARTUUID} /var/log/audit btrfs nodev,nosuid,noexec,subvol=/@var-log-audit 0 0\n\
+             PARTUUID={PARTUUID} /home btrfs nodev,nosuid,noexec,subvol=/@home 0 0\n"
+        );
+        for (mount, subvol) in [
+            ("/var", "@var"),
+            ("/var/log", "@var-log"),
+            ("/var/log/audit", "@var-log-audit"),
+            ("/home", "@home"),
+        ] {
+            check_subvol_mount(&fstab, mount, subvol, PARTUUID, FSID)?;
+        }
+        assert!(check_subvol_mount(&fstab, "/var/tmp", "@var-tmp", PARTUUID, FSID).is_err());
         Ok(())
     }
 }

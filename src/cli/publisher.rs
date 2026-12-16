@@ -1,3 +1,4 @@
+use super::repo::MirrorAuthArgs;
 use super::{Canceled, args::parse_repository, output::confirm};
 use super::{Exit, args::Image, args::Target, output::print_json};
 use crate::image::publishers::{MirrorSource, PublisherTarget, TrackSwitch};
@@ -55,6 +56,8 @@ pub(super) enum PublisherCommand {
         /// fingerprints instead of asking (repeat for each root key)
         #[arg(long, value_name = "SHA256", conflicts_with_all = ["repo", "url"])]
         expect_root_key: Vec<String>,
+        #[command(flatten)]
+        auth: MirrorAuthArgs,
         /// Publisher name with --repo or --url, or an HTTPS mirror URL
         #[arg(value_name = "NAME_OR_URL")]
         name: String,
@@ -211,8 +214,10 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
             build_trust,
             track,
             expect_root_key,
+            auth,
             name,
         } => {
+            let auth = auth.resolve()?;
             let credentials;
             let (name, url, tuf_root, trust_root) = if repo.is_none() && url.is_none() {
                 ensure!(
@@ -230,7 +235,8 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                 let trusted_root = tuf_root
                     .as_deref()
                     .unwrap_or(Path::new("/etc/cps/tuf-root.json"));
-                let bootstrap = release::PublisherBootstrap::fetch(&name, trusted_root)?;
+                let bootstrap =
+                    release::PublisherBootstrap::fetch(&name, trusted_root, auth.as_ref())?;
                 eprintln!("Publisher trust root verified by TUF.");
                 eprintln!("Mirror: {}", bootstrap.url);
                 eprintln!("TUF root SHA-256: {}", bootstrap.tuf_root_fingerprint());
@@ -268,6 +274,7 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                             url: &url,
                             tuf_root: &tuf_root,
                             cache: &cache,
+                            auth: auth.as_ref(),
                         },
                         &trust_root,
                         &track,
@@ -288,6 +295,7 @@ pub(super) fn run(command: PublisherCommand) -> Result<Exit> {
                                 url: &url,
                                 tuf_root: &tuf_root,
                                 cache: &cache,
+                                auth: auth.as_ref(),
                             },
                             &trust_root,
                             &track,

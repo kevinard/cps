@@ -15,6 +15,7 @@
 
 use std::{
     cmp::Reverse,
+    collections::BTreeSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -28,7 +29,7 @@ use url::Url;
 
 use crate::{
     kdl_format::mirror_list::{MIRROR_LIST_LIMIT, MirrorList, MirrorListKind, parse_mirror_list},
-    transport::{self, https_client},
+    transport::{self, MirrorAuth, https_client_with_auth},
 };
 
 use super::{ARCHIVE, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS, lock_repo, open_state, unix_now};
@@ -45,7 +46,47 @@ const EFFECTIVE: &str = "mirrors";
 pub(super) const SIGNED: &str = "signed-mirrors";
 const RANKING: &str = "mirror-ranking.json";
 const RANKING_LIMIT: u64 = 256 * 1024;
+const AUTH: &str = "auth.json";
+const AUTH_LIMIT: u64 = 16 * 1024;
+const LOCAL_LIST: &str = "local-mirror-list";
 pub(super) const ENDPOINTS_LIMIT: u64 = 64 * 1024;
+
+/// Cached mirror auth paths bound to the HTTPS origins they were recorded for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CachedMirrorAuth {
+    /// Allowed HTTPS origins (`scheme://host[:port]`) for these credentials.
+    origins: BTreeSet<String>,
+    /// True when recorded from a local mirror list rather than explicit CLI flags.
+    #[serde(default)]
+    from_local_list: bool,
+    auth: MirrorAuth,
+}
+
+fn endpoint_origins(endpoints: &[Endpoint]) -> BTreeSet<String> {
+    let mut origins = BTreeSet::new();
+    for endpoint in endpoints {
+        for url in [&endpoint.metadata, &endpoint.targets] {
+            if url.scheme() == "https" {
+                origins.insert(url.origin().ascii_serialization());
+            }
+        }
+    }
+    origins
+}
+
+fn endpoint_matches_origins(endpoint: &Endpoint, origins: &BTreeSet<String>) -> bool {
+    let mut saw_https = false;
+    for url in [&endpoint.metadata, &endpoint.targets] {
+        if url.scheme() == "https" {
+            saw_https = true;
+            if !origins.contains(&url.origin().ascii_serialization()) {
+                return false;
+            }
+        }
+    }
+    saw_https
+}
 /// One operation tries at most this many mirrors before it fails, so an
 /// explicit list such as `repo sync --url` and its fallbacks holds no more.
 pub(super) const MAX_ATTEMPTS: usize = 5;
@@ -240,6 +281,7 @@ pub(crate) struct MirrorSources {
     configured: Mirror,
     list: Option<PathBuf>,
     signed: bool,
+    auth: Option<MirrorAuth>,
 }
 
 impl MirrorSources {
@@ -249,7 +291,14 @@ impl MirrorSources {
             configured: mirror,
             list: None,
             signed: false,
+            auth: None,
         }
+    }
+
+    /// Attach explicit TLS / bearer authentication to these mirror sources.
+    pub(crate) fn with_auth(mut self, auth: Option<MirrorAuth>) -> Self {
+        self.auth = auth.filter(|a| !a.is_empty());
+        self
     }
 
     /// A publisher configured in an image: its configured source, the local
@@ -259,6 +308,184 @@ impl MirrorSources {
             configured,
             list: Some(local_list_path(config_dir, publisher)),
             signed: true,
+            auth: None,
+        }
+    }
+
+    /// Effective mirror authentication and whether it came from a local list.
+    ///
+    /// - Explicit `cps repo sync` (`self.list.is_none()`): uses only `self.auth`
+    ///   so syncing an existing cache against a different URL never leaks old
+    ///   cached credentials.
+    /// - Publisher sources (`self.list.is_some()`): explicit override first,
+    ///   then local mirror list; falls back to cached CLI auth only when the
+    ///   cached auth did not originate from a now-cleared local list and every
+    ///   configured HTTPS origin matches the origins it was recorded for.
+    fn resolved_auth_source(&self, state: &Root) -> Result<Option<(MirrorAuth, bool)>> {
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
+            return Ok(Some((auth.clone(), false)));
+        }
+        let Some(path) = &self.list else {
+            return Ok(None);
+        };
+        if path_present(path)? {
+            let local = read_local_list(path)?;
+            if let Some(auth) = local.auth {
+                return Ok(Some((auth, true)));
+            }
+        }
+        let Some(cached) = Self::read_cached_record(state)? else {
+            return Ok(None);
+        };
+        if cached.from_local_list {
+            // The local mirror list (or its auth block) was removed.
+            return Ok(None);
+        }
+        let configured_origins = endpoint_origins(&self.configured.endpoints);
+        if !configured_origins.is_empty() && configured_origins.is_subset(&cached.origins) {
+            return Ok(Some((cached.auth, false)));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn resolved_auth(&self, state: &Root) -> Result<Option<MirrorAuth>> {
+        Ok(self.resolved_auth_source(state)?.map(|(auth, _)| auth))
+    }
+
+    /// Resolve mirror auth for one specific candidate `endpoint` during
+    /// metadata refreshes or ranking probes, ensuring credentials are never
+    /// sent to a mirror whose origin was not authorized for them (for example,
+    /// a local mirror added on another host without its own `auth` block).
+    pub(super) fn resolved_auth_for_endpoint(
+        &self,
+        state: &Root,
+        endpoint: &Endpoint,
+    ) -> Result<Option<MirrorAuth>> {
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
+            if !auth.has_credentials()
+                || endpoint_matches_origins(endpoint, &endpoint_origins(&self.configured.endpoints))
+            {
+                return Ok(Some(auth.clone()));
+            }
+            return Ok(None);
+        }
+        let Some(path) = &self.list else {
+            return Ok(None);
+        };
+        if path_present(path)? {
+            let local = read_local_list(path)?;
+            if let Some(auth) = local.auth {
+                if !auth.has_credentials() {
+                    return Ok(Some(auth));
+                }
+                let mut allowed = endpoint_origins(&self.configured.endpoints);
+                for mirror in &local.mirrors {
+                    let ep = Endpoint::from_base(&mirror_base(&mirror.url)?)?;
+                    allowed.extend(endpoint_origins(&[ep]));
+                }
+                if endpoint_matches_origins(endpoint, &allowed) {
+                    return Ok(Some(auth));
+                }
+                return Ok(None);
+            }
+        }
+        let Some(cached) = Self::read_cached_record(state)? else {
+            return Ok(None);
+        };
+        if cached.from_local_list {
+            return Ok(None);
+        }
+        if !cached.auth.has_credentials() || endpoint_matches_origins(endpoint, &cached.origins) {
+            return Ok(Some(cached.auth));
+        }
+        Ok(None)
+    }
+
+    fn read_cached_record(state: &Root) -> Result<Option<CachedMirrorAuth>> {
+        if !path_present(&Root::fd_path(state.as_file()).join(AUTH))? {
+            return Ok(None);
+        }
+        let bytes = read_limited(state.file(AUTH)?, AUTH_LIMIT)?;
+        let cached: CachedMirrorAuth =
+            serde_json::from_slice(&bytes).context("reading cached mirror auth configuration")?;
+        cached.auth.validate()?;
+        Ok((!cached.auth.is_empty()).then_some(cached))
+    }
+
+    /// Resolve auth for a single endpoint during later payload/source fetches:
+    /// checks the live local mirror list first (so rotated or newly added auth
+    /// takes effect without waiting for a metadata refresh), then falls back to
+    /// cached CLI auth only when the endpoint's origin matches.
+    pub(super) fn resolve_fetch_auth(
+        state: &Root,
+        endpoint: &Endpoint,
+        local_list_hint: Option<&Path>,
+    ) -> Result<Option<MirrorAuth>> {
+        let recorded_list = if local_list_hint.is_none()
+            && path_present(&Root::fd_path(state.as_file()).join(LOCAL_LIST))?
+        {
+            let bytes = read_limited(state.file(LOCAL_LIST)?, AUTH_LIMIT)?;
+            let text = std::str::from_utf8(&bytes)
+                .context("reading cached local mirror list path")?
+                .trim();
+            (!text.is_empty()).then(|| PathBuf::from(text))
+        } else {
+            None
+        };
+        let list_path = local_list_hint.or(recorded_list.as_deref());
+        if let Some(path) = list_path
+            && path_present(path)?
+        {
+            let local = read_local_list(path)?;
+            if let Some(auth) = local.auth {
+                if !auth.has_credentials() {
+                    return Ok(Some(auth));
+                }
+                let mut allowed = BTreeSet::new();
+                for mirror in &local.mirrors {
+                    let ep = Endpoint::from_base(&mirror_base(&mirror.url)?)?;
+                    allowed.extend(endpoint_origins(&[ep]));
+                }
+                if let Ok(configured) = Mirror::read_configured(state) {
+                    allowed.extend(endpoint_origins(&configured.endpoints));
+                }
+                if endpoint_matches_origins(endpoint, &allowed) {
+                    return Ok(Some(auth));
+                }
+                return Ok(None);
+            }
+        }
+        let Some(cached) = Self::read_cached_record(state)? else {
+            return Ok(None);
+        };
+        if cached.from_local_list {
+            return Ok(None);
+        }
+        if !cached.auth.has_credentials() || endpoint_matches_origins(endpoint, &cached.origins) {
+            return Ok(Some(cached.auth));
+        }
+        Ok(None)
+    }
+
+    /// Read cached mirror auth from `repo` only if it is authorized for `target_url`'s origin.
+    pub(crate) fn cached_auth_for_origin(
+        repo: &Path,
+        target_url: &str,
+    ) -> Result<Option<MirrorAuth>> {
+        if !path_present(&repo.join(".tuf").join(AUTH))? {
+            return Ok(None);
+        }
+        let target = Endpoint::from_base(&mirror_base(target_url)?)?;
+        let state = open_state(repo)?;
+        let Some(cached) = Self::read_cached_record(&state)? else {
+            return Ok(None);
+        };
+        if !cached.from_local_list && endpoint_matches_origins(&target, &cached.origins) {
+            Ok(Some(cached.auth))
+        } else {
+            Ok(None)
         }
     }
 
@@ -293,7 +520,12 @@ impl MirrorSources {
                 region: None,
             });
         }
+        let has_credentials = self
+            .resolved_auth(state)?
+            .as_ref()
+            .is_some_and(MirrorAuth::has_credentials);
         if self.signed
+            && !has_credentials
             && local.as_ref().is_none_or(|local| local.signed_mirrors)
             && let Some(signed) = read_signed_list(state)?
         {
@@ -346,7 +578,9 @@ impl MirrorSources {
         })
     }
 
-    /// Record the configured source and the order later fetches use.
+    /// Record the configured source, the resolved mirror order, and any
+    /// origin-scoped mirror auth paths (`.tuf/auth.json` and `.tuf/local-mirror-list`)
+    /// used by later fetches.
     pub(super) fn record(&self, repo: &Path, state: &Root) -> Result<()> {
         let directory = repo.join(".tuf");
         // Later fetches try only the first mirrors, so only those are kept.
@@ -364,6 +598,35 @@ impl MirrorSources {
         );
         for (name, document) in documents {
             write_atomic(&directory.join(name), document.as_bytes(), false)?;
+        }
+        let list_record = directory.join(LOCAL_LIST);
+        if let Some(list_path) = &self.list {
+            let line = format!("{}\n", list_path.display());
+            if line.len() as u64 <= AUTH_LIMIT {
+                write_atomic(&list_record, line.as_bytes(), false)?;
+            }
+        } else if path_present(&list_record)? {
+            std::fs::remove_file(&list_record)?;
+        }
+        let auth_path = directory.join(AUTH);
+        if let Some((auth, from_local_list)) = self.resolved_auth_source(state)? {
+            let mut origins = endpoint_origins(&self.configured.endpoints);
+            if from_local_list {
+                origins.extend(endpoint_origins(&effective.endpoints));
+            }
+            let record = CachedMirrorAuth {
+                origins,
+                from_local_list,
+                auth,
+            };
+            let bytes = serde_json::to_vec(&record)?;
+            ensure!(
+                bytes.len() as u64 <= AUTH_LIMIT,
+                "the mirror auth paths are too long to record"
+            );
+            write_atomic(&auth_path, &bytes, false)?;
+        } else if path_present(&auth_path)? {
+            std::fs::remove_file(&auth_path)?;
         }
         Ok(())
     }
@@ -708,15 +971,33 @@ fn rank(state: &Root, sources: &MirrorSources) -> Result<MirrorRanking> {
         .and_then(|bytes| serde_json::from_slice::<Signed<Timestamp>>(&bytes).ok())
         .map_or(0, |timestamp| timestamp.signed.version.get());
     let candidates = sources.candidates(state)?;
-    let client = candidates
-        .iter()
-        .any(|candidate| candidate.endpoint.metadata.scheme() == "https")
-        .then(|| https_client().timeout(PROBE_TIMEOUT).build())
-        .transpose()?;
+    let mut clients: Vec<(Option<MirrorAuth>, Client)> = Vec::new();
+    let mut plan: Vec<(&Candidate, Option<usize>)> = Vec::with_capacity(candidates.len());
+    for candidate in &candidates {
+        let client_idx = if candidate.endpoint.metadata.scheme() == "https" {
+            let auth = sources.resolved_auth_for_endpoint(state, &candidate.endpoint)?;
+            let idx = if let Some(pos) = clients.iter().position(|(a, _)| a == &auth) {
+                pos
+            } else {
+                let client = https_client_with_auth(auth.as_ref())?
+                    .timeout(PROBE_TIMEOUT)
+                    .build()?;
+                clients.push((auth, client));
+                clients.len() - 1
+            };
+            Some(idx)
+        } else {
+            None
+        };
+        plan.push((candidate, client_idx));
+    }
     let runtime = crate::transport::runtime()?;
     let mut probes = runtime.block_on(
-        stream::iter(&candidates)
-            .map(|candidate| probe(client.as_ref(), &candidate.endpoint, &root))
+        stream::iter(plan)
+            .map(|(candidate, idx)| {
+                let client = idx.map(|i| &clients[i].1);
+                probe(client, &candidate.endpoint, &root)
+            })
             .buffered(PROBES)
             .collect::<Vec<_>>(),
     );
@@ -1116,6 +1397,127 @@ region "eu"
             probed.expires.as_deref(),
             Some(ts_expires.to_string().as_str())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_auth_survives_refresh_and_excludes_signed_public_mirrors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("cache");
+        let config_dir = dir.path().join("etc/cps");
+        std::fs::create_dir_all(repo.join(".tuf"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(repo.join(".tuf"), std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::create_dir_all(&config_dir)?;
+        // Pretend the publisher also published a signed community mirror list.
+        std::fs::write(
+            repo.join(".tuf").join(SIGNED),
+            "schema-version 1 kind=\"mirror-list\"\nmirror \"https://community.example/canopa/\"\n",
+        )?;
+
+        let state = Root::open(&repo.join(".tuf"))?;
+        let auth = MirrorAuth {
+            bearer_token_file: Some(PathBuf::from("/etc/cps/pki/token")),
+            ..MirrorAuth::default()
+        };
+        let initial = MirrorSources::publisher(
+            Mirror::from_base("https://private.example/canopa/")?,
+            &config_dir,
+            "canopa",
+        )
+        .with_auth(Some(auth.clone()));
+        initial.record(&repo, &state)?;
+
+        // Signed public mirrors must never be selected while credentials are active.
+        let resolved = initial.resolve(&state)?;
+        assert_eq!(resolved.endpoints.len(), 1);
+        assert_eq!(
+            resolved.endpoints[0].metadata.as_str(),
+            "https://private.example/canopa/metadata/"
+        );
+
+        // Subsequent refreshes on the same origin keep cached CLI auth.
+        let refreshed = MirrorSources::publisher(
+            Mirror::from_base("https://private.example/canopa/")?,
+            &config_dir,
+            "canopa",
+        );
+        assert_eq!(refreshed.resolved_auth(&state)?, Some(auth.clone()));
+        refreshed.record(&repo, &state)?;
+        let private_ep = Endpoint::from_base(&mirror_base("https://private.example/canopa/")?)?;
+        let other_ep = Endpoint::from_base(&mirror_base("https://other.example/canopa/")?)?;
+        assert_eq!(
+            MirrorSources::resolve_fetch_auth(&state, &private_ep, None)?,
+            Some(auth.clone())
+        );
+        // Different origin must NOT receive cached credentials on fetches or
+        // metadata/ranking probes, even when added as a local mirror without auth.
+        assert_eq!(
+            MirrorSources::resolve_fetch_auth(&state, &other_ep, None)?,
+            None
+        );
+        std::fs::create_dir_all(config_dir.join("mirrors"))?;
+        let local_list = local_list_path(&config_dir, "canopa");
+        std::fs::write(
+            &local_list,
+            "schema-version 1 kind=\"mirror-list\"\nmirror \"https://other.example/canopa/\"\n",
+        )?;
+        assert_eq!(
+            refreshed.resolved_auth_for_endpoint(&state, &private_ep)?,
+            Some(auth.clone())
+        );
+        assert_eq!(
+            refreshed.resolved_auth_for_endpoint(&state, &other_ep)?,
+            None
+        );
+        std::fs::remove_file(&local_list)?;
+
+        // Explicit repo sync against another host with no auth flags drops cached auth.
+        let explicit_other =
+            MirrorSources::explicit(Mirror::from_base("https://other.example/canopa/")?);
+        assert_eq!(explicit_other.resolved_auth(&state)?, None);
+        explicit_other.record(&repo, &state)?;
+        assert_eq!(
+            MirrorSources::resolve_fetch_auth(&state, &private_ep, None)?,
+            None
+        );
+
+        // Local-list auth takes effect live on fetch (even before metadata refresh)
+        // and is cleared once removed from the local list.
+        std::fs::write(
+            &local_list,
+            "schema-version 1 kind=\"mirror-list\"\nsigned-mirrors #false\nauth { bearer-token-file \"/etc/cps/pki/new.token\"; }\n",
+        )?;
+        let from_local = MirrorSources::publisher(
+            Mirror::from_base("https://private.example/canopa/")?,
+            &config_dir,
+            "canopa",
+        );
+        from_local.record(&repo, &state)?;
+        assert_eq!(
+            MirrorSources::resolve_fetch_auth(&state, &private_ep, Some(&local_list))?
+                .and_then(|a| a.bearer_token_file),
+            Some(PathBuf::from("/etc/cps/pki/new.token"))
+        );
+        // Removing auth from the local list clears cached auth and re-enables signed mirrors.
+        std::fs::write(&local_list, "schema-version 1 kind=\"mirror-list\"\n")?;
+        assert_eq!(from_local.resolved_auth(&state)?, None);
+        from_local.record(&repo, &state)?;
+        assert_eq!(
+            MirrorSources::resolve_fetch_auth(&state, &private_ep, Some(&local_list))?,
+            None
+        );
+        assert_eq!(from_local.resolve(&state)?.endpoints.len(), 2);
+
+        // CA-only auth carries no credentials and preserves signed failover mirrors.
+        std::fs::write(
+            &local_list,
+            "schema-version 1 kind=\"mirror-list\"\nauth { ca-cert \"/etc/cps/pki/ca.pem\"; }\n",
+        )?;
+        assert_eq!(from_local.resolve(&state)?.endpoints.len(), 2);
         Ok(())
     }
 }
