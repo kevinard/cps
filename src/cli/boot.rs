@@ -100,7 +100,7 @@ pub(super) enum ImageCommand {
         #[arg(long, value_enum, default_value_t = SbomFormat::CycloneDx)]
         format: SbomFormat,
         /// Include archived build attestation and catalog digests when available
-        #[arg(long)]
+        #[arg(long, conflicts_with = "lock")]
         include_provenance: bool,
         /// Write the JSON document to this file instead of stdout
         #[arg(short, long)]

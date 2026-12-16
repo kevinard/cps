@@ -1274,9 +1274,12 @@ fn fetch_payload_set<'a>(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
-    let auth = MirrorSources::read_cached_auth(&directory)?;
+    let local_list = root.map(|root| {
+        mirrors::local_list_path(&image_config_dir(&Root::fd_path(root.as_file())), publisher)
+    });
     let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
+        let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, local_list.as_deref())?;
         runtime.block_on(async {
             let (verified, _scratch) =
                 load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
@@ -1474,9 +1477,9 @@ pub(in crate::repo) fn fetch_source_archives(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
-    let auth = MirrorSources::read_cached_auth(&directory)?;
     let runtime = crate::transport::runtime()?;
     try_mirrors(publisher, &mirror, |endpoint| {
+        let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, None)?;
         runtime.block_on(async {
             let (verified, _scratch) =
                 load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;

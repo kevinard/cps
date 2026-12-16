@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     csaf::{CompanionRepo, deterministic_timestamp, load_profile_packages, package_purl},
     image::{Image, lock::read_image_lock},
-    model::{Dependency, DependencyTarget, Manifest, Version, VersionConstraint},
+    model::{Dependency, DependencyTarget, Manifest, VersionConstraint},
     repo::{Published, load_catalog_packages, read_trust_root, read_verified_catalog},
 };
 
@@ -62,7 +62,7 @@ pub(crate) fn export_image_sbom(
 ) -> Result<Value> {
     let image = Image::open_query(root)?;
     let state = image.state()?;
-    let installed_refs: BTreeMap<&str, Vec<(&Version, String)>> = state
+    let installed_refs: BTreeMap<&str, Vec<(&Manifest, String)>> = state
         .installed
         .iter()
         .map(|(name, entry)| {
@@ -70,12 +70,18 @@ pub(crate) fn export_image_sbom(
             (
                 name.as_str(),
                 vec![(
-                    &m.version,
+                    m,
                     component_ref(&m.publisher, &m.name, &m.version.to_string()),
                 )],
             )
         })
         .collect();
+    let capability_providers = collect_capability_providers(
+        state
+            .installed
+            .values()
+            .map(|entry| &entry.published.manifest),
+    );
 
     let mut components = Vec::with_capacity(state.installed.len());
     for entry in state.installed.values() {
@@ -83,6 +89,7 @@ pub(crate) fn export_image_sbom(
             &entry.published,
             Some(state.settings.arch.as_str()),
             &installed_refs,
+            &capability_providers,
         )?;
         if include_provenance
             && let Some(receipt) = image.read_build_receipt(&entry.published.sha256)?
@@ -214,18 +221,25 @@ pub(crate) fn export_repo_sbom(
         )
     };
 
-    let mut present_refs: BTreeMap<&str, Vec<(&Version, String)>> = BTreeMap::new();
+    let mut present_refs: BTreeMap<&str, Vec<(&Manifest, String)>> = BTreeMap::new();
     for pkg in &selected {
         let m = &pkg.manifest;
         present_refs.entry(m.name.as_str()).or_default().push((
-            &m.version,
+            m,
             component_ref(&m.publisher, &m.name, &m.version.to_string()),
         ));
     }
+    let capability_providers =
+        collect_capability_providers(selected.iter().map(|pkg| &pkg.manifest));
 
     let mut components = Vec::with_capacity(selected.len());
     for pkg in &selected {
-        let mut comp = component_from_published(pkg, default_arch.as_deref(), &present_refs)?;
+        let mut comp = component_from_published(
+            pkg,
+            default_arch.as_deref(),
+            &present_refs,
+            &capability_providers,
+        )?;
         if include_provenance && pkg.manifest.publisher == publisher {
             comp.catalog_sha256 = Some(hash.clone());
             if let Some(att) = catalog.attestation_digest(&pkg.manifest.id()) {
@@ -256,15 +270,35 @@ fn component_ref(publisher: &str, name: &str, version: &str) -> String {
     format!("cps:{publisher}:{name}@{version}")
 }
 
+fn collect_capability_providers<'a>(
+    manifests: impl IntoIterator<Item = &'a Manifest>,
+) -> BTreeMap<&'a str, Vec<(&'a Manifest, String)>> {
+    let mut providers: BTreeMap<&'a str, Vec<(&'a Manifest, String)>> = BTreeMap::new();
+    for m in manifests {
+        if m.provides.is_empty() {
+            continue;
+        }
+        let ref_id = component_ref(&m.publisher, &m.name, &m.version.to_string());
+        for capability in m.provides.keys() {
+            providers
+                .entry(capability.as_str())
+                .or_default()
+                .push((m, ref_id.clone()));
+        }
+    }
+    providers
+}
+
 fn component_from_published(
     pkg: &Published,
     fallback_arch: Option<&str>,
-    present_refs: &BTreeMap<&str, Vec<(&Version, String)>>,
+    present_refs: &BTreeMap<&str, Vec<(&Manifest, String)>>,
+    capability_providers: &BTreeMap<&str, Vec<(&Manifest, String)>>,
 ) -> Result<SbomComponent> {
     let m = &pkg.manifest;
     let version = m.version.to_string();
     let ref_id = component_ref(&m.publisher, &m.name, &version);
-    let depends_on = resolved_dependencies(m, present_refs, &ref_id)?;
+    let depends_on = resolved_dependencies(m, present_refs, capability_providers, &ref_id)?;
     Ok(SbomComponent {
         ref_id,
         publisher: m.publisher.clone(),
@@ -288,17 +322,18 @@ fn component_from_published(
 
 fn resolved_dependencies(
     manifest: &Manifest,
-    present: &BTreeMap<&str, Vec<(&Version, String)>>,
+    present: &BTreeMap<&str, Vec<(&Manifest, String)>>,
+    capability_providers: &BTreeMap<&str, Vec<(&Manifest, String)>>,
     self_ref: &str,
 ) -> Result<BTreeSet<String>> {
     let mut deps = BTreeSet::new();
-    let mut record = |target: &DependencyTarget| -> Result<()> {
+    let record = |deps: &mut BTreeSet<String>, target: &DependencyTarget| -> Result<()> {
         let Some(versions) = present.get(target.package.as_str()) else {
             return Ok(());
         };
         let constraint = VersionConstraint::parse(target.version.as_deref())?;
-        for (version, dep_ref) in versions {
-            if dep_ref != self_ref && constraint.matches(version) {
+        for (provider, dep_ref) in versions {
+            if dep_ref != self_ref && constraint.matches(&provider.version) {
                 deps.insert(dep_ref.clone());
             }
         }
@@ -308,21 +343,33 @@ fn resolved_dependencies(
         match dep {
             Dependency::Require(target)
             | Dependency::Recommend(target)
-            | Dependency::Incorporate(target) => record(target)?,
+            | Dependency::Incorporate(target) => record(&mut deps, target)?,
+            Dependency::RequireCapability(target) => {
+                if let Some(providers) = capability_providers.get(target.package.as_str()) {
+                    let constraint = VersionConstraint::parse(target.version.as_deref())?;
+                    for (provider, dep_ref) in providers {
+                        if dep_ref != self_ref
+                            && provider.provides_capability(&target.package, &constraint)
+                        {
+                            deps.insert(dep_ref.clone());
+                        }
+                    }
+                }
+            }
             Dependency::RequireAny { alternatives } => {
                 for alt in alternatives {
-                    record(alt)?;
+                    record(&mut deps, alt)?;
                 }
             }
             Dependency::Conditional { target, predicate } => {
                 if let Some(versions) = present.get(predicate.package.as_str()) {
                     let constraint = VersionConstraint::parse(predicate.version.as_deref())?;
-                    if versions.iter().any(|(v, _)| constraint.matches(v)) {
-                        record(target)?;
+                    if versions.iter().any(|(m, _)| constraint.matches(&m.version)) {
+                        record(&mut deps, target)?;
                     }
                 }
             }
-            Dependency::RequireCapability(_) | Dependency::Exclude(_) => {}
+            Dependency::Exclude(_) => {}
         }
     }
     Ok(deps)
@@ -518,7 +565,10 @@ fn spdx_id(prefix: &str, seed: &str) -> String {
             }
         })
         .collect();
-    format!("SPDXRef-{prefix}-{sanitized}")
+    // Append a short SHA-256 suffix of the raw seed so distinct package names
+    // whose punctuation maps to the same sanitized string never collide.
+    let suffix = &crate::model::digest(seed.as_bytes())[..8];
+    format!("SPDXRef-{prefix}-{sanitized}-{suffix}")
 }
 
 fn render_spdx(
@@ -736,6 +786,69 @@ mod tests {
             legacy_deps["dependsOn"],
             json!(["cps:canopa:library/base@1.0.0-1"])
         );
+
+        // Capability providers and colliding sanitized names resolve cleanly in both formats.
+        f.package(
+            "library/foo-bar",
+            "1.0.0-1",
+            "    provides \"cap/desktop-runtime\" version=\"1.2.0-0\"\n".into(),
+        )?;
+        f.package(
+            "library-foo/bar",
+            "1.0.0-1",
+            "    require-capability \"cap/desktop-runtime\" version=\">=1.0.0-0\"\n".into(),
+        )?;
+        let cap_cdx = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            &[],
+            SbomFormat::CycloneDx,
+            false,
+        )?;
+        let bar_deps = cap_cdx["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["ref"] == "cps:canopa:library-foo/bar@1.0.0-1")
+            .unwrap();
+        assert_eq!(
+            bar_deps["dependsOn"],
+            json!(["cps:canopa:library/foo-bar@1.0.0-1"])
+        );
+
+        let cap_spdx = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            &[],
+            SbomFormat::Spdx,
+            false,
+        )?;
+        let spdx_pkgs = cap_spdx["packages"].as_array().unwrap();
+        let foo_bar_id = spdx_pkgs
+            .iter()
+            .find(|p| p["name"] == "library/foo-bar")
+            .unwrap()["SPDXID"]
+            .as_str()
+            .unwrap();
+        let bar_id = spdx_pkgs
+            .iter()
+            .find(|p| p["name"] == "library-foo/bar")
+            .unwrap()["SPDXID"]
+            .as_str()
+            .unwrap();
+        assert_ne!(foo_bar_id, bar_id);
+        let spdx_rels = cap_spdx["relationships"].as_array().unwrap();
+        assert!(spdx_rels.iter().any(|r| {
+            r["spdxElementId"] == bar_id
+                && r["relationshipType"] == "DEPENDS_ON"
+                && r["relatedSpdxElement"] == foo_bar_id
+        }));
         Ok(())
     }
 }

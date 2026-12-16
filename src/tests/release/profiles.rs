@@ -2326,6 +2326,9 @@ publisher "canopa" {{
             trust-root {:?}
         }}
         package "apps/server"
+        advisory "CPS-2026-COMP-1" package="library/openssl" status="not_affected" \
+            cve="CVE-2026-77777" justification="vulnerable_code_not_present" \
+            summary="Companion package unaffected in this build"
     }}
 }}
 "#,

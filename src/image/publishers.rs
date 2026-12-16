@@ -321,7 +321,7 @@ pub(crate) fn set_publisher_track_from_url(
     let pinned = tempfile::NamedTempFile::new()?;
     fs::write(pinned.path(), &current_publisher.key)?;
     let inherited_auth =
-        crate::repo::release::MirrorSources::cached_auth_for_repo(&current_publisher.repo)?;
+        crate::repo::release::MirrorSources::cached_auth_for_origin(&current_publisher.repo, url)?;
     drop(image);
     let cache = sync_mirror_cache(
         target.root(),

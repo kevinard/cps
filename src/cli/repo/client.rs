@@ -25,11 +25,21 @@ pub(in crate::cli) struct MirrorAuthArgs {
 
 impl MirrorAuthArgs {
     pub(in crate::cli) fn resolve(self) -> Result<Option<MirrorAuth>> {
+        let absolutize = |path: Option<PathBuf>| -> Result<Option<PathBuf>> {
+            path.map(|p| {
+                if p.is_absolute() {
+                    Ok(p)
+                } else {
+                    Ok(std::env::current_dir()?.join(p))
+                }
+            })
+            .transpose()
+        };
         let auth = MirrorAuth {
-            ca_cert: self.ca_cert,
-            client_cert: self.client_cert,
-            client_key: self.client_key,
-            bearer_token_file: self.bearer_token_file,
+            ca_cert: absolutize(self.ca_cert)?,
+            client_cert: absolutize(self.client_cert)?,
+            client_key: absolutize(self.client_key)?,
+            bearer_token_file: absolutize(self.bearer_token_file)?,
         };
         if auth.is_empty() {
             return Ok(None);

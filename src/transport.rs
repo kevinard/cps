@@ -85,6 +85,12 @@ impl MirrorAuth {
             && self.bearer_token_file.is_none()
     }
 
+    /// Whether this auth configuration sends client credentials (mTLS identity
+    /// or bearer token) rather than only adding private CA trust roots.
+    pub(crate) fn has_credentials(&self) -> bool {
+        self.client_cert.is_some() || self.client_key.is_some() || self.bearer_token_file.is_some()
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.client_cert.is_some() == self.client_key.is_some(),
@@ -100,6 +106,11 @@ impl MirrorAuth {
                 ensure!(
                     !path.as_os_str().is_empty(),
                     "mirror auth {label} path must not be empty"
+                );
+                ensure!(
+                    path.is_absolute(),
+                    "mirror auth {label} path {} must be absolute",
+                    path.display()
                 );
             }
         }

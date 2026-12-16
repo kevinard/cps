@@ -107,8 +107,8 @@ pub(crate) fn parse_mirror_list(text: &str, kind: MirrorListKind) -> Result<Mirr
         "a mirror list prefers at most {MAX_REGIONS} regions"
     );
     ensure!(
-        list.auth.is_none() || !list.signed_mirrors,
-        "mirror auth requires signed-mirrors #false so credentials are never sent to signed public mirrors"
+        !list.signed_mirrors || !list.auth.as_ref().is_some_and(MirrorAuth::has_credentials),
+        "mirror auth credentials require signed-mirrors #false so secrets are never sent to signed public mirrors"
     );
     Ok(list)
 }
@@ -198,7 +198,8 @@ mirror "https://b.example/"
             assert!(parse_mirror_list(&text, MirrorListKind::Local).is_ok());
         }
 
-        // Auth without signed-mirrors #false is rejected so credentials never leak to signed mirrors.
+        // Credential auth without signed-mirrors #false is rejected, while CA-only
+        // auth carries no secret and keeps signed failover available.
         assert!(
             parse_mirror_list(
                 "schema-version 1 kind=\"mirror-list\"\nauth { bearer-token-file \"/etc/cps/token\"; }\n",
@@ -206,6 +207,12 @@ mirror "https://b.example/"
             )
             .is_err()
         );
+        let ca_only = parse_mirror_list(
+            "schema-version 1 kind=\"mirror-list\"\nauth { ca-cert \"/etc/cps/ca.pem\"; }\n",
+            MirrorListKind::Local,
+        )?;
+        assert!(ca_only.signed_mirrors);
+        assert!(ca_only.auth.is_some());
 
         let authed = parse_mirror_list(
             r#"schema-version 1 kind="mirror-list"
