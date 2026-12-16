@@ -106,6 +106,10 @@ pub(crate) fn parse_mirror_list(text: &str, kind: MirrorListKind) -> Result<Mirr
         list.regions.len() <= MAX_REGIONS,
         "a mirror list prefers at most {MAX_REGIONS} regions"
     );
+    ensure!(
+        list.auth.is_none() || !list.signed_mirrors,
+        "mirror auth requires signed-mirrors #false so credentials are never sent to signed public mirrors"
+    );
     Ok(list)
 }
 
@@ -187,12 +191,21 @@ mirror "https://b.example/"
             "exclude \"https://a.example/\"",
             "region \"eu\"",
             "signed-mirrors #false",
-            "auth { bearer-token-file \"/etc/cps/token\"; }",
+            "signed-mirrors #false\nauth { bearer-token-file \"/etc/cps/token\"; }",
         ] {
             let text = format!("schema-version 1 kind=\"mirror-list\"\n{node}\n");
             assert!(parse_mirror_list(&text, MirrorListKind::Signed).is_err());
             assert!(parse_mirror_list(&text, MirrorListKind::Local).is_ok());
         }
+
+        // Auth without signed-mirrors #false is rejected so credentials never leak to signed mirrors.
+        assert!(
+            parse_mirror_list(
+                "schema-version 1 kind=\"mirror-list\"\nauth { bearer-token-file \"/etc/cps/token\"; }\n",
+                MirrorListKind::Local,
+            )
+            .is_err()
+        );
 
         let authed = parse_mirror_list(
             r#"schema-version 1 kind="mirror-list"
@@ -224,9 +237,9 @@ auth {
 
         // Relative paths and unpaired client-cert/client-key are rejected.
         for bad in [
-            "auth { ca-cert \"relative.pem\"; }",
-            "auth { client-cert \"/etc/cps/c.pem\"; }",
-            "auth { }",
+            "signed-mirrors #false\nauth { ca-cert \"relative.pem\"; }",
+            "signed-mirrors #false\nauth { client-cert \"/etc/cps/c.pem\"; }",
+            "signed-mirrors #false\nauth { }",
         ] {
             let text = format!("schema-version 1 kind=\"mirror-list\"\n{bad}\n");
             assert!(

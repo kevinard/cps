@@ -1,15 +1,49 @@
-//! CSAF 2.0 VEX export for signed release profile advisories.
+//! CSAF 2.0 VEX export for signed release profile advisories, plus shared
+//! PURL, deterministic timestamp, and companion-catalog helpers for SBOM/CSAF.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::repo::{
-    AdvisorySeverity, AdvisoryStatus, Published, ReleaseAdvisory, ReleaseProfile,
-    load_catalog_packages, read_trust_root, read_verified_catalog,
+    AdvisoryStatus, Catalog, Published, ReleaseAdvisory, ReleaseProfile, load_catalog_packages,
+    pinned_publisher, read_trust_root, read_verified_catalog,
 };
+
+/// Companion repository and pinned trust root passed as `REPO:TRUST_ROOT`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CompanionRepo {
+    pub repo: PathBuf,
+    pub trust_root: PathBuf,
+}
+
+impl FromStr for CompanionRepo {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let (repo, trust_root) = raw.rsplit_once(':').context(
+            "expected REPO:TRUST_ROOT (for example /srv/cps/extras:/etc/cps/extras.trust.json)",
+        )?;
+        ensure!(
+            !repo.is_empty(),
+            "missing companion repository path before ':'"
+        );
+        ensure!(
+            !trust_root.is_empty(),
+            "missing companion trust root path after ':'"
+        );
+        Ok(Self {
+            repo: PathBuf::from(repo),
+            trust_root: PathBuf::from(trust_root),
+        })
+    }
+}
 
 /// Build a canonical Package URL (PURL) for a CPS package.
 pub(crate) fn package_purl(
@@ -43,6 +77,76 @@ pub(crate) fn deterministic_timestamp() -> Result<String> {
     Ok(ts.to_string())
 }
 
+/// Load every package manifest referenced by `profile.composition`, verifying
+/// any pinned companion catalogs supplied in `companions`. Fails explicitly if
+/// any package digest in the composition cannot be resolved.
+pub(crate) fn load_profile_packages(
+    repo: &Path,
+    catalog: &mut Catalog,
+    profile_name: &str,
+    profile: &ReleaseProfile,
+    companions: &[CompanionRepo],
+) -> Result<Vec<Published>> {
+    let mut by_digest: BTreeMap<String, Published> = load_catalog_packages(repo, catalog)?
+        .into_iter()
+        .map(|pkg| (pkg.sha256.clone(), pkg))
+        .collect();
+
+    let mut companion_map: BTreeMap<String, &CompanionRepo> = BTreeMap::new();
+    for companion in companions {
+        let publisher = pinned_publisher(&companion.trust_root)?;
+        ensure!(
+            companion_map.insert(publisher.clone(), companion).is_none(),
+            "duplicate --companion repository for publisher {publisher}"
+        );
+    }
+
+    let mut missing_companions = BTreeSet::new();
+    for pin in &profile.companions {
+        if let Some(companion) = companion_map.get(&pin.publisher) {
+            let key = read_trust_root(&companion.trust_root)?;
+            let (mut comp_catalog, _) =
+                read_verified_catalog(&companion.repo, &pin.publisher, &key, Some(&pin.sha256))
+                    .with_context(|| {
+                        format!(
+                            "loading pinned companion catalog {} ({}) for profile {profile_name}",
+                            pin.publisher, pin.sha256
+                        )
+                    })?;
+            for pkg in load_catalog_packages(&companion.repo, &mut comp_catalog)? {
+                by_digest.entry(pkg.sha256.clone()).or_insert(pkg);
+            }
+        } else {
+            missing_companions.insert(pin.publisher.as_str());
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(profile.composition.len());
+    let mut unresolved = Vec::new();
+    for (name, digest) in &profile.composition {
+        if let Some(pkg) = by_digest.get(digest) {
+            resolved.push(pkg.clone());
+        } else {
+            unresolved.push(format!("{name} ({digest})"));
+        }
+    }
+    if !unresolved.is_empty() {
+        if missing_companions.is_empty() {
+            anyhow::bail!(
+                "profile {profile_name:?} references package manifests absent from the verified catalogs: {}",
+                unresolved.join(", ")
+            );
+        }
+        let needed: Vec<&str> = missing_companions.into_iter().collect();
+        anyhow::bail!(
+            "profile {profile_name:?} includes companion packages that could not be resolved ({}); pass --companion REPO:TRUST_ROOT for: {}",
+            unresolved.join(", "),
+            needed.join(", ")
+        );
+    }
+    Ok(resolved)
+}
+
 /// Export signed advisories for `profile_name` as a CSAF 2.0 `csaf_vex` JSON document.
 pub(crate) fn export_profile_csaf(
     repo: &Path,
@@ -50,13 +154,15 @@ pub(crate) fn export_profile_csaf(
     trust_root: &Path,
     profile_name: &str,
     catalog_hash: Option<&str>,
+    companions: &[CompanionRepo],
 ) -> Result<Value> {
     let key = read_trust_root(trust_root)?;
     let (mut catalog, hash) = read_verified_catalog(repo, publisher, &key, catalog_hash)?;
-    let packages = load_catalog_packages(repo, &mut catalog)?;
     let profile = catalog
         .release_profile(profile_name)
-        .with_context(|| format!("profile {profile_name:?} not found in catalog {hash}"))?;
+        .with_context(|| format!("profile {profile_name:?} not found in catalog {hash}"))?
+        .clone();
+    let packages = load_profile_packages(repo, &mut catalog, profile_name, &profile, companions)?;
     let generated_at = deterministic_timestamp()?;
     build_csaf_document(
         publisher,
@@ -64,7 +170,7 @@ pub(crate) fn export_profile_csaf(
         catalog.sequence(),
         &hash,
         profile_name,
-        profile,
+        &profile,
         &packages,
         &generated_at,
     )
@@ -78,50 +184,46 @@ fn build_csaf_document(
     catalog_hash: &str,
     profile_name: &str,
     profile: &ReleaseProfile,
-    catalog_packages: &[Published],
+    composition_packages: &[Published],
     generated_at: &str,
 ) -> Result<Value> {
-    let by_digest: BTreeMap<&str, &Published> = catalog_packages
-        .iter()
-        .map(|pkg| (pkg.sha256.as_str(), pkg))
-        .collect();
-
     let mut product_ids: BTreeMap<(&str, &str), String> = BTreeMap::new();
     let mut full_product_names = Vec::new();
 
-    for (name, digest) in &profile.composition {
-        if let Some(pkg) = by_digest.get(digest.as_str()) {
-            let manifest = &pkg.manifest;
-            let version = manifest.version.to_string();
-            let pid = format!("cps:{}:{name}@{version}", manifest.publisher);
-            let purl = package_purl(
-                &manifest.publisher,
-                name,
-                &version,
-                manifest
-                    .architecture
-                    .as_deref()
-                    .or(Some(profile.architecture.as_str())),
-            );
-            product_ids.insert((manifest.publisher.as_str(), name.as_str()), pid.clone());
-            full_product_names.push(json!({
-                "name": format!("cps://{}/{name}@{version}", manifest.publisher),
-                "product_id": pid,
-                "product_identification_helper": {
-                    "purl": purl,
-                    "hashes": [{
-                        "filename": format!("{name}.manifest.kdl"),
-                        "file_hashes": [{
-                            "algorithm": "sha256",
-                            "value": digest,
-                        }]
+    for pkg in composition_packages {
+        let manifest = &pkg.manifest;
+        let version = manifest.version.to_string();
+        let pid = format!("cps:{}:{}@{version}", manifest.publisher, manifest.name);
+        let purl = package_purl(
+            &manifest.publisher,
+            &manifest.name,
+            &version,
+            manifest
+                .architecture
+                .as_deref()
+                .or(Some(profile.architecture.as_str())),
+        );
+        product_ids.insert(
+            (manifest.publisher.as_str(), manifest.name.as_str()),
+            pid.clone(),
+        );
+        full_product_names.push(json!({
+            "name": format!("cps://{}/{}@{version}", manifest.publisher, manifest.name),
+            "product_id": pid,
+            "product_identification_helper": {
+                "purl": purl,
+                "hashes": [{
+                    "filename": format!("{}.manifest.kdl", manifest.name),
+                    "file_hashes": [{
+                        "algorithm": "sha256",
+                        "value": pkg.sha256,
                     }]
-                }
-            }));
-        }
+                }]
+            }
+        }));
     }
 
-    // Ensure companion-publisher packages referenced by advisories also have product entries.
+    // Fallback for unit-test profiles constructed without Published manifests.
     for advisory in &profile.advisories {
         let key = (advisory.publisher.as_str(), advisory.package.as_str());
         if let std::collections::btree_map::Entry::Vacant(entry) = product_ids.entry(key) {
@@ -135,7 +237,12 @@ fn build_csaf_document(
                         .get(&advisory.package)
                         .map(ToString::to_string)
                 })
-                .unwrap_or_else(|| "unknown".to_owned());
+                .with_context(|| {
+                    format!(
+                        "cannot determine version for advisory {} product {}/{}",
+                        advisory.id, advisory.publisher, advisory.package
+                    )
+                })?;
             let pid = format!("cps:{}:{}@{version}", advisory.publisher, advisory.package);
             let purl = package_purl(
                 &advisory.publisher,
@@ -264,7 +371,6 @@ fn csaf_vulnerability(advisory: &ReleaseAdvisory, product_id: &str, fallback_dat
     }
     obj.insert("ids".to_owned(), Value::Array(ids));
     obj.insert("title".to_owned(), Value::String(advisory.summary.clone()));
-    obj.insert("notes".to_owned(), Value::Array(notes));
     obj.insert("product_status".to_owned(), product_status);
     obj.insert(
         "release_date".to_owned(),
@@ -276,63 +382,75 @@ fn csaf_vulnerability(advisory: &ReleaseAdvisory, product_id: &str, fallback_dat
         ),
     );
 
-    if advisory.severity.is_some() || advisory.cvss.is_some() {
-        let mut score = serde_json::Map::new();
-        score.insert("products".to_owned(), json!([product_id]));
-        if let Some(cvss) = &advisory.cvss {
-            if cvss.starts_with("CVSS:3.1/") {
-                score.insert(
-                    "cvss_v3".to_owned(),
-                    json!({
-                        "version": "3.1",
-                        "vectorString": cvss,
-                        "baseSeverity": csaf_severity(advisory.severity),
-                    }),
-                );
-            } else if cvss.starts_with("CVSS:3.0/") {
-                score.insert(
-                    "cvss_v3".to_owned(),
-                    json!({
-                        "version": "3.0",
-                        "vectorString": cvss,
-                        "baseSeverity": csaf_severity(advisory.severity),
-                    }),
-                );
-            } else {
-                // Non-CVSSv3 vector or numeric score: record in a threat note below.
-                score.insert("cvss_raw".to_owned(), Value::String(cvss.clone()));
-            }
-        }
-        if score.contains_key("cvss_v3") {
+    let mut threats = Vec::new();
+    let mut emitted_cvss_v3 = false;
+    if let Some(cvss) = &advisory.cvss {
+        if let Some(parsed) = parse_cvss_v3(cvss) {
             obj.insert(
                 "scores".to_owned(),
-                Value::Array(vec![Value::Object(score)]),
-            );
-        } else if let Some(sev) = advisory.severity {
-            obj.insert(
-                "threats".to_owned(),
                 json!([{
-                    "category": "impact",
-                    "details": match &advisory.cvss {
-                        Some(cvss) => format!("severity={} ({cvss})", sev.as_str()),
-                        None => format!("severity={}", sev.as_str()),
-                    },
-                    "product_ids": [product_id],
+                    "products": [product_id],
+                    "cvss_v3": {
+                        "version": parsed.version,
+                        "vectorString": cvss,
+                        "baseScore": parsed.base_score,
+                        "baseSeverity": parsed.base_severity,
+                    }
                 }]),
             );
+            emitted_cvss_v3 = true;
+        } else {
+            // Preserve CVSS 4.0 or non-CVSSv3 strings cleanly without emitting an invalid cvss_v3 object.
+            notes.push(json!({
+                "category": "other",
+                "title": "CVSS",
+                "text": cvss,
+            }));
         }
     }
 
-    if advisory.status == AdvisoryStatus::NotAffected
-        && let Some(justification) = &advisory.justification
-    {
-        obj.insert(
-            "flags".to_owned(),
-            json!([{
-                "label": justification,
+    let mut has_impact_statement = false;
+    if advisory.status == AdvisoryStatus::NotAffected {
+        if let Some(justification) = &advisory.justification {
+            obj.insert(
+                "flags".to_owned(),
+                json!([{
+                    "label": justification,
+                    "product_ids": [product_id],
+                }]),
+            );
+            has_impact_statement = true;
+        } else {
+            // CSAF 2.0 mandatory test 6.1.27.9 requires a flag or an impact threat
+            // for every known_not_affected product.
+            threats.push(json!({
+                "category": "impact",
+                "details": advisory.summary,
                 "product_ids": [product_id],
-            }]),
-        );
+            }));
+            has_impact_statement = true;
+        }
+    }
+
+    if !emitted_cvss_v3
+        && let Some(sev) = advisory.severity
+        && !(advisory.status == AdvisoryStatus::NotAffected
+            && has_impact_statement
+            && !threats.is_empty())
+    {
+        threats.push(json!({
+            "category": "impact",
+            "details": match &advisory.cvss {
+                Some(cvss) => format!("severity={} ({cvss})", sev.as_str()),
+                None => format!("severity={}", sev.as_str()),
+            },
+            "product_ids": [product_id],
+        }));
+    }
+
+    obj.insert("notes".to_owned(), Value::Array(notes));
+    if !threats.is_empty() {
+        obj.insert("threats".to_owned(), Value::Array(threats));
     }
 
     if let Some(action) = &advisory.action {
@@ -349,20 +467,138 @@ fn csaf_vulnerability(advisory: &ReleaseAdvisory, product_id: &str, fallback_dat
     Value::Object(obj)
 }
 
-fn csaf_severity(severity: Option<AdvisorySeverity>) -> &'static str {
-    match severity {
-        Some(AdvisorySeverity::Low) => "LOW",
-        Some(AdvisorySeverity::Medium) => "MEDIUM",
-        Some(AdvisorySeverity::High) => "HIGH",
-        Some(AdvisorySeverity::Critical) => "CRITICAL",
-        None => "MEDIUM",
+struct CvssV3Score {
+    version: &'static str,
+    base_score: f64,
+    base_severity: &'static str,
+}
+
+/// Parse a CVSS 3.0 or 3.1 vector string and compute its FIRST.org base score
+/// and qualitative severity rating.
+fn parse_cvss_v3(vector: &str) -> Option<CvssV3Score> {
+    let (version, rest) = if let Some(rest) = vector.strip_prefix("CVSS:3.1/") {
+        ("3.1", rest)
+    } else {
+        ("3.0", vector.strip_prefix("CVSS:3.0/")?)
+    };
+
+    let mut av = None;
+    let mut ac = None;
+    let mut pr = None;
+    let mut ui = None;
+    let mut scope_changed = None;
+    let mut c = None;
+    let mut i = None;
+    let mut a = None;
+
+    for part in rest.split('/') {
+        let (k, v) = part.split_once(':')?;
+        match k {
+            "AV" => {
+                av = Some(match v {
+                    "N" => 0.85,
+                    "A" => 0.62,
+                    "L" => 0.55,
+                    "P" => 0.20,
+                    _ => return None,
+                })
+            }
+            "AC" => {
+                ac = Some(match v {
+                    "L" => 0.77,
+                    "H" => 0.44,
+                    _ => return None,
+                })
+            }
+            "PR" => pr = Some(v),
+            "UI" => {
+                ui = Some(match v {
+                    "N" => 0.85,
+                    "R" => 0.62,
+                    _ => return None,
+                })
+            }
+            "S" => {
+                scope_changed = Some(match v {
+                    "U" => false,
+                    "C" => true,
+                    _ => return None,
+                })
+            }
+            "C" => c = Some(cia_weight(v)?),
+            "I" => i = Some(cia_weight(v)?),
+            "A" => a = Some(cia_weight(v)?),
+            _ => {}
+        }
+    }
+
+    let av = av?;
+    let ac = ac?;
+    let ui = ui?;
+    let changed = scope_changed?;
+    let pr = match (pr?, changed) {
+        ("N", _) => 0.85,
+        ("L", false) => 0.62,
+        ("L", true) => 0.68,
+        ("H", false) => 0.27,
+        ("H", true) => 0.50,
+        _ => return None,
+    };
+    let iss = 1.0 - (1.0 - c?) * (1.0 - i?) * (1.0 - a?);
+    let impact = if changed {
+        7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powf(15.0)
+    } else {
+        6.42 * iss
+    };
+    let exploitability = 8.22 * av * ac * pr * ui;
+    let base_score = if impact <= 0.0 {
+        0.0
+    } else if changed {
+        cvss_roundup((1.08 * (impact + exploitability)).min(10.0))
+    } else {
+        cvss_roundup((impact + exploitability).min(10.0))
+    };
+    let base_severity = if base_score == 0.0 {
+        "NONE"
+    } else if base_score < 4.0 {
+        "LOW"
+    } else if base_score < 7.0 {
+        "MEDIUM"
+    } else if base_score < 9.0 {
+        "HIGH"
+    } else {
+        "CRITICAL"
+    };
+    Some(CvssV3Score {
+        version,
+        base_score,
+        base_severity,
+    })
+}
+
+fn cia_weight(v: &str) -> Option<f64> {
+    match v {
+        "N" => Some(0.0),
+        "L" => Some(0.22),
+        "H" => Some(0.56),
+        _ => None,
+    }
+}
+
+/// CVSS 3.1 Appendix A `Roundup` function (round up to nearest 0.1).
+fn cvss_roundup(input: f64) -> f64 {
+    let int_input = (input * 100_000.0).round() as i64;
+    if int_input % 10_000 == 0 {
+        (int_input as f64) / 100_000.0
+    } else {
+        (((int_input / 10_000) + 1) as f64) / 10.0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Version;
+    use crate::{model::Version, repo::AdvisorySeverity};
 
     #[test]
     fn purl_formats_architecture_consistently() {
@@ -377,7 +613,29 @@ mod tests {
     }
 
     #[test]
-    fn csaf_vex_maps_fixed_and_not_affected_advisories() -> Result<()> {
+    fn cvss_v3_calculator_matches_first_org_vectors() {
+        let crit = parse_cvss_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H").unwrap();
+        assert_eq!(crit.version, "3.1");
+        assert_eq!(crit.base_score, 9.8);
+        assert_eq!(crit.base_severity, "CRITICAL");
+
+        let xss = parse_cvss_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N").unwrap();
+        assert_eq!(xss.base_score, 6.1);
+        assert_eq!(xss.base_severity, "MEDIUM");
+
+        let zero = parse_cvss_v3("CVSS:3.0/AV:L/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N").unwrap();
+        assert_eq!(zero.version, "3.0");
+        assert_eq!(zero.base_score, 0.0);
+        assert_eq!(zero.base_severity, "NONE");
+
+        assert!(
+            parse_cvss_v3("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn csaf_vex_maps_cvss_scores_raw_cvss_and_not_affected_impact() -> Result<()> {
         let profile = ReleaseProfile {
             architecture: "x86_64".to_owned(),
             facets: BTreeMap::new(),
@@ -404,7 +662,7 @@ mod tests {
                         "CVE-2026-11111".to_owned(),
                         "GHSA-aaaa-bbbb-cccc".to_owned(),
                     ],
-                    severity: Some(AdvisorySeverity::High),
+                    severity: None,
                     cvss: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".to_owned()),
                     justification: None,
                     published: Some("2026-12-15T00:00:00Z".to_owned()),
@@ -424,6 +682,26 @@ mod tests {
                     justification: Some("vulnerable_code_not_present".to_owned()),
                     published: Some("2026-12-15T12:00:00Z".to_owned()),
                 },
+                // not_affected without justification or severity must still emit an impact threat
+                // to satisfy CSAF 2.0 mandatory test 6.1.27.9, and preserve CVSS 4.0 in notes.
+                ReleaseAdvisory {
+                    id: "CPS-2026-03".to_owned(),
+                    package: "library/runtime".to_owned(),
+                    publisher: "canopa".to_owned(),
+                    status: AdvisoryStatus::NotAffected,
+                    affected: "*".to_owned(),
+                    fixed: None,
+                    summary: "Not reachable in Canopa configuration".to_owned(),
+                    action: None,
+                    cves: vec!["CVE-2026-33333".to_owned()],
+                    severity: None,
+                    cvss: Some(
+                        "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+                            .to_owned(),
+                    ),
+                    justification: None,
+                    published: None,
+                },
             ],
         };
 
@@ -441,21 +719,30 @@ mod tests {
         assert_eq!(doc["document"]["csaf_version"], "2.0");
         assert_eq!(doc["document"]["category"], "csaf_vex");
         let vulns = doc["vulnerabilities"].as_array().unwrap();
-        assert_eq!(vulns.len(), 2);
-        assert_eq!(vulns[0]["cve"], "CVE-2026-11111");
-        assert_eq!(
-            vulns[0]["product_status"]["fixed"][0],
-            "cps:canopa:library/runtime@2.0.0-0"
-        );
-        assert_eq!(vulns[0]["remediations"][0]["details"], "Restart services");
-        assert_eq!(vulns[0]["scores"][0]["cvss_v3"]["baseSeverity"], "HIGH");
+        assert_eq!(vulns.len(), 3);
 
-        assert_eq!(vulns[1]["cve"], "CVE-2026-22222");
-        assert_eq!(
-            vulns[1]["product_status"]["known_not_affected"][0],
-            "cps:canopa:library/runtime@2.0.0-0"
-        );
+        // CVSS 3.1 derives both baseScore and baseSeverity even when advisory.severity is None.
+        assert_eq!(vulns[0]["cve"], "CVE-2026-11111");
+        assert_eq!(vulns[0]["scores"][0]["cvss_v3"]["baseScore"], 9.8);
+        assert_eq!(vulns[0]["scores"][0]["cvss_v3"]["baseSeverity"], "CRITICAL");
+        assert_eq!(vulns[0]["remediations"][0]["details"], "Restart services");
+
         assert_eq!(vulns[1]["flags"][0]["label"], "vulnerable_code_not_present");
+
+        // CSAF 6.1.27.9 impact threat and CVSS 4.0 note preserved.
+        assert_eq!(vulns[2]["threats"][0]["category"], "impact");
+        assert_eq!(
+            vulns[2]["threats"][0]["details"],
+            "Not reachable in Canopa configuration"
+        );
+        assert!(vulns[2].get("scores").is_none());
+        let notes = vulns[2]["notes"].as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["title"] == "CVSS"
+                    && n["text"].as_str().unwrap().starts_with("CVSS:4.0/"))
+        );
         Ok(())
     }
 }

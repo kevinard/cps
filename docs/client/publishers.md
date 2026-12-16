@@ -111,11 +111,15 @@ auth {
 }
 ```
 
-CPS requires `client-key` and `bearer-token-file` to be regular files with no
-group or world permissions (`chmod 600`), never exports credentials in locks or
-offline bundles, and continues to verify every TUF and publisher signature.
-Explicit `cps repo sync` calls accept the same settings as `--ca-cert`,
-`--client-cert`, `--client-key`, and `--bearer-token-file`.
+CPS requires `signed-mirrors #false` whenever an `auth` block is configured
+(and skips signed public mirrors when CLI auth is in use) so credentials are
+never sent to third-party mirrors. `client-key` and `bearer-token-file` must be
+regular files with no group or world permissions (`chmod 600`), credentials are
+never exported in locks or offline bundles, and CPS continues to verify every
+TUF and publisher signature. Explicit `cps repo sync` and `cps publisher add`
+calls accept the same settings as `--ca-cert`, `--client-cert`, `--client-key`,
+and `--bearer-token-file`, and persist their paths in the local cache across
+refreshes and track switches.
 
 Changes take effect on the next operation. Each refresh or fetch tries up to
 **five** candidates with independent deadlines, failing over on outages,

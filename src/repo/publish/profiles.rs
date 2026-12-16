@@ -327,6 +327,17 @@ fn check_advisories(
         if let Some(package) = target.get(&advisory.package)
             && package.published.manifest.publisher == advisory.publisher
         {
+            // Non-fixed VEX statements (not_affected / under_investigation) apply
+            // to the reviewed package build; drop them when the package changes
+            // unless the policy explicitly restates them for the new version.
+            if advisory.status != AdvisoryStatus::Fixed {
+                let unchanged = previous
+                    .and_then(|profile| profile.composition.get(&advisory.package))
+                    .is_some_and(|digest| digest == &package.published.sha256);
+                if !unchanged {
+                    continue;
+                }
+            }
             let mut advisory = advisory.clone();
             advisory.fixed = (advisory.status == AdvisoryStatus::Fixed)
                 .then(|| package.published.manifest.version.clone());

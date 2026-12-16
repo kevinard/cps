@@ -314,7 +314,9 @@ cps image sbom --lock desktop.lock.json --format spdx -o image.spdx.json
 cps repo sbom --repo repo --trust-root canopa.trust.json --profile server
 ```
 
-Set `SOURCE_DATE_EPOCH` for reproducible timestamps across independent exports.
+For signed profiles that include companion publishers, pass repeatable
+`--companion REPO:TRUST_ROOT` arguments to `cps repo sbom`. Set
+`SOURCE_DATE_EPOCH` for reproducible timestamps across independent exports.
 
 ## Who may use an image
 

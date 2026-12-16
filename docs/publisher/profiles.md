@@ -217,11 +217,14 @@ uses standard CSAF/OpenVEX labels and is allowed only with `not_affected`).
 Clients see matching `fixed` advisories in `cps upgrade --check`, even while a
 rollout is deferred, and `advisories-only` unattended upgrades gate solely on
 matching `fixed` advisories (never `not_affected` or `under_investigation` VEX
-notices). Later releases carry advisories forward automatically (and reject
-versions matching `affected` for `fixed` entries); redeclare with the same `id`
-and `package` to revise a notice.
+notices). Later releases carry `fixed` advisories forward automatically (and
+reject versions matching `affected`); `not_affected` and `under_investigation`
+statements carry forward only while the package build is unchanged unless
+restated in `publish-policy.kdl`. Redeclare with the same `id` and `package` to
+revise a notice.
 
-To export a profile's signed advisories as a CSAF 2.0 VEX JSON document:
+To export a profile's signed advisories as a CSAF 2.0 VEX JSON document (pass
+`--companion REPO:TRUST_ROOT` for any companion publishers in the profile):
 
 ```sh
 cps repo csaf --repo repo --trust-root canopa.trust.json --profile server

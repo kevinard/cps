@@ -315,14 +315,13 @@ pub(crate) fn set_publisher_track_from_url(
     let image = Image::open_query(target.root())?;
     image.require_clean()?;
     let configured = image.publishers()?;
+    let current_publisher = configured
+        .get(switch.name)
+        .with_context(|| format!("publisher {} is not configured", switch.name))?;
     let pinned = tempfile::NamedTempFile::new()?;
-    fs::write(
-        pinned.path(),
-        &configured
-            .get(switch.name)
-            .with_context(|| format!("publisher {} is not configured", switch.name))?
-            .key,
-    )?;
+    fs::write(pinned.path(), &current_publisher.key)?;
+    let inherited_auth =
+        crate::repo::release::MirrorSources::cached_auth_for_repo(&current_publisher.repo)?;
     drop(image);
     let cache = sync_mirror_cache(
         target.root(),
@@ -332,7 +331,7 @@ pub(crate) fn set_publisher_track_from_url(
         trusted_root,
         pinned.path(),
         switch.repo,
-        None,
+        inherited_auth.as_ref(),
     )?;
     let downgrades = set_publisher_track(
         target,

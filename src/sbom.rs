@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    csaf::{deterministic_timestamp, package_purl},
+    csaf::{CompanionRepo, deterministic_timestamp, load_profile_packages, package_purl},
     image::{Image, lock::read_image_lock},
-    model::{Dependency, DependencyTarget, Manifest},
+    model::{Dependency, DependencyTarget, Manifest, Version, VersionConstraint},
     repo::{Published, load_catalog_packages, read_trust_root, read_verified_catalog},
 };
 
@@ -62,14 +62,17 @@ pub(crate) fn export_image_sbom(
 ) -> Result<Value> {
     let image = Image::open_query(root)?;
     let state = image.state()?;
-    let installed_refs: BTreeMap<&str, String> = state
+    let installed_refs: BTreeMap<&str, Vec<(&Version, String)>> = state
         .installed
         .iter()
         .map(|(name, entry)| {
             let m = &entry.published.manifest;
             (
                 name.as_str(),
-                component_ref(&m.publisher, &m.name, &m.version.to_string()),
+                vec![(
+                    &m.version,
+                    component_ref(&m.publisher, &m.name, &m.version.to_string()),
+                )],
             )
         })
         .collect();
@@ -80,7 +83,7 @@ pub(crate) fn export_image_sbom(
             &entry.published,
             Some(state.settings.arch.as_str()),
             &installed_refs,
-        );
+        )?;
         if include_provenance
             && let Some(receipt) = image.read_build_receipt(&entry.published.sha256)?
         {
@@ -158,40 +161,34 @@ pub(crate) fn export_lock_sbom(lock_path: &Path, format: SbomFormat) -> Result<V
 }
 
 /// Export an SBOM for a verified repository catalog or one of its signed release profiles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn export_repo_sbom(
     repo: &Path,
     publisher: &str,
     trust_root: &Path,
     profile_name: Option<&str>,
     catalog_hash: Option<&str>,
+    companions: &[CompanionRepo],
     format: SbomFormat,
     include_provenance: bool,
 ) -> Result<Value> {
     let key = read_trust_root(trust_root)?;
     let (mut catalog, hash) = read_verified_catalog(repo, publisher, &key, catalog_hash)?;
-    let all_packages = load_catalog_packages(repo, &mut catalog)?;
 
     let (selected, default_arch, subject_name, description): (
-        Vec<&Published>,
+        Vec<Published>,
         Option<String>,
         String,
         String,
     ) = if let Some(name) = profile_name {
         let profile = catalog
             .release_profile(name)
-            .with_context(|| format!("profile {name:?} not found in catalog {hash}"))?;
-        let by_digest: BTreeMap<&str, &Published> = all_packages
-            .iter()
-            .map(|pkg| (pkg.sha256.as_str(), pkg))
-            .collect();
-        let pkgs = profile
-            .composition
-            .values()
-            .filter_map(|digest| by_digest.get(digest.as_str()).copied())
-            .collect();
+            .with_context(|| format!("profile {name:?} not found in catalog {hash}"))?
+            .clone();
+        let pkgs = load_profile_packages(repo, &mut catalog, name, &profile, companions)?;
         (
             pkgs,
-            Some(profile.architecture.clone()),
+            Some(profile.architecture),
             format!("{publisher}/{name}"),
             format!(
                 "CPS signed release profile {publisher}/{name} (track {}, catalog {})",
@@ -200,8 +197,9 @@ pub(crate) fn export_repo_sbom(
             ),
         )
     } else {
+        let all_packages = load_catalog_packages(repo, &mut catalog)?;
         let pkgs = all_packages
-            .iter()
+            .into_iter()
             .filter(|pkg| catalog.is_active(&pkg.manifest.id()))
             .collect();
         (
@@ -216,21 +214,19 @@ pub(crate) fn export_repo_sbom(
         )
     };
 
-    let present_refs: BTreeMap<&str, String> = selected
-        .iter()
-        .map(|pkg| {
-            let m = &pkg.manifest;
-            (
-                m.name.as_str(),
-                component_ref(&m.publisher, &m.name, &m.version.to_string()),
-            )
-        })
-        .collect();
+    let mut present_refs: BTreeMap<&str, Vec<(&Version, String)>> = BTreeMap::new();
+    for pkg in &selected {
+        let m = &pkg.manifest;
+        present_refs.entry(m.name.as_str()).or_default().push((
+            &m.version,
+            component_ref(&m.publisher, &m.name, &m.version.to_string()),
+        ));
+    }
 
     let mut components = Vec::with_capacity(selected.len());
-    for pkg in selected {
-        let mut comp = component_from_published(pkg, default_arch.as_deref(), &present_refs);
-        if include_provenance {
+    for pkg in &selected {
+        let mut comp = component_from_published(pkg, default_arch.as_deref(), &present_refs)?;
+        if include_provenance && pkg.manifest.publisher == publisher {
             comp.catalog_sha256 = Some(hash.clone());
             if let Some(att) = catalog.attestation_digest(&pkg.manifest.id()) {
                 comp.attestation_sha256 = Some(att.to_owned());
@@ -263,13 +259,13 @@ fn component_ref(publisher: &str, name: &str, version: &str) -> String {
 fn component_from_published(
     pkg: &Published,
     fallback_arch: Option<&str>,
-    present_refs: &BTreeMap<&str, String>,
-) -> SbomComponent {
+    present_refs: &BTreeMap<&str, Vec<(&Version, String)>>,
+) -> Result<SbomComponent> {
     let m = &pkg.manifest;
     let version = m.version.to_string();
     let ref_id = component_ref(&m.publisher, &m.name, &version);
-    let depends_on = resolved_dependencies(m, present_refs, &ref_id);
-    SbomComponent {
+    let depends_on = resolved_dependencies(m, present_refs, &ref_id)?;
+    Ok(SbomComponent {
         ref_id,
         publisher: m.publisher.clone(),
         name: m.name.clone(),
@@ -287,41 +283,49 @@ fn component_from_published(
         attestation_sha256: None,
         catalog_sha256: None,
         depends_on,
-    }
+    })
 }
 
 fn resolved_dependencies(
     manifest: &Manifest,
-    present: &BTreeMap<&str, String>,
+    present: &BTreeMap<&str, Vec<(&Version, String)>>,
     self_ref: &str,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>> {
     let mut deps = BTreeSet::new();
-    let mut record = |target: &DependencyTarget| {
-        if let Some(dep_ref) = present.get(target.package.as_str())
-            && dep_ref != self_ref
-        {
-            deps.insert(dep_ref.clone());
+    let mut record = |target: &DependencyTarget| -> Result<()> {
+        let Some(versions) = present.get(target.package.as_str()) else {
+            return Ok(());
+        };
+        let constraint = VersionConstraint::parse(target.version.as_deref())?;
+        for (version, dep_ref) in versions {
+            if dep_ref != self_ref && constraint.matches(version) {
+                deps.insert(dep_ref.clone());
+            }
         }
+        Ok(())
     };
     for dep in &manifest.dependency {
         match dep {
             Dependency::Require(target)
             | Dependency::Recommend(target)
-            | Dependency::Incorporate(target) => record(target),
+            | Dependency::Incorporate(target) => record(target)?,
             Dependency::RequireAny { alternatives } => {
                 for alt in alternatives {
-                    record(alt);
+                    record(alt)?;
                 }
             }
             Dependency::Conditional { target, predicate } => {
-                if present.contains_key(predicate.package.as_str()) {
-                    record(target);
+                if let Some(versions) = present.get(predicate.package.as_str()) {
+                    let constraint = VersionConstraint::parse(predicate.version.as_deref())?;
+                    if versions.iter().any(|(v, _)| constraint.matches(v)) {
+                        record(target)?;
+                    }
                 }
             }
             Dependency::RequireCapability(_) | Dependency::Exclude(_) => {}
         }
     }
-    deps
+    Ok(deps)
 }
 
 fn render_sbom(
@@ -688,6 +692,7 @@ mod tests {
             &f.trust,
             None,
             None,
+            &[],
             SbomFormat::CycloneDx,
             true,
         )?;
@@ -699,10 +704,38 @@ mod tests {
             &f.trust,
             None,
             None,
+            &[],
             SbomFormat::CycloneDx,
             true,
         )?;
         assert_eq!(repo_cdx["serialNumber"], repo_cdx_2["serialNumber"]);
+
+        // Multi-version catalog SBOM resolves dependencies using version constraints.
+        f.package("library/base", "2.0.0-1", String::new())?;
+        f.package(
+            "apps/legacy",
+            "1.0.0-1",
+            "    require \"library/base\" version=\"<2.0.0-0\"\n".into(),
+        )?;
+        let multi = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            &[],
+            SbomFormat::CycloneDx,
+            false,
+        )?;
+        let multi_deps = multi["dependencies"].as_array().unwrap();
+        let legacy_deps = multi_deps
+            .iter()
+            .find(|d| d["ref"] == "cps:canopa:apps/legacy@1.0.0-1")
+            .unwrap();
+        assert_eq!(
+            legacy_deps["dependsOn"],
+            json!(["cps:canopa:library/base@1.0.0-1"])
+        );
         Ok(())
     }
 }

@@ -238,19 +238,23 @@ fn sign_module(
         ),
         ModuleSigner::External(program) => {
             let signature = run_external_signer(program, cert, module)?;
-            let sig_path = stage.join("module.p7s");
-            fs::write(&sig_path, &signature)
-                .with_context(|| format!("writing detached signature {}", sig_path.display()))?;
+            let mut sig_file = tempfile::NamedTempFile::new_in(stage)
+                .context("creating temporary file for detached module signature")?;
+            sig_file
+                .write_all(&signature)
+                .context("writing detached module signature")?;
+            sig_file.flush()?;
             run(
                 Command::new(&sign_file)
                     .current_dir(tree)
                     .arg("-s")
-                    .arg(&sig_path)
+                    .arg(sig_file.path())
                     .arg("sha256")
                     .arg(cert)
                     .arg(module),
                 "attaching detached livepatch signature with scripts/sign-file -s",
             )
+            // `sig_file` is unlinked on drop so nothing extra remains in `stage`.
         }
     }
 }
@@ -288,10 +292,22 @@ fn run_external_signer(program: &Path, cert: &Path, module: &Path) -> Result<Vec
         .take((EXTERNAL_SIG_LIMIT + 1) as u64)
         .read_to_end(&mut signature)
         .context("reading signature from external module signer")?;
+    // Close stdout before waiting so a signer writing past the limit cannot
+    // block forever on a full pipe buffer; kill it explicitly when over limit.
+    drop(stdout);
+    let oversized = signature.len() > EXTERNAL_SIG_LIMIT;
+    if oversized {
+        let _ = child.kill();
+    }
     let status = child.wait().context("waiting for external module signer")?;
     let write_result = writer
         .join()
         .map_err(|_| anyhow::anyhow!("external module signer stdin writer panicked"))?;
+    ensure!(
+        !oversized,
+        "external module signer {} returned more than {EXTERNAL_SIG_LIMIT} bytes",
+        program.display()
+    );
     ensure!(
         status.success(),
         "external module signer {} failed with {status}",
@@ -301,11 +317,6 @@ fn run_external_signer(program: &Path, cert: &Path, module: &Path) -> Result<Vec
     ensure!(
         !signature.is_empty(),
         "external module signer {} returned an empty signature",
-        program.display()
-    );
-    ensure!(
-        signature.len() <= EXTERNAL_SIG_LIMIT,
-        "external module signer {} returned more than {EXTERNAL_SIG_LIMIT} bytes",
         program.display()
     );
     Ok(signature)
@@ -468,6 +479,8 @@ mod tests {
         );
         assert_eq!(fs::read(&attached_sig)?, b"FAKE-PKCS7-SIG");
         assert!(fs::read(&module)?.ends_with(b"~Module signature appended~\n"));
+        // Temporary detached signature must not remain in stage.
+        assert!(fs::read_dir(&stage)?.next().is_none());
         Ok(())
     }
 
@@ -483,12 +496,15 @@ mod tests {
         write_script(&empty_signer, "#!/bin/sh\ncat >/dev/null\n")?;
         assert!(run_external_signer(&empty_signer, &cert, &module).is_err());
 
+        // Write 512 KiB (far exceeding the 64 KiB Linux pipe buffer) to verify
+        // we neither accept oversized signatures nor deadlock waiting on the child.
         let big_signer = dir.path().join("big.sh");
         write_script(
             &big_signer,
-            "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=1024 count=65 2>/dev/null\n",
+            "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=1024 count=512 2>/dev/null\n",
         )?;
-        assert!(run_external_signer(&big_signer, &cert, &module).is_err());
+        let err = run_external_signer(&big_signer, &cert, &module).unwrap_err();
+        assert!(format!("{err:#}").contains("more than"));
         Ok(())
     }
 }

@@ -273,20 +273,22 @@ impl MirrorSources {
         }
     }
 
-    /// Effective mirror authentication: explicit override first, then local mirror list.
-    pub(super) fn resolved_auth(&self) -> Result<Option<MirrorAuth>> {
+    /// Effective mirror authentication: explicit override, then local mirror
+    /// list, then the cached `.tuf/auth.json` saved by an earlier sync.
+    pub(super) fn resolved_auth(&self, state: &Root) -> Result<Option<MirrorAuth>> {
         if let Some(auth) = &self.auth {
             auth.validate()?;
             return Ok(Some(auth.clone()));
         }
-        let Some(path) = &self.list else {
-            return Ok(None);
-        };
-        if !path_present(path)? {
-            return Ok(None);
+        if let Some(path) = &self.list
+            && path_present(path)?
+        {
+            let local = read_local_list(path)?;
+            if local.auth.is_some() {
+                return Ok(local.auth);
+            }
         }
-        let local = read_local_list(path)?;
-        Ok(local.auth)
+        Self::read_cached_auth(state)
     }
 
     /// Read the mirror auth file paths recorded during the last sync.
@@ -299,6 +301,15 @@ impl MirrorSources {
             serde_json::from_slice(&bytes).context("reading cached mirror auth configuration")?;
         auth.validate()?;
         Ok((!auth.is_empty()).then_some(auth))
+    }
+
+    /// Read cached mirror auth paths from a repository directory if `.tuf/auth.json` exists.
+    pub(crate) fn cached_auth_for_repo(repo: &Path) -> Result<Option<MirrorAuth>> {
+        if !path_present(&repo.join(".tuf").join(AUTH))? {
+            return Ok(None);
+        }
+        let state = open_state(repo)?;
+        Self::read_cached_auth(&state)
     }
 
     pub(super) fn configured(&self) -> &Mirror {
@@ -332,7 +343,9 @@ impl MirrorSources {
                 region: None,
             });
         }
+        let has_auth = self.resolved_auth(state)?.is_some();
         if self.signed
+            && !has_auth
             && local.as_ref().is_none_or(|local| local.signed_mirrors)
             && let Some(signed) = read_signed_list(state)?
         {
@@ -405,15 +418,13 @@ impl MirrorSources {
             write_atomic(&directory.join(name), document.as_bytes(), false)?;
         }
         let auth_path = directory.join(AUTH);
-        if let Some(auth) = self.resolved_auth()? {
+        if let Some(auth) = self.resolved_auth(state)? {
             let bytes = serde_json::to_vec(&auth)?;
             ensure!(
                 bytes.len() as u64 <= AUTH_LIMIT,
                 "the mirror auth paths are too long to record"
             );
             write_atomic(&auth_path, &bytes, false)?;
-        } else if path_present(&auth_path)? {
-            std::fs::remove_file(&auth_path)?;
         }
         Ok(())
     }
@@ -712,7 +723,7 @@ pub(crate) fn rank_publisher_mirrors(
     for (name, repo, sources) in mirrored_publishers(root, names)? {
         let ranked = (|| {
             let _lock = lock_repo(&repo)?;
-            let state = open_state(&repo)?;
+            let state = Root::open(&repo.join(".tuf"))?;
             let ranking = rank(&state, &sources)?;
             write_atomic(
                 &repo.join(".tuf").join(RANKING),
@@ -758,7 +769,7 @@ fn rank(state: &Root, sources: &MirrorSources) -> Result<MirrorRanking> {
         .and_then(|bytes| serde_json::from_slice::<Signed<Timestamp>>(&bytes).ok())
         .map_or(0, |timestamp| timestamp.signed.version.get());
     let candidates = sources.candidates(state)?;
-    let auth = sources.resolved_auth()?;
+    let auth = sources.resolved_auth(state)?;
     let client = candidates
         .iter()
         .any(|candidate| candidate.endpoint.metadata.scheme() == "https")
@@ -1170,6 +1181,63 @@ region "eu"
         assert_eq!(
             probed.expires.as_deref(),
             Some(ts_expires.to_string().as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_auth_survives_refresh_and_excludes_signed_public_mirrors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("cache");
+        let config_dir = dir.path().join("etc/cps");
+        std::fs::create_dir_all(repo.join(".tuf"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(repo.join(".tuf"), std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::create_dir_all(&config_dir)?;
+        // Pretend the publisher also published a signed community mirror list.
+        std::fs::write(
+            repo.join(".tuf").join(SIGNED),
+            "schema-version 1 kind=\"mirror-list\"\nmirror \"https://community.example/canopa/\"\n",
+        )?;
+
+        let state = Root::open(&repo.join(".tuf"))?;
+        let auth = MirrorAuth {
+            bearer_token_file: Some(PathBuf::from("/etc/cps/pki/token")),
+            ..MirrorAuth::default()
+        };
+        let initial = MirrorSources::publisher(
+            Mirror::from_base("https://private.example/canopa/")?,
+            &config_dir,
+            "canopa",
+        )
+        .with_auth(Some(auth.clone()));
+        initial.record(&repo, &state)?;
+
+        // Signed public mirrors must never be selected while credentials are active.
+        let resolved = initial.resolve(&state)?;
+        assert_eq!(resolved.endpoints.len(), 1);
+        assert_eq!(
+            resolved.endpoints[0].metadata.as_str(),
+            "https://private.example/canopa/metadata/"
+        );
+
+        // Subsequent refreshes construct MirrorSources with auth: None; cached auth must persist.
+        let refreshed = MirrorSources::publisher(
+            Mirror::from_base("https://private.example/canopa/")?,
+            &config_dir,
+            "canopa",
+        );
+        assert_eq!(refreshed.resolved_auth(&state)?, Some(auth.clone()));
+        refreshed.record(&repo, &state)?;
+        assert_eq!(MirrorSources::read_cached_auth(&state)?, Some(auth));
+        let refreshed_mirrors = refreshed.resolve(&state)?;
+        assert_eq!(refreshed_mirrors.endpoints.len(), 1);
+        assert_eq!(
+            refreshed_mirrors.endpoints[0].metadata.as_str(),
+            "https://private.example/canopa/metadata/"
         );
         Ok(())
     }

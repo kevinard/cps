@@ -50,7 +50,7 @@ pub(crate) use build::{
     BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout, develop,
     fetch_toolchain, prepare_git_snapshot_ref,
 };
-pub(crate) use csaf::export_profile_csaf;
+pub(crate) use csaf::{CompanionRepo, export_profile_csaf};
 pub(crate) use debug::restore_debug;
 pub(crate) use generate::{
     check_manifest_dependencies, generate_manifest_for_architecture, generated_dependencies,

@@ -217,6 +217,9 @@ pub(super) enum RepoCommand {
         /// Select a historical signed catalog by SHA-256
         #[arg(long, value_name = "SHA256")]
         catalog: Option<String>,
+        /// Companion repository and trust root for profiles with companion publishers (REPO:TRUST_ROOT)
+        #[arg(long = "companion", value_name = "REPO:TRUST_ROOT")]
+        companions: Vec<crate::CompanionRepo>,
         /// Output SBOM format
         #[arg(long, value_enum, default_value_t = crate::SbomFormat::CycloneDx)]
         format: crate::SbomFormat,
@@ -240,6 +243,9 @@ pub(super) enum RepoCommand {
         /// Select a historical signed catalog by SHA-256
         #[arg(long, value_name = "SHA256")]
         catalog: Option<String>,
+        /// Companion repository and trust root for profiles with companion publishers (REPO:TRUST_ROOT)
+        #[arg(long = "companion", value_name = "REPO:TRUST_ROOT")]
+        companions: Vec<crate::CompanionRepo>,
         /// Write the JSON document to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -498,6 +504,7 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
             trust_root,
             profile,
             catalog,
+            companions,
             format,
             include_provenance,
             output,
@@ -508,6 +515,7 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                 &trust_root,
                 profile.as_deref(),
                 catalog.as_deref(),
+                &companions,
                 format,
                 include_provenance,
             )?;
@@ -518,6 +526,7 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
             trust_root,
             profile,
             catalog,
+            companions,
             output,
         } => {
             let document = crate::export_profile_csaf(
@@ -526,6 +535,7 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                 &trust_root,
                 &profile,
                 catalog.as_deref(),
+                &companions,
             )?;
             write_json_output(&document, output.as_deref())?;
         }

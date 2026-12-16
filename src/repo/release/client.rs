@@ -1090,7 +1090,7 @@ fn stage_release(
     let state = repo.join(".tuf");
     let directory = initialize_cache(repo, source, &selection)?;
     let mirror = source.sources.resolve(&directory)?;
-    let auth = source.sources.resolved_auth()?;
+    let auth = source.sources.resolved_auth(&directory)?;
     let runtime = crate::transport::runtime()?;
     let (release, verified, scratch) = try_mirrors(source.publisher, &mirror, |endpoint| {
         runtime.block_on(async {
