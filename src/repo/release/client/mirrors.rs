@@ -28,7 +28,7 @@ use url::Url;
 
 use crate::{
     kdl_format::mirror_list::{MIRROR_LIST_LIMIT, MirrorList, MirrorListKind, parse_mirror_list},
-    transport::{self, https_client},
+    transport::{self, MirrorAuth, https_client_with_auth},
 };
 
 use super::{ARCHIVE, ROOT_LIMIT, TIMESTAMP_LIMIT, TUF_LIMITS, lock_repo, open_state, unix_now};
@@ -45,6 +45,8 @@ const EFFECTIVE: &str = "mirrors";
 pub(super) const SIGNED: &str = "signed-mirrors";
 const RANKING: &str = "mirror-ranking.json";
 const RANKING_LIMIT: u64 = 256 * 1024;
+const AUTH: &str = "auth.json";
+const AUTH_LIMIT: u64 = 16 * 1024;
 pub(super) const ENDPOINTS_LIMIT: u64 = 64 * 1024;
 /// One operation tries at most this many mirrors before it fails, so an
 /// explicit list such as `repo sync --url` and its fallbacks holds no more.
@@ -240,6 +242,7 @@ pub(crate) struct MirrorSources {
     configured: Mirror,
     list: Option<PathBuf>,
     signed: bool,
+    auth: Option<MirrorAuth>,
 }
 
 impl MirrorSources {
@@ -249,7 +252,14 @@ impl MirrorSources {
             configured: mirror,
             list: None,
             signed: false,
+            auth: None,
         }
+    }
+
+    /// Attach explicit TLS / bearer authentication to these mirror sources.
+    pub(crate) fn with_auth(mut self, auth: Option<MirrorAuth>) -> Self {
+        self.auth = auth.filter(|a| !a.is_empty());
+        self
     }
 
     /// A publisher configured in an image: its configured source, the local
@@ -259,7 +269,36 @@ impl MirrorSources {
             configured,
             list: Some(local_list_path(config_dir, publisher)),
             signed: true,
+            auth: None,
         }
+    }
+
+    /// Effective mirror authentication: explicit override first, then local mirror list.
+    pub(super) fn resolved_auth(&self) -> Result<Option<MirrorAuth>> {
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
+            return Ok(Some(auth.clone()));
+        }
+        let Some(path) = &self.list else {
+            return Ok(None);
+        };
+        if !path_present(path)? {
+            return Ok(None);
+        }
+        let local = read_local_list(path)?;
+        Ok(local.auth)
+    }
+
+    /// Read the mirror auth file paths recorded during the last sync.
+    pub(super) fn read_cached_auth(state: &Root) -> Result<Option<MirrorAuth>> {
+        if !path_present(&Root::fd_path(state.as_file()).join(AUTH))? {
+            return Ok(None);
+        }
+        let bytes = read_limited(state.file(AUTH)?, AUTH_LIMIT)?;
+        let auth: MirrorAuth =
+            serde_json::from_slice(&bytes).context("reading cached mirror auth configuration")?;
+        auth.validate()?;
+        Ok((!auth.is_empty()).then_some(auth))
     }
 
     pub(super) fn configured(&self) -> &Mirror {
@@ -364,6 +403,17 @@ impl MirrorSources {
         );
         for (name, document) in documents {
             write_atomic(&directory.join(name), document.as_bytes(), false)?;
+        }
+        let auth_path = directory.join(AUTH);
+        if let Some(auth) = self.resolved_auth()? {
+            let bytes = serde_json::to_vec(&auth)?;
+            ensure!(
+                bytes.len() as u64 <= AUTH_LIMIT,
+                "the mirror auth paths are too long to record"
+            );
+            write_atomic(&auth_path, &bytes, false)?;
+        } else if path_present(&auth_path)? {
+            std::fs::remove_file(&auth_path)?;
         }
         Ok(())
     }
@@ -708,10 +758,15 @@ fn rank(state: &Root, sources: &MirrorSources) -> Result<MirrorRanking> {
         .and_then(|bytes| serde_json::from_slice::<Signed<Timestamp>>(&bytes).ok())
         .map_or(0, |timestamp| timestamp.signed.version.get());
     let candidates = sources.candidates(state)?;
+    let auth = sources.resolved_auth()?;
     let client = candidates
         .iter()
         .any(|candidate| candidate.endpoint.metadata.scheme() == "https")
-        .then(|| https_client().timeout(PROBE_TIMEOUT).build())
+        .then(|| -> Result<Client> {
+            Ok(https_client_with_auth(auth.as_ref())?
+                .timeout(PROBE_TIMEOUT)
+                .build()?)
+        })
         .transpose()?;
     let runtime = crate::transport::runtime()?;
     let mut probes = runtime.block_on(

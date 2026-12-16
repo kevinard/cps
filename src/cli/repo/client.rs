@@ -1,9 +1,43 @@
 use super::super::transaction::load_plan;
 use crate::system::System;
+use crate::transport::MirrorAuth;
 use crate::{pinned_publisher, release};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
+
+/// Optional TLS and bearer authentication flags for HTTPS mirrors.
+#[derive(Args, Default)]
+pub(in crate::cli) struct MirrorAuthArgs {
+    /// Additional PEM CA bundle trusted when connecting to HTTPS mirrors
+    #[arg(long, value_name = "FILE")]
+    ca_cert: Option<PathBuf>,
+    /// Client TLS certificate PEM file for mTLS authentication
+    #[arg(long, value_name = "FILE", requires = "client_key")]
+    client_cert: Option<PathBuf>,
+    /// Client TLS private key PEM file for mTLS authentication (mode 0600)
+    #[arg(long, value_name = "FILE", requires = "client_cert")]
+    client_key: Option<PathBuf>,
+    /// File containing an HTTP Bearer token for authenticated mirrors (mode 0600)
+    #[arg(long, value_name = "FILE")]
+    bearer_token_file: Option<PathBuf>,
+}
+
+impl MirrorAuthArgs {
+    pub(in crate::cli) fn resolve(self) -> Result<Option<MirrorAuth>> {
+        let auth = MirrorAuth {
+            ca_cert: self.ca_cert,
+            client_cert: self.client_cert,
+            client_key: self.client_key,
+            bearer_token_file: self.bearer_token_file,
+        };
+        if auth.is_empty() {
+            return Ok(None);
+        }
+        auth.validate()?;
+        Ok(Some(auth))
+    }
+}
 
 #[derive(Subcommand)]
 pub(in crate::cli) enum ClientCommand {
@@ -17,6 +51,8 @@ pub(in crate::cli) enum ClientCommand {
         tuf_root: PathBuf,
         #[command(flatten)]
         mirror: MirrorUrls,
+        #[command(flatten)]
+        auth: MirrorAuthArgs,
         /// Pinned trust root of the publisher, which also names it
         #[arg(long)]
         trust_root: PathBuf,
@@ -82,6 +118,7 @@ pub(super) fn run(command: ClientCommand) -> Result<()> {
             repo,
             tuf_root,
             mirror,
+            auth,
             trust_root,
             index_only,
             image,
@@ -90,6 +127,7 @@ pub(super) fn run(command: ClientCommand) -> Result<()> {
         } => {
             let publisher = pinned_publisher(&trust_root)?;
             let mirror = mirror.resolve()?;
+            let auth = auth.resolve()?;
             let target = match &archive_catalog {
                 Some(catalog) => release::SyncTarget::Archive(catalog),
                 None => release::SyncTarget::Current {
@@ -100,7 +138,7 @@ pub(super) fn run(command: ClientCommand) -> Result<()> {
             let hash = release::sync_release(release::SyncRequest {
                 repo: &repo,
                 trusted_root: &tuf_root,
-                sources: release::MirrorSources::explicit(mirror),
+                sources: release::MirrorSources::explicit(mirror).with_auth(auth),
                 publisher: &publisher,
                 trust_key: &trust_root,
                 index_only,

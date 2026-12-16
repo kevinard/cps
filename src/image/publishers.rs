@@ -273,6 +273,7 @@ pub(crate) struct MirrorSource<'a> {
     /// The trusted TUF root metadata of the mirror.
     pub tuf_root: &'a Path,
     pub cache: &'a Path,
+    pub auth: Option<&'a crate::transport::MirrorAuth>,
 }
 
 pub(crate) fn add_publisher_from_url(
@@ -297,6 +298,7 @@ pub(crate) fn add_publisher_from_url(
         mirror.tuf_root,
         key,
         mirror.cache,
+        mirror.auth,
     )?;
     add_publisher_with_build_trust(target, name, &cache, key, track, policy)?;
     Ok(cache)
@@ -330,6 +332,7 @@ pub(crate) fn set_publisher_track_from_url(
         trusted_root,
         pinned.path(),
         switch.repo,
+        None,
     )?;
     let downgrades = set_publisher_track(
         target,
@@ -344,6 +347,7 @@ pub(crate) fn set_publisher_track_from_url(
 /// Synchronize the mirror cache `cache` of publisher `name` from `url`,
 /// creating it atomically when it does not exist yet. It may not overlap
 /// the repository of another publisher in `configured`.
+#[allow(clippy::too_many_arguments)]
 fn sync_mirror_cache(
     root: &Path,
     configured: &Publishers,
@@ -352,6 +356,7 @@ fn sync_mirror_cache(
     trusted_root: &Path,
     key: &Path,
     cache: &Path,
+    auth: Option<&crate::transport::MirrorAuth>,
 ) -> Result<PathBuf> {
     let leaf = cache
         .file_name()
@@ -382,13 +387,21 @@ fn sync_mirror_cache(
                 metadata.is_dir() && cache.join("current").is_file(),
                 "use a new directory or an already synchronized mirror cache"
             );
-            sync_url_publisher(&cache, url, &config_dir, trusted_root, name, key)?;
+            sync_url_publisher(&cache, url, &config_dir, trusted_root, name, key, auth)?;
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let scratch = tempfile::Builder::new()
                 .prefix(".cps-mirror-")
                 .tempdir_in(&parent)?;
-            sync_url_publisher(scratch.path(), url, &config_dir, trusted_root, name, key)?;
+            sync_url_publisher(
+                scratch.path(),
+                url,
+                &config_dir,
+                trusted_root,
+                name,
+                key,
+                auth,
+            )?;
             let directory = File::open(&parent)?;
             renameat_with(
                 &directory,

@@ -1,13 +1,27 @@
 use std::{
     ffi::OsStr,
-    fmt, io,
+    fmt,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
-use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, redirect::Policy};
+use reqwest::{
+    Certificate, Client, ClientBuilder, Identity, RequestBuilder, Response, StatusCode,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+    redirect::Policy,
+};
+use serde::{Deserialize, Serialize};
 use url::Url;
+
+const CA_CERT_LIMIT: u64 = 1024 * 1024;
+const CLIENT_CERT_LIMIT: u64 = 256 * 1024;
+const CLIENT_KEY_LIMIT: u64 = 64 * 1024;
+const BEARER_TOKEN_LIMIT: u64 = 8 * 1024;
 
 const DEADLINE_VARIABLE: &str = "CPS_TRANSFER_DEADLINE_SECONDS";
 const MIN_RATE_VARIABLE: &str = "CPS_TRANSFER_MIN_BYTES_PER_SECOND";
@@ -28,6 +42,68 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+/// Optional TLS client authentication, private CA bundle, and bearer token
+/// file for HTTPS mirrors.
+///
+/// Only file paths are stored; secret contents are read on demand with strict
+/// permission checks and redacted from debug formatting.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MirrorAuth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token_file: Option<PathBuf>,
+}
+
+impl fmt::Debug for MirrorAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MirrorAuth")
+            .field("ca_cert", &self.ca_cert)
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "bearer_token_file",
+                &self.bearer_token_file.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl MirrorAuth {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ca_cert.is_none()
+            && self.client_cert.is_none()
+            && self.client_key.is_none()
+            && self.bearer_token_file.is_none()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.client_cert.is_some() == self.client_key.is_some(),
+            "mirror authentication requires both client-cert and client-key"
+        );
+        for (label, path) in [
+            ("ca-cert", self.ca_cert.as_deref()),
+            ("client-cert", self.client_cert.as_deref()),
+            ("client-key", self.client_key.as_deref()),
+            ("bearer-token-file", self.bearer_token_file.as_deref()),
+        ] {
+            if let Some(path) = path {
+                ensure!(
+                    !path.as_os_str().is_empty(),
+                    "mirror auth {label} path must not be empty"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn https_client() -> ClientBuilder {
     Client::builder()
         .user_agent(USER_AGENT)
@@ -36,6 +112,103 @@ pub(crate) fn https_client() -> ClientBuilder {
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(READ_TIMEOUT)
+}
+
+/// Build an HTTPS client configured with optional private CA certificates,
+/// mTLS client identity, and a sensitive `Authorization: Bearer` header.
+pub(crate) fn https_client_with_auth(auth: Option<&MirrorAuth>) -> Result<ClientBuilder> {
+    let mut builder = https_client();
+    let Some(auth) = auth.filter(|auth| !auth.is_empty()) else {
+        return Ok(builder);
+    };
+    auth.validate()?;
+    if let Some(ca_path) = &auth.ca_cert {
+        let pem = read_bounded_file(ca_path, CA_CERT_LIMIT, false, "mirror CA certificate")?;
+        let certs = Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("parsing mirror CA certificate {}", ca_path.display()))?;
+        ensure!(
+            !certs.is_empty(),
+            "mirror CA certificate {} contains no PEM certificates",
+            ca_path.display()
+        );
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if let (Some(cert_path), Some(key_path)) = (&auth.client_cert, &auth.client_key) {
+        let mut combined =
+            read_bounded_file(cert_path, CLIENT_CERT_LIMIT, false, "mirror client certificate")?;
+        if !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        let key = read_bounded_file(key_path, CLIENT_KEY_LIMIT, true, "mirror client key")?;
+        combined.extend_from_slice(&key);
+        let identity = Identity::from_pem(&combined).with_context(|| {
+            format!(
+                "loading mirror client identity from {} and {}",
+                cert_path.display(),
+                key_path.display()
+            )
+        })?;
+        builder = builder.identity(identity);
+    }
+    if let Some(token_path) = &auth.bearer_token_file {
+        let raw = read_bounded_file(
+            token_path,
+            BEARER_TOKEN_LIMIT,
+            true,
+            "mirror bearer token file",
+        )?;
+        let token = String::from_utf8(raw)
+            .with_context(|| format!("mirror bearer token {} is not UTF-8", token_path.display()))?;
+        let token = token.trim_end_matches(['\r', '\n']);
+        ensure!(
+            !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b)),
+            "mirror bearer token {} must be a single non-empty line of printable ASCII without whitespace",
+            token_path.display()
+        );
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("invalid mirror bearer token header")?;
+        value.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, value);
+        builder = builder.default_headers(headers);
+    }
+    Ok(builder)
+}
+
+fn read_bounded_file(path: &Path, limit: u64, private: bool, label: &str) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "{label} {} is not a regular file",
+        path.display()
+    );
+    if private {
+        let mode = meta.permissions().mode();
+        ensure!(
+            mode & 0o077 == 0,
+            "{label} {} must not be accessible to group or others (chmod 600)",
+            path.display()
+        );
+    }
+    ensure!(
+        meta.len() <= limit,
+        "{label} {} exceeds {limit} bytes",
+        path.display()
+    );
+    let mut file = File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "{label} {} exceeds {limit} bytes",
+        path.display()
+    );
+    Ok(bytes)
 }
 
 /// Bounds for one mirror operation that holds a repository lock.
@@ -460,6 +633,84 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, TransferError::Limit(_)));
 
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_auth_enforces_permissions_redacts_debug_and_loads_credentials() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token = dir.path().join("bearer.token");
+        fs::write(&token, "super-secret-token\n")?;
+        // World/group-readable token file must be rejected.
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o644))?;
+        let auth = MirrorAuth {
+            bearer_token_file: Some(token.clone()),
+            ..MirrorAuth::default()
+        };
+        assert!(https_client_with_auth(Some(&auth)).is_err());
+
+        // Mode 0600 is accepted and Debug redacts secret paths.
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600))?;
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains("bearer.token"));
+        assert!(debug.contains("<redacted>"));
+        let _client = https_client_with_auth(Some(&auth))?.build()?;
+
+        // Reject whitespace or multiline bearer tokens.
+        fs::write(&token, "token with space\n")?;
+        assert!(https_client_with_auth(Some(&auth)).is_err());
+
+        // Reject client-cert without client-key.
+        let half = MirrorAuth {
+            client_cert: Some(dir.path().join("client.crt")),
+            ..MirrorAuth::default()
+        };
+        assert!(half.validate().is_err());
+
+        // If openssl is available, verify real PEM CA + mTLS client identity loading.
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            let cert = dir.path().join("client.crt");
+            let key = dir.path().join("client.key");
+            let status = std::process::Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=cps-test",
+                    "-keyout",
+                ])
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            assert!(status.success());
+
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
+            fs::write(&token, "valid-token-123\n")?;
+            let full = MirrorAuth {
+                ca_cert: Some(cert.clone()),
+                client_cert: Some(cert),
+                client_key: Some(key.clone()),
+                bearer_token_file: Some(token),
+            };
+            // World-readable private key must fail.
+            assert!(https_client_with_auth(Some(&full)).is_err());
+
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+            let _mtls_client = https_client_with_auth(Some(&full))?.build()?;
+        }
         Ok(())
     }
 }

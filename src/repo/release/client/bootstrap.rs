@@ -15,7 +15,7 @@ use crate::{
         keys::trust::{self, TRUST_ROOT_LIMIT},
         read_limited,
     },
-    transport::https_client,
+    transport::{MirrorAuth, https_client_with_auth},
 };
 
 const PUBLISHER_NAME_LIMIT: u64 = 2 * 1024 * 1024;
@@ -31,6 +31,15 @@ pub(crate) struct PublisherBootstrap {
 impl PublisherBootstrap {
     /// Discover the publisher and its trust root using a locally trusted TUF root.
     pub(crate) fn fetch(base: &str, trusted_root: &Path) -> Result<Self> {
+        Self::fetch_with_auth(base, trusted_root, None)
+    }
+
+    /// Discover the publisher and its trust root using optional HTTPS mirror auth.
+    pub(crate) fn fetch_with_auth(
+        base: &str,
+        trusted_root: &Path,
+        auth: Option<&MirrorAuth>,
+    ) -> Result<Self> {
         let url = mirror_base(base)?;
         ensure!(
             url.scheme() == "https",
@@ -42,7 +51,7 @@ impl PublisherBootstrap {
         let runtime = crate::transport::runtime()?;
         let (name, trust_root) = runtime.block_on(async {
             let timeout = Duration::from_secs(30);
-            let client = https_client().timeout(timeout).build()?;
+            let client = https_client_with_auth(auth)?.timeout(timeout).build()?;
             let transport = MirrorTransport::with_deadline(Some(client), timeout)?;
             let verified = RepositoryLoader::new(&tuf_root, mirror.metadata, mirror.targets)
                 .transport(transport)

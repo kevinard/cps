@@ -965,6 +965,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
                 url,
                 tuf_root: &anchor,
                 cache,
+                auth: None,
             },
             key,
             &Default::default(),

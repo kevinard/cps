@@ -16,6 +16,7 @@ use std::{
 };
 
 mod client;
+pub(super) use client::MirrorAuthArgs;
 mod server;
 
 const BRANCH_EXAMPLES: &str = "Examples:
