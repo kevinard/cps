@@ -608,12 +608,17 @@ fn tree_subcommands_parse_and_check_is_read_only() {
         &[
             "tree",
             "build",
+            "-j",
+            "4",
+            "--build-jobs",
+            "2",
             "--keep-going",
             "--check-reproducible",
             "--key",
             "k.der",
             "apps/foo",
         ],
+        &["tree", "build", "--jobs", "8"],
         &["tree", "mint-track", "--key", "k.der", "2027"],
         &[
             "tree",
@@ -632,5 +637,12 @@ fn tree_subcommands_parse_and_check_is_read_only() {
             .unwrap()
             .command;
         assert!(cmd.is_read_only(), "{args:?}");
+    }
+    for bad in [
+        &["tree", "build", "--jobs", "0"][..],
+        &["tree", "build", "--jobs", "1025"],
+        &["tree", "build", "--build-jobs", "0"],
+    ] {
+        assert!(parse(bad).is_err(), "accepted invalid {bad:?}");
     }
 }

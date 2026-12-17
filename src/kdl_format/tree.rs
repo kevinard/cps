@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use kdl::KdlDocument;
 
 use crate::{
-    model::{validate_name, validate_publisher},
+    model::{validate_name, validate_path, validate_publisher},
     repo::read_limited,
 };
 
@@ -36,6 +36,9 @@ pub(crate) struct TreeConfig {
     pub(crate) upstreams: Vec<UpstreamConfig>,
     /// Path prefixes that packages must never ship (for example `"var"`).
     pub(crate) forbid_prefixes: Vec<String>,
+    /// Recipes that must build exclusively (never concurrently with another
+    /// recipe, receiving the full worker CPU budget), named as `CATEGORY/NAME`.
+    pub(crate) exclusive_recipes: BTreeSet<String>,
 }
 
 /// Read and validate a recipe tree configuration (`repo.kdl`).
@@ -65,6 +68,7 @@ fn parse(text: &str) -> Result<TreeConfig> {
     let mut upstreams = Vec::new();
     let mut seen_upstreams = BTreeSet::new();
     let mut forbid_prefixes = Vec::new();
+    let mut exclusive_recipes = BTreeSet::new();
 
     for child in node.children().into_iter().flat_map(KdlDocument::nodes) {
         match child.name().value() {
@@ -109,6 +113,16 @@ fn parse(text: &str) -> Result<TreeConfig> {
                 ensure!(!trimmed.is_empty(), "forbid-prefix must not be empty");
                 forbid_prefixes.push(trimmed.to_owned());
             }
+            "exclusive" => {
+                let recipe = Fields::read(child, 1, &[], false)?.string_arg(0)?;
+                let trimmed = recipe.trim_matches('/');
+                ensure!(!trimmed.is_empty(), "exclusive recipe must not be empty");
+                validate_path(trimmed).context("invalid exclusive recipe")?;
+                ensure!(
+                    exclusive_recipes.insert(trimmed.to_owned()),
+                    "duplicate exclusive recipe {trimmed}"
+                );
+            }
             other => bail!("unexpected tree node {other}"),
         }
     }
@@ -119,6 +133,7 @@ fn parse(text: &str) -> Result<TreeConfig> {
         worker_environment,
         upstreams,
         forbid_prefixes,
+        exclusive_recipes,
     })
 }
 
@@ -134,6 +149,8 @@ schema-version 1 kind="recipe-tree"
 tree publisher="canopa" {
     worker-environment "build/sandbox"
     forbid-prefix "var"
+    exclusive "library/llvm"
+    exclusive "system/kernel/"
 }
 "#,
         )?;
@@ -142,6 +159,10 @@ tree publisher="canopa" {
         assert_eq!(core.worker_environment.as_deref(), Some("build/sandbox"));
         assert!(core.upstreams.is_empty());
         assert_eq!(core.forbid_prefixes, vec!["var"]);
+        assert_eq!(
+            core.exclusive_recipes,
+            BTreeSet::from(["library/llvm".to_owned(), "system/kernel".to_owned()])
+        );
 
         let extra = parse(
             r#"
@@ -174,6 +195,15 @@ tree publisher="extra" {
 }"#,
             r#"schema-version 1 kind="recipe-tree"
 tree publisher="canopa" { unknown-node "x" }"#,
+            r#"schema-version 1 kind="recipe-tree"
+tree publisher="canopa" { exclusive "" }"#,
+            r#"schema-version 1 kind="recipe-tree"
+tree publisher="canopa" { exclusive "../escape" }"#,
+            r#"schema-version 1 kind="recipe-tree"
+tree publisher="canopa" {
+    exclusive "library/llvm"
+    exclusive "library/llvm"
+}"#,
         ] {
             assert!(parse(bad).is_err(), "accepted invalid config:\n{bad}");
         }

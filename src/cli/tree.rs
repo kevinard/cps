@@ -86,6 +86,12 @@ pub(super) enum TreeCommand {
         /// Catalog signing key [default: $CPS_TREE_KEY or .cache/keys/<publisher>.der]
         #[arg(long, value_name = "KEY")]
         key: Option<PathBuf>,
+        /// Maximum concurrent recipe builds [default: $CPS_TREE_JOBS or 1]
+        #[arg(short = 'j', long, value_name = "JOBS", value_parser = parse_jobs)]
+        jobs: Option<usize>,
+        /// Parallel build jobs per recipe (CPS_BUILD_JOBS) [default: $CPS_TREE_BUILD_JOBS or auto]
+        #[arg(long, value_name = "JOBS", value_parser = parse_build_jobs)]
+        build_jobs: Option<u32>,
         /// Continue building independent recipes after a failure
         #[arg(long)]
         keep_going: bool,
@@ -177,6 +183,8 @@ pub(super) fn run(command: TreeCommand) -> Result<Exit> {
         TreeCommand::Build {
             tree,
             key,
+            jobs,
+            build_jobs,
             keep_going,
             check_reproducible,
             recipes,
@@ -187,6 +195,8 @@ pub(super) fn run(command: TreeCommand) -> Result<Exit> {
                 &TreeBuildOptions {
                     keep_going,
                     check_reproducible,
+                    jobs,
+                    build_jobs,
                     targets: recipes,
                 },
             )?;
@@ -239,4 +249,18 @@ fn print_summary(label: &str, items: &[String]) {
     if !items.is_empty() {
         println!("{label:<11} {}", items.join(" "));
     }
+}
+
+fn parse_jobs(raw: &str) -> std::result::Result<usize, String> {
+    let n: usize = raw.parse().map_err(|_| {
+        format!("invalid job count {raw:?}: expected an integer between 1 and 1024")
+    })?;
+    if !(1..=1024).contains(&n) {
+        return Err(format!("job count must be between 1 and 1024, got {n}"));
+    }
+    Ok(n)
+}
+
+fn parse_build_jobs(raw: &str) -> std::result::Result<u32, String> {
+    parse_jobs(raw).map(|n| n as u32)
 }
