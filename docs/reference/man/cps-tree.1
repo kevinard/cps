@@ -173,6 +173,12 @@
 .B \&\-\-key <KEY>
 \&Catalog signing key [default: $CPS_TREE_KEY or .cache/keys/<publisher>.der]
 .TP
+.B \&\-j, \-\-jobs <JOBS>
+\&Maximum concurrent recipe builds [default: $CPS_TREE_JOBS or 1]
+.TP
+.B \&\-\-build\-jobs <JOBS>
+\&Parallel build jobs per recipe (CPS_BUILD_JOBS) [default: $CPS_TREE_BUILD_JOBS or auto]
+.TP
 .B \&\-\-keep\-going
 \&Continue building independent recipes after a failure
 .TP

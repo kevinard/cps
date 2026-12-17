@@ -1,10 +1,12 @@
 //! Declarative management of CPS recipe repositories driven by `repo.kdl`.
 //!
 //! Each recipe tree declares its publisher, optional worker environment,
-//! upstream caches, and forbidden path prefixes in `repo.kdl`. Every tree
-//! command uses a fixed `.cache/rolling/` and `.cache/tracks/<TRACK>/` layout,
-//! with standard CLI flags (`--cache`, `--key`, `--upstream`) and environment
-//! variables (`CPS_TREE_CACHE`, `CPS_TREE_KEY`, `CPS_TREE_UPSTREAM_<PUB>`).
+//! upstream caches, forbidden path prefixes, and exclusive heavy recipes in
+//! `repo.kdl`. Every tree command uses a fixed `.cache/rolling/` and
+//! `.cache/tracks/<TRACK>/` layout, with standard CLI flags (`--cache`,
+//! `--key`, `--upstream`, `-j`/`--jobs`, `--build-jobs`) and environment
+//! variables (`CPS_TREE_CACHE`, `CPS_TREE_KEY`, `CPS_TREE_UPSTREAM_<PUB>`,
+//! `CPS_TREE_JOBS`, `CPS_TREE_BUILD_JOBS`).
 
 pub(crate) mod build;
 pub(crate) mod bump;
@@ -355,6 +357,21 @@ pub(crate) fn ensure_repository(
 
 /// Acquire an exclusive `flock` on `lock_path` (blocking if `blocking`, else non-blocking).
 pub(crate) fn acquire_lock(lock_path: &Path, blocking: bool) -> Result<File> {
+    let op = if blocking {
+        FlockOperation::LockExclusive
+    } else {
+        FlockOperation::NonBlockingLockExclusive
+    };
+    acquire_flock(lock_path, op)
+}
+
+/// Acquire a shared (reader) `flock` on `lock_path`, blocking until any
+/// exclusive holder releases it.
+pub(crate) fn acquire_shared_lock(lock_path: &Path) -> Result<File> {
+    acquire_flock(lock_path, FlockOperation::LockShared)
+}
+
+fn acquire_flock(lock_path: &Path, op: FlockOperation) -> Result<File> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -364,11 +381,6 @@ pub(crate) fn acquire_lock(lock_path: &Path, blocking: bool) -> Result<File> {
         .truncate(false)
         .open(lock_path)
         .with_context(|| format!("opening lock {}", lock_path.display()))?;
-    let op = if blocking {
-        FlockOperation::LockExclusive
-    } else {
-        FlockOperation::NonBlockingLockExclusive
-    };
     flock(&file, op).with_context(|| format!("locking {}", lock_path.display()))?;
     Ok(file)
 }
@@ -396,7 +408,7 @@ pub(crate) fn published_packages(repo: &Path) -> Result<BTreeSet<(String, String
     Ok(rows)
 }
 
-/// Write `<state_dir>/published.tsv` from `<state_dir>/repo/manifests`.
+/// Write `<state_dir>/published.tsv` atomically from `<state_dir>/repo/manifests`.
 pub(crate) fn write_published_tsv(state_dir: &Path) -> Result<()> {
     let rows = published_packages(&state_dir.join("repo"))?;
     let mut out = String::new();
@@ -406,7 +418,20 @@ pub(crate) fn write_published_tsv(state_dir: &Path) -> Result<()> {
         out.push_str(&version);
         out.push('\n');
     }
-    fs::write(state_dir.join("published.tsv"), out)?;
+    write_file_atomic(&state_dir.join("published.tsv"), out.as_bytes())
+}
+
+/// Write `bytes` to `path` via a sibling temporary file and atomic rename.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("writing {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 //! scratch image verification (`cps tree update-pins | try | build | image`).
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
@@ -9,23 +10,24 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use kdl::KdlDocument;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    kdl_format::document,
+    kdl_format::{document, worker::read_worker_config},
     orchestrate::{RepinRequest, build_order, repin_recipes},
     repo::{PackageInput, PublishRequest, publish_packages},
     transport::https_client,
     tree::{
-        TreeContext, UNPINNED_DIGEST, acquire_lock,
+        TreeContext, UNPINNED_DIGEST, acquire_lock, acquire_shared_lock,
         bump::{check_newest_first, resolve_recipe_path},
         copy_dir_all, discover_recipe_files, ensure_keypair, ensure_repository, git_ref_exists,
         git_stdout, kdl_quote, parse_manifest_header, read_current_opt, sha256_file,
-        write_published_tsv,
+        write_file_atomic, write_published_tsv,
     },
 };
 
@@ -34,6 +36,8 @@ use crate::{
 pub(crate) struct TreeBuildOptions {
     pub(crate) keep_going: bool,
     pub(crate) check_reproducible: bool,
+    pub(crate) jobs: Option<usize>,
+    pub(crate) build_jobs: Option<u32>,
     pub(crate) targets: Vec<String>,
 }
 
@@ -182,7 +186,7 @@ pub(crate) fn try_build(ctx: &TreeContext, target: &str) -> Result<PathBuf> {
         .into_owned();
     let slug = rel_dir.replace('/', "-");
 
-    let publishers = active_toolchain_publishers(ctx)?;
+    let publishers = snapshot_toolchain_publishers(ctx)?;
     let work = ctx.try_dir.join(&slug);
     if work.exists() {
         fs::remove_dir_all(&work)?;
@@ -210,10 +214,10 @@ pub(crate) fn try_build(ctx: &TreeContext, target: &str) -> Result<PathBuf> {
     .with_context(|| format!("source fetch failed for {rel_dir}"))?;
 
     let (builder_key, _) = ensure_keypair(&ctx.keys_dir(), "builder")?;
-    let scratch = ctx.scratch_dir.join(format!("try-{slug}"));
+    let scratch = ScratchGuard::new(ctx.scratch_dir.join(format!("try-{slug}")));
     let bundle_out = work.join("bundle");
     run_cps_build(
-        &scratch,
+        scratch.path(),
         &tc_config,
         &worker_cfg,
         &source_cache,
@@ -240,6 +244,9 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
         rustix::process::getuid().as_raw() != 0,
         "cps build refuses to run as root; run this as an ordinary user"
     );
+
+    let max_concurrent = resolve_tree_jobs(opts.jobs)?;
+    let explicit_build_jobs = resolve_explicit_build_jobs(opts.build_jobs)?;
 
     let recipes_root = ctx.recipes_root();
     let discovered = discover_recipe_files(&recipes_root)?;
@@ -283,6 +290,7 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
     fs::create_dir_all(ctx.bundles_dir())?;
     fs::create_dir_all(ctx.logs_dir())?;
     fs::create_dir_all(ctx.work_dir())?;
+    fs::create_dir_all(&ctx.scratch_dir)?;
 
     let policy_path = repo.join("publish-policy.kdl");
     if ctx.track.is_none() {
@@ -298,7 +306,7 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
                 "schema-version 1 kind=\"publish-policy\"\npublisher {} archive-build-inputs=#true require-source-archives=#true {{\n    builder-key \"builder-public.der\"\n}}\n",
                 kdl_quote(&ctx.config.publisher)
             );
-            fs::write(&policy_path, policy)?;
+            write_file_atomic(&policy_path, policy.as_bytes())?;
         }
     }
 
@@ -309,8 +317,13 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
         .as_deref()
         .map(|t| format!(" track {t}"))
         .unwrap_or_default();
+    let jobs_label = if max_concurrent > 1 {
+        format!(" (jobs: {max_concurrent})")
+    } else {
+        String::new()
+    };
     eprintln!(
-        "==> building new and changed recipes for {}{track_label}",
+        "==> building new and changed recipes for {}{track_label}{jobs_label}",
         ctx.config.publisher
     );
 
@@ -321,79 +334,379 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
     copy_dir_all(&recipes_root, &work_recipes)?;
     write_published_tsv(&ctx.state_dir)?;
 
-    let ordered = plan_recipes(&work_recipes, &opts.targets)?;
-    ensure!(!ordered.is_empty(), "no recipes to build");
+    let plan = plan_recipes(&work_recipes, &opts.targets, &ctx.config.exclusive_recipes)?;
+    ensure!(!plan.is_empty(), "no recipes to build");
 
-    let worker_cfg = resolve_worker_config(ctx, &ctx.work_dir())?;
-    let mut report = TreeBuildReport::default();
+    let worker_budget =
+        resolve_worker_budget(ctx, &ctx.work_dir(), max_concurrent, explicit_build_jobs)?;
 
-    for recipe in ordered {
-        let rel = recipe
-            .strip_prefix(&work_recipes)
-            .unwrap_or(&recipe)
-            .to_path_buf();
-        let dir_str = rel
-            .parent()
-            .unwrap_or(Path::new(""))
-            .to_string_lossy()
-            .into_owned();
-        if recipe.extension().is_some_and(|e| e == "in") {
-            report.skipped.push(format!("{dir_str} (template)"));
-            continue;
-        }
-        let outcome = build_and_publish_one(
-            ctx,
-            &recipe,
-            &dir_str,
-            &newer_repos,
-            &worker_cfg,
-            &builder_key,
-            &builder_pub,
-            &pub_key,
-            &policy_path,
-            opts.check_reproducible,
-        );
-        match outcome {
-            Ok(BuildOneOutcome::UpToDate) => report.up_to_date.push(dir_str),
-            Ok(BuildOneOutcome::Published) => report.published.push(dir_str),
-            Err(err) => {
-                eprintln!("==> {dir_str} failed: {err:#}");
-                report.failed.push(dir_str);
-                if !opts.keep_going {
-                    break;
-                }
-            }
-        }
-    }
+    let mut report = run_dag_schedule(
+        &plan,
+        max_concurrent,
+        opts.keep_going,
+        |idx| check_recipe_ready(ctx, &plan[idx].recipe, &plan[idx].dir),
+        |idx, recipe_sha, slot| {
+            build_and_publish_one(
+                ctx,
+                &plan[idx].recipe,
+                &plan[idx].dir,
+                &recipe_sha,
+                &newer_repos,
+                &worker_budget,
+                slot,
+                &builder_key,
+                &builder_pub,
+                &pub_key,
+                &policy_path,
+                opts.check_reproducible,
+            )
+        },
+    );
 
     report.catalog = read_current_opt(&repo)?;
     Ok(report)
 }
 
-enum BuildOneOutcome {
-    UpToDate,
-    Published,
+#[derive(Clone, Debug)]
+struct PlannedRecipe {
+    recipe: PathBuf,
+    dir: String,
+    is_template: bool,
+    exclusive: bool,
+    deps: Vec<usize>,
+    dependents: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_and_publish_one(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildSlot {
+    Concurrent,
+    Exclusive,
+}
+
+enum ReadyCheck<T> {
+    UpToDate,
+    NeedsBuild(T),
+}
+
+struct BuildFailure {
+    error: anyhow::Error,
+    log_tail: Option<PathBuf>,
+}
+
+impl From<anyhow::Error> for BuildFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            log_tail: None,
+        }
+    }
+}
+
+/// Remove a recipe's per-build scratch directory when the build finishes.
+struct ScratchGuard(PathBuf);
+
+impl ScratchGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Effective worker configuration and per-slot CPU job budgeting for a tree build.
+struct WorkerBudget {
+    base_config: PathBuf,
+    environment: Option<String>,
+    concurrent_jobs: Option<u32>,
+    exclusive_jobs: Option<u32>,
+}
+
+impl WorkerBudget {
+    fn jobs_for(&self, slot: BuildSlot) -> Option<u32> {
+        match slot {
+            BuildSlot::Concurrent => self.concurrent_jobs,
+            BuildSlot::Exclusive => self.exclusive_jobs,
+        }
+    }
+}
+
+/// Schedule and execute planned recipes across their dependency DAG.
+fn run_dag_schedule<T, C, B>(
+    plan: &[PlannedRecipe],
+    max_concurrent: usize,
+    keep_going: bool,
+    mut on_ready_check: C,
+    build_worker: B,
+) -> TreeBuildReport
+where
+    T: Send,
+    C: FnMut(usize) -> Result<ReadyCheck<T>>,
+    B: Fn(usize, T, BuildSlot) -> std::result::Result<(), BuildFailure> + Sync,
+{
+    struct WorkerDone {
+        idx: usize,
+        result: std::result::Result<(), BuildFailure>,
+    }
+
+    struct PanicGuard {
+        idx: usize,
+        tx: Option<mpsc::Sender<WorkerDone>>,
+    }
+
+    impl PanicGuard {
+        fn finish(mut self, result: std::result::Result<(), BuildFailure>) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(WorkerDone {
+                    idx: self.idx,
+                    result,
+                });
+            }
+        }
+    }
+
+    impl Drop for PanicGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(WorkerDone {
+                    idx: self.idx,
+                    result: Err(BuildFailure::from(anyhow!("build worker thread panicked"))),
+                });
+            }
+        }
+    }
+
+    let n = plan.len();
+    let heights = compute_dag_heights(plan);
+    let priority = |idx: usize| -> (usize, usize, Reverse<usize>) {
+        if max_concurrent <= 1 {
+            (0, 0, Reverse(idx))
+        } else {
+            (heights[idx], plan[idx].dependents.len(), Reverse(idx))
+        }
+    };
+
+    let mut remaining_deps: Vec<usize> = plan.iter().map(|p| p.deps.len()).collect();
+    let mut skipped = vec![false; n];
+    let mut newly_ready: BTreeSet<usize> = (0..n).filter(|&i| remaining_deps[i] == 0).collect();
+    let mut ready_normal: BTreeMap<(usize, usize, Reverse<usize>), (usize, T)> = BTreeMap::new();
+    let mut ready_exclusive: BTreeMap<(usize, usize, Reverse<usize>), (usize, T)> = BTreeMap::new();
+    let mut report = TreeBuildReport::default();
+
+    let mut running = 0usize;
+    let mut running_exclusive = false;
+    let mut aborted = false;
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<WorkerDone>();
+
+        let spawn_one = |idx: usize, payload: T, slot: BuildSlot| {
+            let guard = PanicGuard {
+                idx,
+                tx: Some(tx.clone()),
+            };
+            let worker = &build_worker;
+            scope.spawn(move || {
+                let result = worker(idx, payload, slot);
+                guard.finish(result);
+            });
+        };
+
+        loop {
+            while !aborted {
+                let Some(idx) = newly_ready.pop_first() else {
+                    break;
+                };
+                if skipped[idx] {
+                    continue;
+                }
+                if plan[idx].is_template {
+                    skipped[idx] = true;
+                    report.skipped.push(format!("{} (template)", plan[idx].dir));
+                    unblock_dependents(idx, plan, &skipped, &mut remaining_deps, &mut newly_ready);
+                    continue;
+                }
+                match on_ready_check(idx) {
+                    Ok(ReadyCheck::UpToDate) => {
+                        report.up_to_date.push(plan[idx].dir.clone());
+                        unblock_dependents(
+                            idx,
+                            plan,
+                            &skipped,
+                            &mut remaining_deps,
+                            &mut newly_ready,
+                        );
+                    }
+                    Ok(ReadyCheck::NeedsBuild(payload)) => {
+                        let key = priority(idx);
+                        if plan[idx].exclusive {
+                            ready_exclusive.insert(key, (idx, payload));
+                        } else {
+                            ready_normal.insert(key, (idx, payload));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("==> {} failed: {err:#}", plan[idx].dir);
+                        report.failed.push(plan[idx].dir.clone());
+                        if keep_going {
+                            skip_dependents(plan, idx, &mut skipped, &mut report);
+                        } else {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !aborted && !running_exclusive {
+                if !ready_exclusive.is_empty() {
+                    if running == 0
+                        && let Some((_, (idx, payload))) = ready_exclusive.pop_last()
+                    {
+                        running = 1;
+                        running_exclusive = true;
+                        spawn_one(idx, payload, BuildSlot::Exclusive);
+                    }
+                } else {
+                    while running < max_concurrent {
+                        let lone_bottleneck = running == 0 && ready_normal.len() == 1;
+                        let Some((_, (idx, payload))) = ready_normal.pop_last() else {
+                            break;
+                        };
+                        let slot = if max_concurrent <= 1 || lone_bottleneck {
+                            BuildSlot::Exclusive
+                        } else {
+                            BuildSlot::Concurrent
+                        };
+                        running += 1;
+                        if lone_bottleneck {
+                            running_exclusive = true;
+                        }
+                        spawn_one(idx, payload, slot);
+                    }
+                }
+            }
+
+            if running == 0 {
+                break;
+            }
+
+            let done = rx.recv().expect("running worker must send completion");
+            running -= 1;
+            if running_exclusive {
+                running_exclusive = false;
+            }
+            match done.result {
+                Ok(()) => {
+                    report.published.push(plan[done.idx].dir.clone());
+                    unblock_dependents(
+                        done.idx,
+                        plan,
+                        &skipped,
+                        &mut remaining_deps,
+                        &mut newly_ready,
+                    );
+                }
+                Err(failure) => {
+                    if let Some(log) = &failure.log_tail {
+                        print_log_tail(log, 25);
+                    }
+                    eprintln!("==> {} failed: {:#}", plan[done.idx].dir, failure.error);
+                    report.failed.push(plan[done.idx].dir.clone());
+                    if keep_going {
+                        skip_dependents(plan, done.idx, &mut skipped, &mut report);
+                    } else {
+                        aborted = true;
+                    }
+                }
+            }
+        }
+    });
+
+    report
+}
+
+fn compute_dag_heights(plan: &[PlannedRecipe]) -> Vec<usize> {
+    fn visit(idx: usize, plan: &[PlannedRecipe], memo: &mut [Option<usize>]) -> usize {
+        if let Some(h) = memo[idx] {
+            return h;
+        }
+        let h = plan[idx]
+            .dependents
+            .iter()
+            .map(|&d| visit(d, plan, memo) + 1)
+            .max()
+            .unwrap_or(0);
+        memo[idx] = Some(h);
+        h
+    }
+    let mut memo = vec![None; plan.len()];
+    for i in 0..plan.len() {
+        visit(i, plan, &mut memo);
+    }
+    memo.into_iter().map(|h| h.unwrap_or(0)).collect()
+}
+
+fn unblock_dependents(
+    done_idx: usize,
+    plan: &[PlannedRecipe],
+    skipped: &[bool],
+    remaining_deps: &mut [usize],
+    newly_ready: &mut BTreeSet<usize>,
+) {
+    for &dep in &plan[done_idx].dependents {
+        if skipped[dep] {
+            continue;
+        }
+        remaining_deps[dep] -= 1;
+        if remaining_deps[dep] == 0 {
+            newly_ready.insert(dep);
+        }
+    }
+}
+
+fn skip_dependents(
+    plan: &[PlannedRecipe],
+    failed_idx: usize,
+    skipped: &mut [bool],
+    report: &mut TreeBuildReport,
+) {
+    let failed_dir = &plan[failed_idx].dir;
+    let mut stack: Vec<usize> = plan[failed_idx].dependents.clone();
+    let mut newly_skipped = BTreeSet::new();
+    while let Some(dep) = stack.pop() {
+        if !skipped[dep] {
+            skipped[dep] = true;
+            newly_skipped.insert(dep);
+            stack.extend_from_slice(&plan[dep].dependents);
+        }
+    }
+    for idx in newly_skipped {
+        if plan[idx].is_template {
+            report.skipped.push(format!("{} (template)", plan[idx].dir));
+        } else {
+            report
+                .skipped
+                .push(format!("{} (after failed {failed_dir})", plan[idx].dir));
+        }
+    }
+}
+
+fn check_recipe_ready(
     ctx: &TreeContext,
     recipe: &Path,
     dir_str: &str,
-    newer_repos: &[PathBuf],
-    worker_cfg: &Path,
-    builder_key: &Path,
-    builder_pub: &Path,
-    pub_key: &Path,
-    policy_path: &Path,
-    check_reproducible: bool,
-) -> Result<BuildOneOutcome> {
+) -> Result<ReadyCheck<String>> {
     let slug = dir_str.replace('/', "-");
-    let bundle = ctx.bundles_dir().join(&slug);
-    let next = ctx.bundles_dir().join(format!("{slug}.next"));
     let published_stamp = ctx.bundles_dir().join(format!("{slug}.published"));
     let recipe_stamp = ctx.bundles_dir().join(format!("{slug}.recipe"));
-    let log_path = ctx.logs_dir().join(format!("{slug}.log"));
 
     let pin_check = repin_recipes(
         &[recipe.to_path_buf()],
@@ -417,8 +730,74 @@ fn build_and_publish_one(
         && recipe_stamp.is_file()
         && fs::read_to_string(&recipe_stamp)?.trim() == recipe_sha
     {
-        return Ok(BuildOneOutcome::UpToDate);
+        return Ok(ReadyCheck::UpToDate);
     }
+    Ok(ReadyCheck::NeedsBuild(recipe_sha))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_and_publish_one(
+    ctx: &TreeContext,
+    recipe: &Path,
+    dir_str: &str,
+    recipe_sha: &str,
+    newer_repos: &[PathBuf],
+    worker_budget: &WorkerBudget,
+    slot: BuildSlot,
+    builder_key: &Path,
+    builder_pub: &Path,
+    pub_key: &Path,
+    policy_path: &Path,
+    check_reproducible: bool,
+) -> std::result::Result<(), BuildFailure> {
+    let slug = dir_str.replace('/', "-");
+    let log_path = ctx.logs_dir().join(format!("{slug}.log"));
+    let mut build_failed = false;
+    build_and_publish_inner(
+        ctx,
+        recipe,
+        dir_str,
+        &slug,
+        &log_path,
+        recipe_sha,
+        newer_repos,
+        worker_budget,
+        slot,
+        builder_key,
+        builder_pub,
+        pub_key,
+        policy_path,
+        check_reproducible,
+        &mut build_failed,
+    )
+    .map_err(|error| BuildFailure {
+        error,
+        log_tail: build_failed.then_some(log_path),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_and_publish_inner(
+    ctx: &TreeContext,
+    recipe: &Path,
+    dir_str: &str,
+    slug: &str,
+    log_path: &Path,
+    recipe_sha: &str,
+    newer_repos: &[PathBuf],
+    worker_budget: &WorkerBudget,
+    slot: BuildSlot,
+    builder_key: &Path,
+    builder_pub: &Path,
+    pub_key: &Path,
+    policy_path: &Path,
+    check_reproducible: bool,
+    build_failed: &mut bool,
+) -> Result<()> {
+    let bundle = ctx.bundles_dir().join(slug);
+    let next = ctx.bundles_dir().join(format!("{slug}.next"));
+    let published_stamp = ctx.bundles_dir().join(format!("{slug}.published"));
+    let recipe_stamp = ctx.bundles_dir().join(format!("{slug}.recipe"));
 
     if ctx.track.is_some() {
         let problems = check_newest_first(recipe, newer_repos)?;
@@ -429,18 +808,19 @@ fn build_and_publish_one(
         );
     }
 
-    let publishers = active_toolchain_publishers(ctx)?;
+    let publishers = snapshot_toolchain_publishers(ctx)?;
     pin_toolchain(recipe, &publishers)?;
 
-    let try_dir = ctx.try_dir.join(&slug);
+    let try_dir = ctx.try_dir.join(slug);
     let try_key_path = try_dir.join("bundle.key");
     let adopted = if !check_reproducible
         && try_key_path.is_file()
-        && fs::read_to_string(&try_key_path)?.trim() == compute_build_key(recipe, worker_cfg)?
+        && fs::read_to_string(&try_key_path)?.trim()
+            == compute_build_key(recipe, &worker_budget.base_config)?
     {
         eprintln!("==> adopting the cps tree try build of {dir_str}");
         if try_dir.join("build.log").is_file() {
-            fs::copy(try_dir.join("build.log"), &log_path)?;
+            fs::copy(try_dir.join("build.log"), log_path)?;
         }
         if next.exists() {
             fs::remove_dir_all(&next)?;
@@ -454,15 +834,17 @@ fn build_and_publish_one(
 
     if !adopted {
         eprintln!("==> building {dir_str} (log: {})", log_path.display());
-        let staging = tempfile::tempdir_in(ctx.work_dir())?;
+        let build_work = tempfile::tempdir_in(ctx.work_dir())?;
+        let staging = build_work.path().join("sources");
+        fs::create_dir_all(&staging)?;
         let orig_dir = ctx.recipes_root().join(dir_str);
-        stage_sources(ctx, &orig_dir, recipe, staging.path())?;
+        stage_sources(ctx, &orig_dir, recipe, &staging)?;
 
         crate::build::sources::cache_sources(
             recipe,
             &ctx.source_cache_dir(),
             crate::build::sources::SourceInput::Fetch {
-                local: Some(staging.path()),
+                local: Some(&staging),
             },
         )
         .with_context(|| format!("source fetch failed for {dir_str}"))?;
@@ -470,34 +852,30 @@ fn build_and_publish_one(
         if next.exists() {
             fs::remove_dir_all(&next)?;
         }
-        let tc_name = format!(
-            "toolchain-{}.kdl",
-            &hex::encode(Sha256::digest(
-                publishers
-                    .iter()
-                    .map(|p| format!("{}={}", p.publisher, p.catalog))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .as_bytes()
-            ))[..16]
-        );
-        let tc_config = write_toolchain_config(&ctx.work_dir().join(tc_name), &publishers)?;
-        let scratch = ctx.scratch_dir.join("build");
+        let tc_config =
+            write_toolchain_config(&build_work.path().join("toolchain.kdl"), &publishers)?;
+        let effective_worker_cfg = match worker_budget.jobs_for(slot) {
+            Some(jobs) => write_worker_config(
+                &build_work.path().join("worker.kdl"),
+                worker_budget.environment.as_deref(),
+                Some(jobs),
+            )?,
+            None => worker_budget.base_config.clone(),
+        };
+        let scratch = ScratchGuard::new(ctx.scratch_dir.join(format!("build-{slug}")));
         run_cps_build(
-            &scratch,
+            scratch.path(),
             &tc_config,
-            worker_cfg,
+            &effective_worker_cfg,
             &ctx.source_cache_dir(),
             builder_key,
             &next,
             recipe,
-            &log_path,
+            log_path,
             check_reproducible,
         )
-        .with_context(|| {
-            print_log_tail(&log_path, 25);
-            format!("build failed for {dir_str}; see {}", log_path.display())
-        })?;
+        .inspect_err(|_| *build_failed = true)
+        .with_context(|| format!("build failed for {dir_str}; see {}", log_path.display()))?;
     }
 
     let manifests_dir = next.join("manifests");
@@ -565,7 +943,7 @@ fn build_and_publish_one(
     fs::write(&published_stamp, format!("{built_recipe_sha}\n"))?;
     fs::write(&recipe_stamp, format!("{recipe_sha}\n"))?;
     write_published_tsv(&ctx.state_dir)?;
-    Ok(BuildOneOutcome::Published)
+    Ok(())
 }
 
 /// Install published packages into a fresh scratch image under `unshare` and
@@ -690,6 +1068,13 @@ struct ActivePublisher {
     catalog: String,
 }
 
+/// Snapshot active upstream and self catalogs while holding a shared lock on
+/// `publish.lock`, so concurrent publications cannot race with catalog discovery.
+fn snapshot_toolchain_publishers(ctx: &TreeContext) -> Result<Vec<ActivePublisher>> {
+    let _lock = acquire_shared_lock(&ctx.publish_lock_path())?;
+    active_toolchain_publishers(ctx)
+}
+
 fn active_toolchain_publishers(ctx: &TreeContext) -> Result<Vec<ActivePublisher>> {
     let mut out = Vec::new();
     for up in &ctx.upstreams {
@@ -783,7 +1168,7 @@ fn write_toolchain_config(dest: &Path, publishers: &[ActivePublisher]) -> Result
             kdl_quote(&p.trust_root.to_string_lossy())
         ));
     }
-    fs::write(dest, cfg)?;
+    write_file_atomic(dest, cfg.as_bytes())?;
     Ok(dest.to_path_buf())
 }
 
@@ -791,15 +1176,114 @@ fn resolve_worker_config(ctx: &TreeContext, work_dir: &Path) -> Result<PathBuf> 
     if let Some(env_cfg) = env::var_os("CPS_WORKER_CONFIG").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(env_cfg));
     }
-    let path = work_dir.join("worker.kdl");
-    let mut body = String::from("schema-version 1 kind=\"build-worker\"\nworker {\n");
-    if let Some(env_pkg) = &ctx.config.worker_environment {
+    write_worker_config(
+        &work_dir.join("worker.kdl"),
+        ctx.config.worker_environment.as_deref(),
+        None,
+    )
+}
+
+fn write_worker_config(
+    dest: &Path,
+    environment: Option<&str>,
+    jobs: Option<u32>,
+) -> Result<PathBuf> {
+    let mut body = String::from("schema-version 1 kind=\"build-worker\"\nworker");
+    if let Some(jobs) = jobs {
+        body.push_str(&format!(" jobs={jobs}"));
+    }
+    body.push_str(" {\n");
+    if let Some(env_pkg) = environment {
         body.push_str(&format!("    environment {}\n", kdl_quote(env_pkg)));
     }
     body.push_str("}\n");
-    fs::create_dir_all(work_dir)?;
-    fs::write(&path, body)?;
-    Ok(path)
+    write_file_atomic(dest, body.as_bytes())?;
+    Ok(dest.to_path_buf())
+}
+
+fn resolve_tree_jobs(cli: Option<usize>) -> Result<usize> {
+    let n = match cli {
+        Some(n) => n,
+        None => match env::var("CPS_TREE_JOBS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                raw.trim().parse::<usize>().with_context(|| {
+                    format!("invalid CPS_TREE_JOBS {raw:?}: expected an integer between 1 and 1024")
+                })?
+            }
+            _ => 1,
+        },
+    };
+    ensure!(
+        (1..=1024).contains(&n),
+        "concurrent recipe jobs must be between 1 and 1024, got {n}"
+    );
+    Ok(n)
+}
+
+fn resolve_explicit_build_jobs(cli: Option<u32>) -> Result<Option<u32>> {
+    let jobs = match cli {
+        Some(n) => Some(n),
+        None => match env::var("CPS_TREE_BUILD_JOBS") {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u32>().with_context(|| {
+                format!(
+                    "invalid CPS_TREE_BUILD_JOBS {raw:?}: expected an integer between 1 and 1024"
+                )
+            })?),
+            _ => None,
+        },
+    };
+    if let Some(n) = jobs {
+        ensure!(
+            (1..=1024).contains(&n),
+            "build jobs must be between 1 and 1024, got {n}"
+        );
+    }
+    Ok(jobs)
+}
+
+fn available_cpus() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
+    u32::try_from(cpus.clamp(1, 1024)).unwrap_or(1)
+}
+
+/// Compute `(concurrent_jobs, exclusive_jobs)` overrides for per-build worker
+/// configs. `None` means reuse the base worker configuration unchanged.
+fn compute_slot_jobs(
+    total_cpus: u32,
+    worker_jobs: Option<u32>,
+    max_concurrent: usize,
+    explicit_build_jobs: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    let total_budget = worker_jobs.unwrap_or(total_cpus).clamp(1, 1024);
+    let exclusive_jobs = explicit_build_jobs;
+    let concurrent_jobs = match explicit_build_jobs {
+        Some(j) => Some(j),
+        None if max_concurrent <= 1 => None,
+        None => Some((total_budget as usize / max_concurrent).max(1) as u32),
+    };
+    (concurrent_jobs, exclusive_jobs)
+}
+
+fn resolve_worker_budget(
+    ctx: &TreeContext,
+    work_dir: &Path,
+    max_concurrent: usize,
+    explicit_build_jobs: Option<u32>,
+) -> Result<WorkerBudget> {
+    let base_config = resolve_worker_config(ctx, work_dir)?;
+    let parsed = read_worker_config(&base_config)?;
+    let (concurrent_jobs, exclusive_jobs) = compute_slot_jobs(
+        available_cpus(),
+        parsed.jobs,
+        max_concurrent,
+        explicit_build_jobs,
+    );
+    Ok(WorkerBudget {
+        base_config,
+        environment: parsed.environment,
+        concurrent_jobs,
+        exclusive_jobs,
+    })
 }
 
 fn stage_sources(ctx: &TreeContext, orig_dir: &Path, recipe: &Path, staging: &Path) -> Result<()> {
@@ -960,19 +1444,20 @@ fn approve_in_policy(policy_path: &Path, name: &str, version: &str, sha: &str) -
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    fs::write(policy_path, out)?;
+    write_file_atomic(policy_path, out.as_bytes())?;
     Ok(())
 }
 
-fn plan_recipes(work_recipes: &Path, targets: &[String]) -> Result<Vec<PathBuf>> {
+fn plan_recipes(
+    work_recipes: &Path,
+    targets: &[String],
+    exclusive_recipes: &BTreeSet<String>,
+) -> Result<Vec<PlannedRecipe>> {
     let order = build_order(&[work_recipes.to_path_buf()])?;
-    if targets.is_empty() {
-        return Ok(order.recipes.into_iter().map(|q| q.recipe).collect());
-    }
     let canonical_work = work_recipes.canonicalize()?;
-    let rel_dir = |p: &Path| -> String {
-        p.canonicalize()
-            .unwrap_or_else(|_| p.to_path_buf())
+    let canon = |p: &Path| -> PathBuf { p.canonicalize().unwrap_or_else(|_| p.to_path_buf()) };
+    let rel_dir = |canonical_recipe: &Path| -> String {
+        canonical_recipe
             .parent()
             .unwrap_or(Path::new(""))
             .strip_prefix(&canonical_work)
@@ -981,35 +1466,89 @@ fn plan_recipes(work_recipes: &Path, targets: &[String]) -> Result<Vec<PathBuf>>
             .into_owned()
     };
 
-    let mut after_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for q in &order.recipes {
-        let key = rel_dir(&q.recipe);
-        let deps = q.after.iter().map(|(dep, _)| rel_dir(dep)).collect();
-        after_map.insert(key, deps);
-    }
-
-    let mut wanted = BTreeSet::new();
-    let mut pending: Vec<String> = targets
+    let all_canon: Vec<PathBuf> = order.recipes.iter().map(|q| canon(&q.recipe)).collect();
+    let all_dirs: Vec<String> = all_canon.iter().map(|p| rel_dir(p)).collect();
+    let all_path_to_idx: BTreeMap<PathBuf, usize> = all_canon
         .iter()
-        .map(|t| t.trim_end_matches('/').to_owned())
+        .enumerate()
+        .map(|(i, p)| (p.clone(), i))
         .collect();
-    for t in &pending {
-        ensure!(after_map.contains_key(t), "no recipe {t}");
-    }
-    while let Some(cur) = pending.pop() {
-        if !wanted.insert(cur.clone()) {
+
+    let wanted: Vec<bool> = if targets.is_empty() {
+        vec![true; order.recipes.len()]
+    } else {
+        let mut dir_to_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, dir) in all_dirs.iter().enumerate() {
+            dir_to_indices.entry(dir.as_str()).or_default().push(i);
+        }
+        let mut pending = Vec::new();
+        for target in targets {
+            let trimmed = target.trim_end_matches('/');
+            let indices = dir_to_indices
+                .get(trimmed)
+                .with_context(|| format!("no recipe {trimmed}"))?;
+            pending.extend_from_slice(indices);
+        }
+        let mut mask = vec![false; order.recipes.len()];
+        while let Some(cur) = pending.pop() {
+            if mask[cur] {
+                continue;
+            }
+            mask[cur] = true;
+            for (dep, _) in &order.recipes[cur].after {
+                if let Some(&dep_idx) = all_path_to_idx.get(&canon(dep)) {
+                    pending.push(dep_idx);
+                }
+            }
+        }
+        mask
+    };
+
+    let mut old_to_new: Vec<Option<usize>> = vec![None; order.recipes.len()];
+    let mut planned = Vec::new();
+    for (old_idx, q) in order.recipes.iter().enumerate() {
+        if !wanted[old_idx] {
             continue;
         }
-        if let Some(deps) = after_map.get(&cur) {
-            pending.extend(deps.iter().cloned());
+        let new_idx = planned.len();
+        old_to_new[old_idx] = Some(new_idx);
+        let dir = all_dirs[old_idx].clone();
+        let is_template = q.recipe.extension().is_some_and(|e| e == "in");
+        let exclusive = exclusive_recipes.contains(&dir);
+        planned.push(PlannedRecipe {
+            recipe: q.recipe.clone(),
+            dir,
+            is_template,
+            exclusive,
+            deps: Vec::new(),
+            dependents: Vec::new(),
+        });
+    }
+
+    for (old_idx, q) in order.recipes.iter().enumerate() {
+        let Some(new_idx) = old_to_new[old_idx] else {
+            continue;
+        };
+        let mut deps = BTreeSet::new();
+        for (dep, _) in &q.after {
+            if let Some(&dep_old) = all_path_to_idx.get(&canon(dep))
+                && let Some(dep_new) = old_to_new[dep_old]
+                && dep_new != new_idx
+            {
+                deps.insert(dep_new);
+            }
+        }
+        planned[new_idx].deps = deps.into_iter().collect();
+    }
+
+    for idx in 0..planned.len() {
+        let deps = planned[idx].deps.clone();
+        for dep in deps {
+            planned[dep].dependents.push(idx);
         }
     }
-    Ok(order
-        .recipes
-        .into_iter()
-        .filter(|q| wanted.contains(&rel_dir(&q.recipe)))
-        .map(|q| q.recipe)
-        .collect())
+
+    Ok(planned)
 }
 
 fn collect_newer_track_repos(ctx: &TreeContext) -> Result<Vec<PathBuf>> {
@@ -1061,8 +1600,537 @@ fn print_log_tail(path: &Path, lines: usize) {
     if let Ok(text) = fs::read_to_string(path) {
         let all: Vec<&str> = text.lines().collect();
         let start = all.len().saturating_sub(lines);
+        let mut stderr = std::io::stderr().lock();
         for line in &all[start..] {
-            eprintln!("{line}");
+            let _ = writeln!(stderr, "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::tree::TreeOverrides;
+
+    fn make_plan(spec: &[(&str, bool, bool, &[usize])]) -> Vec<PlannedRecipe> {
+        let mut plan: Vec<PlannedRecipe> = spec
+            .iter()
+            .map(|&(dir, is_template, exclusive, deps)| PlannedRecipe {
+                recipe: PathBuf::from(format!("{dir}/build.kdl")),
+                dir: dir.to_owned(),
+                is_template,
+                exclusive,
+                deps: deps.to_vec(),
+                dependents: Vec::new(),
+            })
+            .collect();
+        for i in 0..plan.len() {
+            let deps = plan[i].deps.clone();
+            for dep in deps {
+                plan[dep].dependents.push(i);
+            }
+        }
+        plan
+    }
+
+    #[test]
+    fn dag_runs_independent_branches_concurrently_and_respects_deps() {
+        // 0:a, 1:b -> 2:c -> 4:e; 0:a -> 3:d
+        let plan = make_plan(&[
+            ("apps/a", false, false, &[]),
+            ("apps/b", false, false, &[]),
+            ("apps/c", false, false, &[0, 1]),
+            ("apps/d", false, false, &[0]),
+            ("apps/e", false, false, &[2]),
+        ]);
+
+        let pair = (Mutex::new(0usize), Condvar::new());
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let completed = Mutex::new(BTreeSet::new());
+
+        let report = run_dag_schedule(
+            &plan,
+            2,
+            false,
+            |_| Ok(ReadyCheck::NeedsBuild(())),
+            |idx, (), _slot| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+
+                // Every dependency must already have completed before idx starts.
+                {
+                    let done = completed.lock().unwrap();
+                    for &dep in &plan[idx].deps {
+                        assert!(
+                            done.contains(&dep),
+                            "recipe {} started before dependency {}",
+                            plan[idx].dir,
+                            plan[dep].dir
+                        );
+                    }
+                }
+
+                // Prove a and b actually overlap concurrently.
+                if idx == 0 || idx == 1 {
+                    let (lock, cv) = &pair;
+                    let mut arrived = lock.lock().unwrap();
+                    *arrived += 1;
+                    cv.notify_all();
+                    let (guard, timeout) = cv
+                        .wait_timeout_while(arrived, Duration::from_secs(5), |count| *count < 2)
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out() && *guard >= 2,
+                        "independent recipes a and b did not run concurrently"
+                    );
+                }
+
+                completed.lock().unwrap().insert(idx);
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert!(report.failed.is_empty());
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.published.len(), 5);
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dag_exclusive_recipe_drains_and_runs_alone() {
+        // 0:a, 1:b, 2:heavy (exclusive, after a), 3:c (after a), 4:d (after heavy)
+        let plan = make_plan(&[
+            ("lib/a", false, false, &[]),
+            ("lib/b", false, false, &[]),
+            ("lib/heavy", false, true, &[0]),
+            ("lib/c", false, false, &[0]),
+            ("lib/d", false, false, &[2]),
+        ]);
+
+        let active = AtomicUsize::new(0);
+        let heavy_running = AtomicUsize::new(0);
+        let heavy_slot = Mutex::new(None);
+        let b_gate = (Mutex::new(false), Condvar::new());
+
+        let report = run_dag_schedule(
+            &plan,
+            3,
+            false,
+            |_| Ok(ReadyCheck::NeedsBuild(())),
+            |idx, (), slot| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                if idx == 2 {
+                    assert_eq!(now, 1, "exclusive recipe overlapped with another build");
+                    heavy_running.fetch_add(1, Ordering::SeqCst);
+                    *heavy_slot.lock().unwrap() = Some(slot);
+                    std::thread::sleep(Duration::from_millis(20));
+                    assert_eq!(
+                        active.load(Ordering::SeqCst),
+                        1,
+                        "another recipe started while exclusive recipe was running"
+                    );
+                    heavy_running.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    assert_eq!(
+                        heavy_running.load(Ordering::SeqCst),
+                        0,
+                        "normal recipe {} ran while exclusive recipe was active",
+                        plan[idx].dir
+                    );
+                    if idx == 0 {
+                        // Let a finish quickly so heavy becomes ready while b is still running.
+                        let (lock, cv) = &b_gate;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    } else if idx == 1 {
+                        // Wait until a finishes so b tests the drain path before heavy starts.
+                        let (lock, cv) = &b_gate;
+                        let guard = lock.lock().unwrap();
+                        let _ = cv
+                            .wait_timeout_while(guard, Duration::from_secs(5), |ready| !*ready)
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+
+        assert!(report.failed.is_empty());
+        assert_eq!(report.published.len(), 5);
+        assert_eq!(*heavy_slot.lock().unwrap(), Some(BuildSlot::Exclusive));
+    }
+
+    #[test]
+    fn dag_up_to_date_and_templates_unblock_dependents_without_building() {
+        let plan = make_plan(&[
+            ("apps/tmpl", true, false, &[]),
+            ("lib/heavy", false, true, &[]),
+            ("apps/child", false, false, &[0, 1]),
+        ]);
+
+        let built = Mutex::new(Vec::new());
+        let report = run_dag_schedule(
+            &plan,
+            4,
+            false,
+            |idx| {
+                if idx == 1 {
+                    Ok(ReadyCheck::UpToDate)
+                } else {
+                    Ok(ReadyCheck::NeedsBuild(()))
+                }
+            },
+            |idx, (), slot| {
+                built.lock().unwrap().push((idx, slot));
+                Ok(())
+            },
+        );
+
+        assert_eq!(report.skipped, vec!["apps/tmpl (template)"]);
+        assert_eq!(report.up_to_date, vec!["lib/heavy"]);
+        assert_eq!(report.published, vec!["apps/child"]);
+        assert!(report.failed.is_empty());
+        // Lone bottleneck child gets the full exclusive CPU budget.
+        assert_eq!(*built.lock().unwrap(), vec![(2, BuildSlot::Exclusive)]);
+    }
+
+    #[test]
+    fn dag_keep_going_skips_transitive_dependents_and_finishes_unrelated() {
+        // 0:fail_root -> 1:mid1 -> 3:diamond; 0:fail_root -> 2:mid2 -> 3:diamond
+        // 4:ok_root -> 5:ok_child
+        let plan = make_plan(&[
+            ("lib/fail-root", false, false, &[]),
+            ("lib/mid1", false, false, &[0]),
+            ("lib/mid2", false, false, &[0]),
+            ("apps/diamond", false, false, &[1, 2]),
+            ("lib/ok-root", false, false, &[]),
+            ("apps/ok-child", false, false, &[4]),
+        ]);
+
+        let ran = Mutex::new(BTreeSet::new());
+        let report = run_dag_schedule(
+            &plan,
+            2,
+            true,
+            |_| Ok(ReadyCheck::NeedsBuild(())),
+            |idx, (), _| {
+                ran.lock().unwrap().insert(idx);
+                if idx == 0 {
+                    Err(BuildFailure::from(anyhow!("boom")))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(report.failed, vec!["lib/fail-root"]);
+        assert_eq!(
+            report.skipped,
+            vec![
+                "lib/mid1 (after failed lib/fail-root)",
+                "lib/mid2 (after failed lib/fail-root)",
+                "apps/diamond (after failed lib/fail-root)",
+            ]
+        );
+        let published: BTreeSet<&str> = report.published.iter().map(String::as_str).collect();
+        assert_eq!(published, BTreeSet::from(["lib/ok-root", "apps/ok-child"]));
+        assert_eq!(*ran.lock().unwrap(), BTreeSet::from([0, 4, 5]));
+    }
+
+    #[test]
+    fn dag_fail_fast_stops_dispatch_and_drains_inflight() {
+        // 0:fail_fast, 1:inflight -> 2:after_inflight, 3:queued_later
+        let plan = make_plan(&[
+            ("apps/fail-fast", false, false, &[]),
+            ("apps/inflight", false, false, &[]),
+            ("apps/after-inflight", false, false, &[1]),
+            ("apps/queued-later", false, false, &[]),
+        ]);
+
+        let started = (Mutex::new(0usize), Condvar::new());
+        let ran = Mutex::new(BTreeSet::new());
+
+        let report = run_dag_schedule(
+            &plan,
+            2,
+            false,
+            |_| Ok(ReadyCheck::NeedsBuild(())),
+            |idx, (), _| {
+                ran.lock().unwrap().insert(idx);
+                if idx == 0 || idx == 1 {
+                    let (lock, cv) = &started;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    let _ = cv
+                        .wait_timeout_while(count, Duration::from_secs(5), |c| *c < 2)
+                        .unwrap();
+                }
+                if idx == 0 {
+                    Err(BuildFailure::from(anyhow!("fast failure")))
+                } else {
+                    std::thread::sleep(Duration::from_millis(25));
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(report.failed, vec!["apps/fail-fast"]);
+        assert_eq!(report.published, vec!["apps/inflight"]);
+        assert!(report.skipped.is_empty());
+        assert_eq!(*ran.lock().unwrap(), BTreeSet::from([0, 1]));
+    }
+
+    #[test]
+    fn slot_job_budgeting_splits_concurrent_and_preserves_exclusive() {
+        assert_eq!(compute_slot_jobs(16, None, 1, None), (None, None));
+        assert_eq!(compute_slot_jobs(16, None, 4, None), (Some(4), None));
+        assert_eq!(compute_slot_jobs(16, Some(8), 4, None), (Some(2), None));
+        assert_eq!(compute_slot_jobs(2, None, 4, None), (Some(1), None));
+        assert_eq!(compute_slot_jobs(16, None, 4, Some(3)), (Some(3), Some(3)));
+        assert_eq!(compute_slot_jobs(16, None, 1, Some(6)), (Some(6), Some(6)));
+    }
+
+    fn write_test_recipe(
+        recipes_root: &Path,
+        rel_dir: &str,
+        pkg_name: &str,
+        toolchain_pkg: Option<&str>,
+        require_pkg: Option<&str>,
+    ) -> Result<()> {
+        let dir = recipes_root.join(rel_dir);
+        fs::create_dir_all(&dir)?;
+        let req_line = require_pkg
+            .map(|r| format!("    require \"{r}\"\n"))
+            .unwrap_or_default();
+        let manifest = format!(
+            "schema-version 1 kind=\"package-manifest\"\n\
+             package \"{pkg_name}\" publisher=\"demo\" version=\"1.0.0-1\" summary=\"test\" license=\"MIT\" homepage=\"https://example.org\" {{\n\
+             {req_line}    file \"usr/bin/tool\"\n\
+             }}\n"
+        );
+        let manifest_path = dir.join("package.kdl");
+        fs::write(&manifest_path, &manifest)?;
+        let manifest_sha = sha256_file(&manifest_path)?;
+        let tc_line = toolchain_pkg
+            .map(|t| format!("        package \"{t}\"\n"))
+            .unwrap_or_else(|| "        package \"build/base\"\n".to_owned());
+        let recipe = format!(
+            "schema-version 1 kind=\"build-recipe\"\n\
+             build architecture=\"x86_64\" epoch=1 {{\n\
+                 version \"1.0.0-1\" upstream-version=\"1.0.0\"\n\
+                 toolchain solver=\"sat-v2\" {{\n\
+                     publisher \"demo\" catalog-sha256=\"{UNPINNED_DIGEST}\" key-sha256=\"{UNPINNED_DIGEST}\"\n\
+             {tc_line}    }}\n\
+                 manifest \"package.kdl\" sha256=\"{manifest_sha}\"\n\
+                 script \"\"\"\n\
+                 true\n\
+                 \"\"\"\n\
+             }}\n"
+        );
+        fs::write(dir.join("build.kdl"), recipe)?;
+        Ok(())
+    }
+
+    #[test]
+    fn plan_recipes_keeps_dag_edges_targets_and_exclusive_flags() -> Result<()> {
+        let dir = TempDir::new()?;
+        let recipes = dir.path().join("recipes");
+        write_test_recipe(&recipes, "lib/base", "lib/base", None, None)?;
+        write_test_recipe(&recipes, "lib/mid", "lib/mid", Some("lib/base"), None)?;
+        write_test_recipe(&recipes, "apps/leaf", "apps/leaf", None, Some("lib/mid"))?;
+        write_test_recipe(&recipes, "apps/unrelated", "apps/unrelated", None, None)?;
+
+        let exclusive = BTreeSet::from(["lib/mid".to_owned()]);
+        let full = plan_recipes(&recipes, &[], &exclusive)?;
+        assert_eq!(full.len(), 4);
+        let idx_of = |name: &str| full.iter().position(|r| r.dir == name).unwrap();
+        let base = idx_of("lib/base");
+        let mid = idx_of("lib/mid");
+        let leaf = idx_of("apps/leaf");
+        let unrelated = idx_of("apps/unrelated");
+        assert!(full[mid].exclusive);
+        assert!(!full[base].exclusive);
+        assert_eq!(full[base].deps, Vec::<usize>::new());
+        assert_eq!(full[mid].deps, vec![base]);
+        assert_eq!(full[leaf].deps, vec![mid]);
+        assert_eq!(full[unrelated].deps, Vec::<usize>::new());
+        assert_eq!(full[base].dependents, vec![mid]);
+        assert_eq!(full[mid].dependents, vec![leaf]);
+
+        let subset = plan_recipes(&recipes, &["apps/leaf".to_owned()], &exclusive)?;
+        let dirs: Vec<&str> = subset.iter().map(|r| r.dir.as_str()).collect();
+        assert_eq!(dirs, vec!["lib/base", "lib/mid", "apps/leaf"]);
+        assert_eq!(subset[1].deps, vec![0]);
+        assert_eq!(subset[2].deps, vec![1]);
+        assert!(subset[1].exclusive);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_cache_sources_handles_shared_objects() -> Result<()> {
+        let dir = TempDir::new()?;
+        let staging = dir.path().join("staging");
+        let cache = dir.path().join("sources");
+        fs::create_dir_all(&staging)?;
+
+        let payload = b"shared source archive content for concurrent cache test\n";
+        let src_path = staging.join("shared.tar");
+        fs::write(&src_path, payload)?;
+        let src_sha = sha256_file(&src_path)?;
+
+        let recipe_dir = dir.path().join("recipe");
+        fs::create_dir_all(&recipe_dir)?;
+        let manifest_path = recipe_dir.join("package.kdl");
+        fs::write(
+            &manifest_path,
+            "schema-version 1 kind=\"package-manifest\"\n\
+             package \"apps/shared\" publisher=\"demo\" version=\"1.0.0-1\" summary=\"test\" license=\"MIT\" homepage=\"https://example.org\" {\n\
+                 file \"usr/bin/shared\"\n\
+             }\n",
+        )?;
+        let manifest_sha = sha256_file(&manifest_path)?;
+        let recipe_path = recipe_dir.join("build.kdl");
+        fs::write(
+            &recipe_path,
+            format!(
+                "schema-version 1 kind=\"build-recipe\"\n\
+                 build architecture=\"x86_64\" epoch=1 {{\n\
+                     version \"1.0.0-1\" upstream-version=\"1.0.0\"\n\
+                     toolchain solver=\"sat-v2\" {{\n\
+                         publisher \"demo\" catalog-sha256=\"{UNPINNED_DIGEST}\" key-sha256=\"{UNPINNED_DIGEST}\"\n\
+                         package \"build/base\"\n\
+                     }}\n\
+                     manifest \"package.kdl\" sha256=\"{manifest_sha}\"\n\
+                     source \"shared.tar\" size={} sha256=\"{src_sha}\"\n\
+                     script \"\"\"\n\
+                     true\n\
+                     \"\"\"\n\
+                 }}\n",
+                payload.len()
+            ),
+        )?;
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let recipe = &recipe_path;
+                let cache = &cache;
+                let staging = &staging;
+                handles.push(scope.spawn(move || {
+                    crate::build::sources::cache_sources(
+                        recipe,
+                        cache,
+                        crate::build::sources::SourceInput::Fetch {
+                            local: Some(staging),
+                        },
+                    )
+                }));
+            }
+            for handle in handles {
+                assert_eq!(handle.join().unwrap()?, 1);
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        let cached = cache.join("sha256").join(&src_sha);
+        assert_eq!(fs::read(&cached)?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_toolchain_snapshot_and_publish_lock_stay_consistent() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        fs::write(
+            root.join("repo.kdl"),
+            "schema-version 1 kind=\"recipe-tree\"\ntree publisher=\"demo\" {\n}\n",
+        )?;
+        let ctx = TreeContext::load(Some(&root.join("repo.kdl")), &TreeOverrides::default())?;
+        let (pub_key, _) = ensure_keypair(&ctx.keys_dir(), "demo")?;
+        let repo = ctx.repo_dir();
+        ensure_repository(&repo, "demo", &pub_key, &ctx.publisher_trust_root())?;
+        let initial_cat = "a".repeat(64);
+        write_file_atomic(&repo.join("current"), format!("{initial_cat}\n").as_bytes())?;
+        let policy = repo.join("publish-policy.kdl");
+        write_file_atomic(
+            &policy,
+            b"schema-version 1 kind=\"publish-policy\"\npublisher \"demo\" {\n}\n",
+        )?;
+
+        std::thread::scope(|scope| {
+            let mut writers = Vec::new();
+            for i in 0..4usize {
+                let ctx = &ctx;
+                let policy = &policy;
+                writers.push(scope.spawn(move || -> Result<()> {
+                    for step in 0..5usize {
+                        let _lock = acquire_lock(&ctx.publish_lock_path(), true)?;
+                        let digest = format!("{:064x}", i * 100 + step + 1);
+                        write_file_atomic(
+                            &ctx.repo_dir().join("current"),
+                            format!("{digest}\n").as_bytes(),
+                        )?;
+                        approve_in_policy(
+                            policy,
+                            &format!("apps/p-{i}-{step}"),
+                            "1.0.0-1",
+                            &digest,
+                        )?;
+                        write_published_tsv(&ctx.state_dir)?;
+                    }
+                    Ok(())
+                }));
+            }
+
+            let mut readers = Vec::new();
+            for _ in 0..4usize {
+                let ctx = &ctx;
+                readers.push(scope.spawn(move || -> Result<()> {
+                    for _ in 0..10 {
+                        let pubs = snapshot_toolchain_publishers(ctx)?;
+                        assert_eq!(pubs.len(), 1);
+                        assert_eq!(pubs[0].catalog.len(), 64);
+                        let tmp = tempfile::tempdir_in(ctx.work_dir().parent().unwrap())?;
+                        let tc = write_toolchain_config(&tmp.path().join("toolchain.kdl"), &pubs)?;
+                        assert!(fs::read_to_string(&tc)?.contains("publisher \"demo\""));
+                    }
+                    Ok(())
+                }));
+            }
+
+            for h in writers {
+                h.join().unwrap()?;
+            }
+            for h in readers {
+                h.join().unwrap()?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        let policy_text = fs::read_to_string(&policy)?;
+        for i in 0..4usize {
+            for step in 0..5usize {
+                assert!(
+                    policy_text.contains(&format!("approve \"apps/p-{i}-{step}\"")),
+                    "missing approval for apps/p-{i}-{step}"
+                );
+            }
+        }
+        Ok(())
     }
 }
