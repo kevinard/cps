@@ -38,8 +38,8 @@ pub(crate) use server::export;
 pub(crate) use server::{
     Lifetimes, Mount, Publication, RefreshMetadata, ReleaseKeys, SignExport, WebConfig, WebServer,
     copy_catalog_objects, deploy_mirror, export_archive, export_mirror_list, export_with_deltas,
-    export_with_retained, export_with_sources, init_publisher, nginx_config, parse_lifetime,
-    refresh_metadata, refresh_mirror, replicate, sign_export, verify_objects,
+    export_with_retained, export_with_sources, gc_repository, init_publisher, nginx_config,
+    parse_lifetime, refresh_metadata, refresh_mirror, replicate, sign_export, verify_objects,
 };
 
 /// Metadata size limits shared by the mirror signer and every client loader.

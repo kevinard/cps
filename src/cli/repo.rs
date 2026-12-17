@@ -261,6 +261,20 @@ pub(super) enum RepoCommand {
         #[arg(long, value_name = "SHA256")]
         catalog: Option<String>,
     },
+    /// Remove unreachable objects from a publisher repository
+    Gc {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Also retain objects reached by this historical catalog
+        #[arg(long = "keep-catalog", value_name = "SHA256")]
+        keep_catalogs: Vec<String>,
+        /// Report what would be removed without deleting files
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     #[command(flatten)]
     Export(server::ExportCommand),
     #[command(flatten)]
@@ -553,6 +567,28 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
             println!(
                 "Verified {} objects and {} sets of rebuild inputs in catalog {}",
                 check.objects, check.rebuild_inputs, check.catalog
+            );
+        }
+        RepoCommand::Gc {
+            repo,
+            trust_root,
+            keep_catalogs,
+            dry_run,
+        } => {
+            let report = release::gc_repository(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                &keep_catalogs,
+                dry_run,
+            )?;
+            let action = if dry_run { "Would remove" } else { "Removed" };
+            for (kind, count) in &report.removed_by_kind {
+                println!("  {kind}: {count}");
+            }
+            println!(
+                "{action} {} unreachable object(s), {} bytes (catalog {})",
+                report.objects, report.bytes, report.catalog
             );
         }
         RepoCommand::Export(command) => return server::run_export(command),

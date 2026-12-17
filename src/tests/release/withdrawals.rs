@@ -845,3 +845,101 @@ fn withdrawal_pruning_keeps_pins_installed_packages_and_identities() -> Result<(
     assert_eq!(pinned.packages.len(), 3);
     Ok(())
 }
+
+#[test]
+fn gc_removes_retired_and_old_catalog_objects_while_preserving_kept() -> Result<()> {
+    let f = Fixture::new()?;
+    let keep_blob = crate::model::digest(b"keep-payload");
+    let withdrawn_blob = crate::model::digest(b"withdrawn-payload");
+    let retired_blob = crate::model::digest(b"retired-payload");
+    f.package(
+        "apps/keep",
+        "1.0.0-0",
+        f.file("usr/bin/keep", "keep-payload", "0755", "")?,
+    )?;
+    f.package(
+        "apps/withdrawn",
+        "1.0.0-0",
+        f.file("usr/bin/withdrawn", "withdrawn-payload", "0755", "")?,
+    )?;
+    f.package(
+        "apps/retired",
+        "1.0.0-0",
+        f.file("usr/bin/retired", "retired-payload", "0755", "")?,
+    )?;
+    let before_withdraw = fs::read_to_string(f.repo.join("current"))?
+        .trim()
+        .to_owned();
+
+    withdraw_package(&f.repo, &f.private, "cps://canopa/apps/retired@1.0.0-0")?;
+    let after_first_withdraw = fs::read_to_string(f.repo.join("current"))?
+        .trim()
+        .to_owned();
+    let key = read_trust_root(&f.trust)?;
+    let first_seq = crate::repo::read_catalog(&f.repo, &after_first_withdraw, "canopa", &key)?
+        .sequence();
+
+    withdraw_package(&f.repo, &f.private, "cps://canopa/apps/withdrawn@1.0.0-0")?;
+    let after_second_withdraw = fs::read_to_string(f.repo.join("current"))?
+        .trim()
+        .to_owned();
+
+    // Prune only the first withdrawal so `apps/retired` becomes a tombstone while
+    // `apps/withdrawn` remains an unpruned withdrawal.
+    let (_, pruned) = crate::prune_withdrawals(
+        &f.repo,
+        "canopa",
+        &f.private,
+        &after_second_withdraw,
+        first_seq,
+    )?;
+    assert_eq!(pruned, 1);
+
+    let blobs = f.repo.join("blobs");
+    assert!(blobs.join(&keep_blob).is_file());
+    assert!(blobs.join(&withdrawn_blob).is_file());
+    assert!(blobs.join(&retired_blob).is_file());
+
+    // Dry-run reports unreachable objects without deleting anything.
+    let preview = mirror_release::gc_repository(&f.repo, "canopa", &f.trust, &[], true)?;
+    assert!(preview.objects > 0);
+    assert!(preview.removed_by_kind.contains_key("blobs"));
+    assert!(preview.removed_by_kind.contains_key("manifests"));
+    assert!(preview.removed_by_kind.contains_key("catalogs"));
+    assert!(blobs.join(&retired_blob).is_file());
+
+    // Keeping the pre-withdrawal catalog retains the retired package's objects.
+    let kept = mirror_release::gc_repository(
+        &f.repo,
+        "canopa",
+        &f.trust,
+        std::slice::from_ref(&before_withdraw),
+        false,
+    )?;
+    assert!(kept.objects > 0);
+    assert!(blobs.join(&retired_blob).is_file());
+    assert!(f.repo.join("catalogs").join(&before_withdraw).is_file());
+
+    // Full GC without kept historical catalogs sweeps retired objects and old
+    // catalogs while preserving active packages and unpruned withdrawals.
+    let swept = mirror_release::gc_repository(&f.repo, "canopa", &f.trust, &[], false)?;
+    assert!(swept.objects > 0);
+    assert!(blobs.join(&keep_blob).is_file());
+    assert!(blobs.join(&withdrawn_blob).is_file());
+    assert!(!blobs.join(&retired_blob).is_file());
+    assert!(!f.repo.join("catalogs").join(&before_withdraw).is_file());
+
+    // The repository still verifies cleanly and a repeat GC is a no-op.
+    mirror_release::verify_objects(&f.repo, "canopa", &f.trust, None)?;
+    let repeat = mirror_release::gc_repository(&f.repo, "canopa", &f.trust, &[], false)?;
+    assert_eq!(repeat.objects, 0);
+    assert_eq!(repeat.bytes, 0);
+
+    // Rejects running GC against a TUF mirror cache directory.
+    let mirror_cache = f.dir.path().join("mirror-cache");
+    fs::create_dir_all(mirror_cache.join(".tuf"))?;
+    let err =
+        mirror_release::gc_repository(&mirror_cache, "canopa", &f.trust, &[], true).unwrap_err();
+    assert!(format!("{err:#}").contains("prune-cache"), "{err:#}");
+    Ok(())
+}

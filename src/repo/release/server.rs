@@ -14,11 +14,11 @@ use tempfile::TempDir;
 
 use crate::{
     attestation::ATTESTATION_LIMIT,
-    model::digest_reader,
+    model::{digest_reader, validate_digest, validate_publisher},
     repo::{
-        CATALOG_ROOT_LIMIT, Catalog, MANIFEST_LIMIT, Root, Snapshot, catalog_snapshot,
-        path_present, read_catalog, read_current_catalog, read_limited, read_trust_root, rebuild,
-        source_archive,
+        CATALOG_ROOT_LIMIT, Catalog, FILE_INDEX_OBJECTS, MANIFEST_LIMIT, Root, SHARD_OBJECTS,
+        Snapshot, catalog_snapshot, lock_repo, path_present, read_catalog, read_current_catalog,
+        read_limited, read_package, read_trust_root, rebuild, source_archive, sync_objects,
     },
 };
 
@@ -530,5 +530,132 @@ pub(crate) fn verify_objects(
         catalog: hash,
         objects: objects.len(),
         rebuild_inputs,
+    })
+}
+
+const GC_OBJECT_DIRS: &[&str] = &[
+    "catalogs",
+    SHARD_OBJECTS,
+    "manifests",
+    "blobs",
+    "attestations",
+    FILE_INDEX_OBJECTS,
+    rebuild::OBJECTS,
+    source_archive::OBJECTS,
+];
+
+/// Summary of a publisher repository garbage-collection pass.
+#[derive(Debug)]
+pub(crate) struct GcReport {
+    pub(crate) catalog: String,
+    pub(crate) removed_by_kind: BTreeMap<&'static str, usize>,
+    pub(crate) objects: usize,
+    pub(crate) bytes: u64,
+}
+
+fn mark_catalog_objects(
+    repo: &Path,
+    catalog: Catalog,
+    hash: &str,
+    live: &mut BTreeSet<(&'static str, String)>,
+) -> Result<()> {
+    for (id, record) in &catalog.withdrawals {
+        let digest = record.manifest.manifest_digest().to_owned();
+        let manifest_path = repo.join("manifests").join(&digest);
+        live.insert(("manifests", digest));
+        if path_present(&manifest_path)? {
+            let package = read_package(repo, &catalog.publisher, id, &record.manifest)?;
+            for (blob, _) in release_blobs([&package])? {
+                live.insert(("blobs", blob.to_owned()));
+            }
+        }
+    }
+    for object in reachable_objects(repo, catalog, hash)? {
+        live.insert((object.kind, object.hash));
+    }
+    Ok(())
+}
+
+/// Remove unreachable content-addressed objects from a publisher repository.
+///
+/// Keeps every object reached by the current signed catalog (including
+/// manifests and payloads of unpruned withdrawals) and any explicitly kept
+/// historical catalogs. With `dry_run`, reports what would be removed without
+/// deleting files.
+pub(crate) fn gc_repository(
+    repo: &Path,
+    publisher: &str,
+    trust_key: &Path,
+    keep_catalogs: &[String],
+    dry_run: bool,
+) -> Result<GcReport> {
+    validate_publisher(publisher)?;
+    ensure!(
+        !path_present(&repo.join(".tuf"))?,
+        "use `cps repo prune-cache` to prune a TUF mirror cache"
+    );
+    let key = read_trust_root(trust_key)?;
+    let _lock = lock_repo(repo)?;
+    let (current_catalog, current_hash) = read_current_catalog(repo, publisher, &key)?;
+
+    let mut live = BTreeSet::new();
+    let mut kept_pins = BTreeSet::new();
+    for pin in keep_catalogs {
+        validate_digest(pin)?;
+        if pin != &current_hash && kept_pins.insert(pin.as_str()) {
+            let historical = read_catalog(repo, pin, publisher, &key)?;
+            historical
+                .check_successor(&current_catalog)
+                .with_context(|| {
+                    format!("checking kept catalog {pin} against current {current_hash}")
+                })?;
+            mark_catalog_objects(repo, historical, pin, &mut live)?;
+        }
+    }
+    mark_catalog_objects(repo, current_catalog, &current_hash, &mut live)?;
+
+    let mut removed_by_kind = BTreeMap::new();
+    let mut objects = 0usize;
+    let mut bytes = 0u64;
+    for &kind in GC_OBJECT_DIRS {
+        let dir = repo.join(kind);
+        if !path_present(&dir)? {
+            continue;
+        }
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("reading repository directory {}", dir.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if validate_digest(&name).is_err() || live.contains(&(kind, name)) {
+                continue;
+            }
+            bytes = bytes.saturating_add(entry.metadata()?.len());
+            if !dry_run {
+                std::fs::remove_file(entry.path()).with_context(|| {
+                    format!("removing unreachable object {}", entry.path().display())
+                })?;
+            }
+            removed += 1;
+        }
+        if removed > 0 {
+            objects += removed;
+            removed_by_kind.insert(kind, removed);
+        }
+    }
+    if !dry_run && objects > 0 {
+        sync_objects(repo)?;
+    }
+    Ok(GcReport {
+        catalog: current_hash,
+        removed_by_kind,
+        objects,
+        bytes,
     })
 }
