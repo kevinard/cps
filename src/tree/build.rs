@@ -880,13 +880,7 @@ fn build_and_publish_inner(
 
     let manifests_dir = next.join("manifests");
     let mut built_packages = Vec::new();
-    for entry in fs::read_dir(&manifests_dir)
-        .with_context(|| format!("reading {}", manifests_dir.display()))?
-    {
-        let path = entry?.path();
-        if path.extension().is_none_or(|e| e != "kdl") {
-            continue;
-        }
+    for path in collect_bundle_manifests(&manifests_dir)? {
         let text = fs::read_to_string(&path)?;
         for forbidden in &ctx.config.forbid_prefixes {
             for line in text.lines() {
@@ -912,6 +906,10 @@ fn build_and_publish_inner(
             .with_context(|| format!("cannot read package header of {}", path.display()))?;
         built_packages.push((name, version));
     }
+    ensure!(
+        !built_packages.is_empty(),
+        "bundle for {dir_str} contains no package manifests"
+    );
 
     let built_recipe_sha = sha256_file(&next.join("build.kdl"))?;
     let _lock = acquire_lock(&ctx.publish_lock_path(), true)?;
@@ -985,11 +983,7 @@ pub(crate) fn build_image(
             if !mdir.is_dir() {
                 continue;
             }
-            for entry in fs::read_dir(&mdir)? {
-                let path = entry?.path();
-                if path.extension().is_none_or(|e| e != "kdl") {
-                    continue;
-                }
+            for path in collect_bundle_manifests(&mdir)? {
                 let text = fs::read_to_string(&path)?;
                 if let Some((name, _)) = parse_manifest_header(&text)
                     && !name.starts_with("build/")
@@ -1422,6 +1416,28 @@ fn run_cps_build(
     let status = cmd.status().context("spawning cps build")?;
     ensure!(status.success(), "cps build exited with {status}");
     Ok(())
+}
+
+/// Recursively collect every `.kdl` manifest file under a bundle's `manifests/`
+/// directory (bundles nest manifests by package name, e.g. `system/cps.kdl`).
+fn collect_bundle_manifests(dir: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                visit(&path, out)?;
+            } else if ft.is_file() && path.extension().is_some_and(|e| e == "kdl") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(dir, &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 fn approve_in_policy(policy_path: &Path, name: &str, version: &str, sha: &str) -> Result<()> {
@@ -2131,6 +2147,26 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn collect_bundle_manifests_walks_nested_category_dirs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("system"))?;
+        fs::create_dir_all(root.join("library/sub"))?;
+        fs::write(root.join("system/cps.kdl"), "manifest")?;
+        fs::write(root.join("library/sub/foo.kdl"), "manifest")?;
+        fs::write(root.join("flat.kdl"), "manifest")?;
+        fs::write(root.join("system/ignore.txt"), "ignored")?;
+
+        let found = collect_bundle_manifests(root)?;
+        let rels: Vec<_> = found
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rels, ["flat.kdl", "library/sub/foo.kdl", "system/cps.kdl"]);
         Ok(())
     }
 }
