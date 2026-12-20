@@ -14,7 +14,7 @@ nothing matches.
 | `info`, `policy` | One package, or its selection policy across publishers |
 | `owner`, `contents`, `deps`, `rdeps` | An array of package IDs or paths |
 | `why` | The package's local request, signed profile role, dependents, recommenders, and the dependency path that keeps it installed |
-| `verify` | An array of findings, each with `is_error` and `message` |
+| `verify` | An array of findings, each with `code`, `is_error`, and `message`, and optional `path` and `packages`. See [Verification findings](#verification-findings) |
 | `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision, pending transaction, and on profile images the applied [`release`](#release-identity) (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, optional `prefetched_upgrade` with `base_revision`, `packages`, `summary`, `reboot_required`, and optional `reboot_reason`, `publishers`, `publisher_error`, and `end_of_life` on a live host; `end_of_life` has the shape of the `upgrade --check` field); `status --plan PLAN` prints `TransactionProgress` |
 | `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
@@ -168,3 +168,45 @@ local edit stays `modified` across upgrades that leave the file alone. The
 document never includes file contents or digests, and it does not cover
 files that no package manages. The `state` values are a stable set; a
 release may add values.
+
+## Verification findings
+
+Each `cps verify --json` finding has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `code` | What the finding is about, from the table below |
+| `is_error` | `true` for an error, `false` for a note. Each code is always one or the other |
+| `message` | A description for people. Its wording may change between releases |
+| `path` | The image path, relative to the image root, when the finding is about one |
+| `packages` | The names of the installed packages that manage `path`, when any do |
+
+Group and filter findings by `code`, `path`, and `packages` rather than by
+`message`. The codes are a stable set: a release may add codes, and
+removing or renaming one is a breaking change.
+
+| Code | Error | Meaning |
+| --- | --- | --- |
+| `dependencies` | yes | The installed packages do not satisfy their dependencies |
+| `path-index` | yes | The path ownership index differs from the installed manifests |
+| `etc-merge` | yes | `--quick` only: a system command staged an /etc merge that has not run |
+| `missing` | yes | A managed path is absent |
+| `type` | yes | A managed path has another file type |
+| `content` | yes | A file's contents or a symbolic link's target differ |
+| `mode` | yes | A file's or directory's permission bits differ |
+| `ownership` | yes | The owner or group differs |
+| `capabilities` | yes | A file's capabilities differ |
+| `hardlink` | yes | A path is not the hard link its manifest declares |
+| `unreadable` | yes | CPS could not inspect a managed path |
+| `config-modified` | no | A preserved configuration file was edited locally |
+| `config-removed` | no | A preserved configuration file was removed locally |
+| `unmanaged` | yes | `--pristine` only: a path that no package, trigger, or systemd action owns |
+| `link-count` | yes | `--pristine` only: a regular file has unexpected hard links |
+| `xattrs` | yes | `--pristine` only: extended attributes other than an SELinux label or declared file capabilities |
+| `var-not-empty` | yes | `--pristine` only: an entry inside the /var mount point |
+| `var-missing` | yes | `--pristine` only: the /var mount point is missing |
+
+A path that differs in several ways gets one finding, with the first of
+`capabilities`, `type`, `content`, `mode`, and `ownership` that applies.
+Verification accepts any SELinux label without comparing it, so no code
+reports one.
