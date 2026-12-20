@@ -76,6 +76,9 @@
 .B \&verify
 \&Check that every object a signed catalog reaches is present and intact
 .TP
+.B \&gc
+\&Remove unreachable objects from a publisher repository
+.TP
 .B \&export
 \&Export signed catalogs and their objects for TUF signing
 .TP
@@ -889,6 +892,26 @@
 .TP
 .B \&\-\-catalog <SHA256>
 \&Check this signed catalog instead of the current one
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps repo gc"
+\&Remove unreachable objects from a publisher repository
+.PP
+.B \&cps repo gc [OPTIONS] \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-\-keep\-catalog <SHA256>
+\&Also retain objects reached by this historical catalog
+.TP
+.B \&\-n, \-\-dry\-run
+\&Report what would be removed without deleting files
 .TP
 .B \&\-h, \-\-help
 \&Print help

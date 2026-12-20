@@ -70,8 +70,15 @@ if [ -f /livepatch-package ]; then
         exit 1
     fi
     $bb grep -F 'SHA-256 mismatch' /run/untrusted-package
+    $bb chroot "$image" "$cps" kernel livepatch candidates --json | $bb grep -F '"status": "blocked"'
     $bb cp /patch.ko "$patch"
+    candidates=$($bb chroot "$image" "$cps" kernel livepatch candidates --json)
+    printf '%s\n' "$candidates" | $bb grep -F '"status": "pending"'
+    printf '%s\n' "$candidates" | $bb grep -F '"state": "installed"'
     $bb chroot "$image" "$cps" kernel livepatch apply-package "$name"
+    candidates=$($bb chroot "$image" "$cps" kernel livepatch candidates --json)
+    printf '%s\n' "$candidates" | $bb grep -F '"status": "active"'
+    printf '%s\n' "$candidates" | $bb grep -F '"identity": "match"'
     echo 'CPS_VM_LIVEPATCH: applied the signed installed package'
 else
     "$cps" kernel livepatch apply /patch.ko --sha256 "$patch_sha" --kernel-build-id "$build_id"

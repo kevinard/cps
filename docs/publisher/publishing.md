@@ -138,7 +138,10 @@ List patch files in application order (use `-j N` for parallelism). CPS verifies
 that the tree's `vmlinux` GNU build ID matches `--vmlinux`, signs the module
 with SHA-256, and places it under `usr/lib/livepatch/<kernel-build-id>/`. Each
 new cumulative livepatch for the same kernel must include earlier fixes and use
-a new `--module` name.
+a new `--module` name. When a new package supersedes another one, add an
+`exclude` dependency on it; when two packages stack, add a `require` from the
+later one to the earlier one. Clients report candidates that relate neither
+way as ambiguous.
 
 To keep the module signing key inside an HSM or KMS instead of on disk, pass a
 `pkcs11:` URI to `--signing-key` (forwarded directly to `scripts/sign-file`) or

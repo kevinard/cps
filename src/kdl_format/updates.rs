@@ -178,9 +178,9 @@ pub(crate) fn parse_tree(text: &str) -> Result<TreeUpdatesConfig> {
                         !host.is_empty()
                             && !host.contains('/')
                             && !host.contains("://")
-                            && host.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
-                            }),
+                            && host
+                                .bytes()
+                                .all(|b| { b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') }),
                         "invalid directory-host {raw:?}: expected a bare hostname"
                     );
                     cfg.directory_hosts.insert(host);
@@ -339,7 +339,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("recipes/CATEGORY/NAME/updates.kdl"));
+        assert!(
+            err.to_string()
+                .contains("recipes/CATEGORY/NAME/updates.kdl")
+        );
     }
 
     #[test]
@@ -373,7 +376,10 @@ mod tests {
         )
         .unwrap();
         assert!(!cfg.ignore);
-        assert_eq!(cfg.props.get("source"), Some(&NvValue::String("regex".into())));
+        assert_eq!(
+            cfg.props.get("source"),
+            Some(&NvValue::String("regex".into()))
+        );
         assert_eq!(cfg.props.get("tries"), Some(&NvValue::Int(3)));
         assert_eq!(
             cfg.props.get("use_latest_release"),

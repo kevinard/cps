@@ -909,17 +909,11 @@ mod tests {
             .iter()
             .find(|p| p["name"] == "apps/vcs")
             .unwrap();
-        assert!(
-            vcs_pkg["externalRefs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| {
-                    r["referenceCategory"] == "OTHER"
-                        && r["referenceType"] == "vcs"
-                        && r["referenceLocator"] == "https://github.com/example/vcs"
-                })
-        );
+        assert!(vcs_pkg["externalRefs"].as_array().unwrap().iter().any(|r| {
+            r["referenceCategory"] == "OTHER"
+                && r["referenceType"] == "vcs"
+                && r["referenceLocator"] == "https://github.com/example/vcs"
+        }));
         Ok(())
     }
 }

@@ -876,8 +876,8 @@ fn gc_removes_retired_and_old_catalog_objects_while_preserving_kept() -> Result<
         .trim()
         .to_owned();
     let key = read_trust_root(&f.trust)?;
-    let first_seq = crate::repo::read_catalog(&f.repo, &after_first_withdraw, "canopa", &key)?
-        .sequence();
+    let first_seq =
+        crate::repo::read_catalog(&f.repo, &after_first_withdraw, "canopa", &key)?.sequence();
 
     withdraw_package(&f.repo, &f.private, "cps://canopa/apps/withdrawn@1.0.0-0")?;
     let after_second_withdraw = fs::read_to_string(f.repo.join("current"))?

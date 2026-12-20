@@ -188,11 +188,7 @@ pub(crate) fn validate_updates_config(ctx: &TreeContext) -> Result<Vec<String>> 
             .to_string();
         match read_recipe_updates_config(&per_recipe) {
             Ok(rcfg) => {
-                if rcfg.ignore
-                    && tree_cfg
-                        .as_ref()
-                        .is_some_and(|t| t.watchlist.contains(&id))
-                {
+                if rcfg.ignore && tree_cfg.as_ref().is_some_and(|t| t.watchlist.contains(&id)) {
                     errors.push(format!(
                         "{rel}: recipe {id:?} is ignored here but listed in updates.kdl watchlist"
                     ));
@@ -206,10 +202,7 @@ pub(crate) fn validate_updates_config(ctx: &TreeContext) -> Result<Vec<String>> 
 }
 
 /// Check recipes in `ctx` for newer upstream releases using `nvchecker`.
-pub(crate) fn check_updates(
-    ctx: &TreeContext,
-    opts: &CheckUpdatesOptions,
-) -> Result<UpdateReport> {
+pub(crate) fn check_updates(ctx: &TreeContext, opts: &CheckUpdatesOptions) -> Result<UpdateReport> {
     let cfg = load_tree_policy(ctx, opts.policy.as_deref())?;
     let planned = plan_checks(ctx, &cfg, opts)?;
 
@@ -245,8 +238,7 @@ pub(crate) fn check_updates(
             opts.timeout,
         );
         if let Some(parent) = export_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         fs::write(export_path, toml)
             .with_context(|| format!("writing {}", export_path.display()))?;
@@ -444,12 +436,9 @@ fn plan_checks(
         let inferred = if is_git_commit_url(&primary_url) {
             Err("source URL is pinned to a Git commit SHA; add updates.kdl in the recipe directory or ignore it"
                 .to_owned())
-        } else if let Some(props) = infer_from_download_url(
-            &primary_url,
-            &source_name,
-            &current,
-            &cfg.directory_hosts,
-        ) {
+        } else if let Some(props) =
+            infer_from_download_url(&primary_url, &source_name, &current, &cfg.directory_hosts)
+        {
             Ok((props, true))
         } else {
             let hints = read_primary_manifest_hints(recipe_dir, &recipe, &id);
@@ -624,17 +613,8 @@ fn is_git_commit_url(url: &Url) -> bool {
 
 fn strip_archive_ext(name: &str) -> &str {
     for ext in [
-        ".tar.xz",
-        ".tar.gz",
-        ".tar.bz2",
-        ".tar.zst",
-        ".tar.lz",
-        ".tgz",
-        ".tbz2",
-        ".txz",
-        ".zip",
-        ".gem",
-        ".whl",
+        ".tar.xz", ".tar.gz", ".tar.bz2", ".tar.zst", ".tar.lz", ".tgz", ".tbz2", ".txz", ".zip",
+        ".gem", ".whl",
     ] {
         if let Some(stem) = name.strip_suffix(ext) {
             return stem;
@@ -660,10 +640,7 @@ fn infer_from_download_url(
     }
 
     // 2. GitLab instances (known hosts or self-hosted GitLab `/-/archive/` / `/-/releases/` URLs)
-    if is_gitlab_host(&host)
-        || path.contains("/-/archive/")
-        || path.contains("/-/releases/")
-    {
+    if is_gitlab_host(&host) || path.contains("/-/archive/") || path.contains("/-/releases/") {
         return infer_gitlab(url, &host, current_version);
     }
 
@@ -683,9 +660,7 @@ fn infer_from_download_url(
     }
 
     // 6. PyPI (`files.pythonhosted.org` or `pypi.org/packages/...`)
-    if host == "files.pythonhosted.org"
-        || (host == "pypi.org" && path.starts_with("/packages/"))
-    {
+    if host == "files.pythonhosted.org" || (host == "pypi.org" && path.starts_with("/packages/")) {
         let dist = extract_dist_name(source_name, current_version)?;
         let mut p = BTreeMap::new();
         p.insert("source".into(), NvValue::String("pypi".into()));
@@ -736,10 +711,7 @@ fn infer_from_manifest_hints(hints: &ManifestHints) -> Option<BTreeMap<String, N
 /// Infer an `nvchecker` table from a canonical repository URL (`source-repo` or forge `homepage`).
 fn infer_from_repo_url(url: &Url, allow_generic_git: bool) -> Option<BTreeMap<String, NvValue>> {
     let host = url.host_str()?.to_ascii_lowercase();
-    let segs: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
 
     if host == "github.com" && segs.len() >= 2 {
         let owner = segs[0];
@@ -788,10 +760,7 @@ fn infer_from_repo_url(url: &Url, allow_generic_git: bool) -> Option<BTreeMap<St
 }
 
 fn infer_github(url: &Url, current_version: &str) -> Option<BTreeMap<String, NvValue>> {
-    let segs: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
         return None;
     }
@@ -811,8 +780,7 @@ fn infer_github(url: &Url, current_version: &str) -> Option<BTreeMap<String, NvV
     // /owner/repo/archive/refs/tags/<tag>.tar.gz  or  /owner/repo/archive/<tag>.tar.gz
     // codeload: /owner/repo/tar.gz/refs/tags/<tag>  or  /owner/repo/tar.gz/<tag>
     p.insert("use_max_tag".into(), NvValue::Bool(true));
-    let tag = if segs.len() >= 6 && segs[2] == "archive" && segs[3] == "refs" && segs[4] == "tags"
-    {
+    let tag = if segs.len() >= 6 && segs[2] == "archive" && segs[3] == "refs" && segs[4] == "tags" {
         Some(strip_archive_ext(segs[5]))
     } else if segs.len() >= 4 && segs[2] == "archive" {
         Some(strip_archive_ext(segs[3]))
@@ -860,10 +828,7 @@ fn extract_gitlab_project(segs: &[&str]) -> Option<String> {
 }
 
 fn infer_gitlab(url: &Url, host: &str, current_version: &str) -> Option<BTreeMap<String, NvValue>> {
-    let segs: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     let proj = extract_gitlab_project(&segs)?;
     let mut p = BTreeMap::new();
     p.insert("source".into(), NvValue::String("gitlab".into()));
@@ -891,10 +856,7 @@ fn infer_gitlab(url: &Url, host: &str, current_version: &str) -> Option<BTreeMap
 }
 
 fn infer_codeberg(url: &Url, current_version: &str) -> Option<BTreeMap<String, NvValue>> {
-    let segs: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
         return None;
     }
@@ -915,10 +877,7 @@ fn infer_codeberg(url: &Url, current_version: &str) -> Option<BTreeMap<String, N
 }
 
 fn infer_sourcehut(url: &Url, current_version: &str) -> Option<BTreeMap<String, NvValue>> {
-    let segs: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 || !segs[0].starts_with('~') {
         return None;
     }
@@ -1037,26 +996,25 @@ fn infer_directory_regex(
     }
     let stem = &base[..idx];
     let escaped_stem = regex_escape(stem);
-    let ver_re = if current_version.len() == 8
-        && current_version.bytes().all(|b| b.is_ascii_digit())
-    {
-        r"\d{8}"
-    } else if current_version.len() >= 5
-        && current_version.as_bytes()[..4]
-            .iter()
-            .all(u8::is_ascii_digit)
-        && current_version.as_bytes()[4..]
-            .iter()
-            .all(u8::is_ascii_lowercase)
-    {
-        r"\d{4}[a-z]+"
-    } else if current_version.contains('.') && has_patch_suffix(current_version) {
-        r"\d+(?:\.\d+)+p\d+"
-    } else if current_version.contains('.') {
-        r"\d+(?:\.\d+)+(?:-?\d+)?"
-    } else {
-        r"\d+"
-    };
+    let ver_re =
+        if current_version.len() == 8 && current_version.bytes().all(|b| b.is_ascii_digit()) {
+            r"\d{8}"
+        } else if current_version.len() >= 5
+            && current_version.as_bytes()[..4]
+                .iter()
+                .all(u8::is_ascii_digit)
+            && current_version.as_bytes()[4..]
+                .iter()
+                .all(u8::is_ascii_lowercase)
+        {
+            r"\d{4}[a-z]+"
+        } else if current_version.contains('.') && has_patch_suffix(current_version) {
+            r"\d+(?:\.\d+)+p\d+"
+        } else if current_version.contains('.') {
+            r"\d+(?:\.\d+)+(?:-?\d+)?"
+        } else {
+            r"\d+"
+        };
 
     let mut parent_url = url.clone();
     parent_url.set_path(parent_path);
@@ -1134,9 +1092,7 @@ fn apply_default_prerelease_filter(
             props.get("source"),
             Some(NvValue::String(s)) if matches!(s.as_str(), "github" | "gitlab" | "gitea")
         );
-    if is_forge_max_tag
-        && let Some(include) = build_tag_include_regex(props, current_version)
-    {
+    if is_forge_max_tag && let Some(include) = build_tag_include_regex(props, current_version) {
         props.insert("include_regex".into(), NvValue::String(include));
         return;
     }
@@ -1175,9 +1131,7 @@ fn build_tag_include_regex(
         if first_len > 4 {
             return None;
         }
-        let has_leading_zero = parts
-            .iter()
-            .any(|p| p.len() > 1 && p.starts_with('0'));
+        let has_leading_zero = parts.iter().any(|p| p.len() > 1 && p.starts_with('0'));
         let tail_part = if has_leading_zero {
             r"\d+"
         } else {
@@ -1208,8 +1162,16 @@ fn render_nvchecker_toml(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "[__config__]");
-    let _ = writeln!(out, "oldver = {}", toml_quote(&old_ver.display().to_string()));
-    let _ = writeln!(out, "newver = {}", toml_quote(&new_ver.display().to_string()));
+    let _ = writeln!(
+        out,
+        "oldver = {}",
+        toml_quote(&old_ver.display().to_string())
+    );
+    let _ = writeln!(
+        out,
+        "newver = {}",
+        toml_quote(&new_ver.display().to_string())
+    );
     let _ = writeln!(out, "max_concurrency = {jobs}");
     if let Some(t) = timeout {
         let _ = writeln!(out, "timeout = {t}");
@@ -1389,7 +1351,9 @@ fn describe_source(props: &BTreeMap<String, NvValue>) -> String {
         Some(NvValue::String(s)) => s.as_str(),
         _ => "custom",
     };
-    for key in ["github", "gitlab", "gitea", "pypi", "cpan", "gems", "anitya", "git", "url"] {
+    for key in [
+        "github", "gitlab", "gitea", "pypi", "cpan", "gems", "anitya", "git", "url",
+    ] {
         if let Some(NvValue::String(v)) = props.get(key) {
             return format!("{src}:{v}");
         }
@@ -1413,13 +1377,11 @@ fn parse_perl_tuple(v: &str) -> Option<(u64, u64, u64)> {
     let parts: Vec<&str> = s.split('.').collect();
     match parts.as_slice() {
         [maj, min, pat] => Some((maj.parse().ok()?, min.parse().ok()?, pat.parse().ok()?)),
-        [maj, frac] if frac.len() == 6 && frac.bytes().all(|b| b.is_ascii_digit()) => {
-            Some((
-                maj.parse().ok()?,
-                frac[..3].parse().ok()?,
-                frac[3..6].parse().ok()?,
-            ))
-        }
+        [maj, frac] if frac.len() == 6 && frac.bytes().all(|b| b.is_ascii_digit()) => Some((
+            maj.parse().ok()?,
+            frac[..3].parse().ok()?,
+            frac[3..6].parse().ok()?,
+        )),
         [maj, frac] if frac.len() <= 3 && frac.bytes().all(|b| b.is_ascii_digit()) => {
             let scaled = format!("{frac:0<3}").parse::<u64>().ok()?;
             Some((maj.parse().ok()?, scaled, 0))
@@ -1546,7 +1508,11 @@ fn render_markdown(report: &UpdateReport) -> String {
         .map(|t| format!(" (track `{t}`)"))
         .unwrap_or_default();
     let total_updates = report.watchlist_updates.len() + report.updates.len();
-    let _ = writeln!(out, "# Upstream updates for `{}`{track}\n", report.publisher);
+    let _ = writeln!(
+        out,
+        "# Upstream updates for `{}`{track}\n",
+        report.publisher
+    );
     let _ = writeln!(
         out,
         "- **Checked:** {} ({} up to date, **{} updates**, {} errors, {} unmapped, {} ignored)",
@@ -1624,8 +1590,7 @@ mod tests {
             "https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz",
         )
         .unwrap();
-        let props =
-            infer_from_download_url(&url, "openssl-4.1.0.tar.gz", "4.1.0", &hosts).unwrap();
+        let props = infer_from_download_url(&url, "openssl-4.1.0.tar.gz", "4.1.0", &hosts).unwrap();
         assert_eq!(props.get("source"), Some(&NvValue::String("github".into())));
         assert_eq!(
             props.get("github"),
@@ -1665,9 +1630,10 @@ mod tests {
         let pp = infer_from_download_url(&pypi, "packaging-26.3.tar.gz", "26.3", &empty).unwrap();
         assert_eq!(pp.get("pypi"), Some(&NvValue::String("packaging".into())));
 
-        let cpan =
-            Url::parse("https://cpan.metacpan.org/authors/id/P/PL/PLICEASE/Alien-Build-2.84.tar.gz")
-                .unwrap();
+        let cpan = Url::parse(
+            "https://cpan.metacpan.org/authors/id/P/PL/PLICEASE/Alien-Build-2.84.tar.gz",
+        )
+        .unwrap();
         let cp = infer_from_download_url(&cpan, "Alien-Build-2.84.tar.gz", "2.84", &empty).unwrap();
         assert_eq!(cp.get("cpan"), Some(&NvValue::String("Alien-Build".into())));
 
