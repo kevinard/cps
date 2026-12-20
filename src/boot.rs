@@ -50,8 +50,8 @@ pub(crate) use systemd_boot::{
     rename_boot_environment, unmount_boot_environment,
 };
 pub(crate) use systemd_boot::{
-    discard_auto_staged_btrfs_trial, discard_btrfs_trial, prune_btrfs_boot_environments,
-    validate_environment_name,
+    cancel_prepared_trial, discard_auto_staged_btrfs_trial, discard_btrfs_trial,
+    prune_btrfs_boot_environments, validate_environment_name,
 };
 
 fn check_staging_plan(base: &Image, plan: &Plan) -> Result<()> {

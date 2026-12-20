@@ -269,8 +269,15 @@ pub(super) enum BootCommand {
         #[command(flatten)]
         location: BootLocation,
         /// Known-good environment name or ID to select
-        #[arg(required_unless_present = "root")]
+        #[arg(required_unless_present_any = ["root", "prepared"])]
         environment: Option<String>,
+        /// Select the trial that `cps apply --no-select` prepared for this plan ID
+        #[arg(
+            long,
+            value_name = "PLAN_ID",
+            conflicts_with_all = ["environment", "root", "esp", "btrfs_volume"]
+        )]
+        prepared: Option<String>,
         /// Compare the configured default with the environment without changing boot selection
         #[arg(short = 'n', long, conflicts_with = "root")]
         dry_run: bool,
@@ -344,6 +351,9 @@ pub(super) enum BootCommand {
     DiscardTrial {
         #[arg(long, default_value = system::CONFIG)]
         config: PathBuf,
+        /// Only remove the unselected trial that `cps apply --no-select` prepared for this plan ID
+        #[arg(long, value_name = "PLAN_ID")]
+        prepared: Option<String>,
     },
     /// Merge the running /etc into the trial selected for the next boot.
     /// cps-finalize-trial.service runs this at shutdown.
@@ -672,6 +682,31 @@ fn select_boot_environment(
     Ok(())
 }
 
+/// Select the trial prepared for `plan_id`, or preview the selection.
+fn select_prepared_trial(
+    config: &Path,
+    plan_id: &str,
+    dry_run: bool,
+    paths: bool,
+    json: bool,
+) -> Result<()> {
+    let system = System::load(config)?;
+    let held = system.lock()?;
+    if dry_run {
+        let (target, diff) = system.preview_prepared(&held, plan_id, paths)?;
+        if json {
+            print_json(&serde_json::json!({"target": target, "diff": diff}))?;
+        } else {
+            println!("Would select {target} for the next boot");
+            print_image_diff(&diff, false)?;
+        }
+    } else {
+        let id = system.select_prepared(&held, plan_id)?;
+        println!("Selected {id} for the next boot. Reboot when ready to use the new system.");
+    }
+    Ok(())
+}
+
 pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
     match command {
         BootCommand::List { location, json } => {
@@ -790,6 +825,14 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
         } => select_boot_environment(location, None, dry_run, paths, json)?,
         BootCommand::Activate {
             location,
+            prepared: Some(plan_id),
+            dry_run,
+            paths,
+            json,
+            ..
+        } => select_prepared_trial(&location.config, &plan_id, dry_run, paths, json)?,
+        BootCommand::Activate {
+            location,
             environment: Some(environment),
             dry_run,
             paths,
@@ -855,7 +898,21 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
             let report = system.prune_boot_environments(&held, keep, dry_run)?;
             return Ok(print_boot_prune(&report, dry_run, true));
         }
-        BootCommand::DiscardTrial { config } => {
+        BootCommand::DiscardTrial {
+            config,
+            prepared: Some(plan_id),
+        } => {
+            let system = System::load(&config)?;
+            let held = system.lock()?;
+            match system.cancel_prepared(&held, &plan_id)? {
+                Some(id) => println!("Cancelled prepared trial {id} for plan {plan_id}"),
+                None => println!("No trial is prepared for plan {plan_id}"),
+            }
+        }
+        BootCommand::DiscardTrial {
+            config,
+            prepared: None,
+        } => {
             let system = System::load(&config)?;
             let held = system.lock()?;
             let discard = system.discard_trial(&held)?;

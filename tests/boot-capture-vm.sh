@@ -850,6 +850,7 @@ if [[ $native_boot == 1 ]]; then
         grep -Fx 'CPS_VM_SYSTEM: a live install saved a backup environment' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: verified staged and live repair of a damaged running image' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: resumed a failed live restart after reboot' uefi.log.clean
+        grep -Fx 'CPS_VM_SYSTEM: prepared, refused, cancelled, and selected a trial by plan ID' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: installed and upgraded in place, then staged the base upgrade' uefi.log.clean
         grep -E '^Merged /etc into cps-[0-9a-f-]+: [1-9][0-9]* applied' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: /etc edits made after staging reached the trial' uefi.log.clean

@@ -32,6 +32,9 @@ pub(super) enum TransactionCommand {
         /// Validate the plan against cached payloads without applying it
         #[arg(short = 'n', long)]
         dry_run: bool,
+        /// Stage a staged plan as a trial without selecting it for the next boot
+        #[arg(long, conflicts_with = "dry_run")]
+        no_select: bool,
         plan: PathBuf,
     },
     /// Show an interrupted transaction, a pending reboot, or a saved plan's progress
@@ -103,12 +106,17 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
         TransactionCommand::Apply {
             target,
             dry_run,
+            no_select,
             plan,
         } => {
             let saved = load_plan(&plan)?;
             match target.root {
                 Some(root) => {
                     image_plan(&saved)?;
+                    ensure!(
+                        !no_select,
+                        "--no-select prepares a trial on the running system; omit --root"
+                    );
                     if !saved.changes_image() {
                         // A plan that changes nothing still has to be current.
                         crate::validate_plan(&root, &saved)?;
@@ -120,6 +128,7 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
                         println!("Image revision {}", apply(&root, &saved)?);
                     }
                 }
+                None if no_select => prepare_saved_system_plan(&target.config, saved)?,
                 None => apply_saved_system_plan(&target.config, saved, dry_run)?,
             }
         }
@@ -276,6 +285,23 @@ fn apply_saved_system_plan(config: &Path, plan: crate::Plan, dry_run: bool) -> R
             None => println!("Changes are available now."),
         },
     }
+    Ok(())
+}
+
+/// Stage a saved staged plan as a trial that stays unselected until
+/// `cps boot activate --prepared PLAN_ID`.
+fn prepare_saved_system_plan(config: &Path, plan: crate::Plan) -> Result<()> {
+    system_plan(&plan)?;
+    let system = System::load(config)?;
+    let held = system.lock()?;
+    let change = system.saved_change(plan)?;
+    println!("{}", change.summary());
+    let id = system.prepare(&held, &change)?;
+    let plan_id = change.saved_plan().id()?;
+    println!(
+        "Prepared trial {id} for plan {plan_id}. The current system stays selected for the next \
+         boot; select the trial with `cps boot activate --prepared {plan_id}`."
+    );
     Ok(())
 }
 

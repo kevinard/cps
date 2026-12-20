@@ -5,6 +5,7 @@ pub(super) mod handover;
 pub(super) mod loader;
 mod manage;
 pub(super) mod policy;
+mod prepared;
 mod prune;
 mod session;
 mod uefi;
@@ -13,6 +14,7 @@ pub(crate) use manage::validate_name as validate_environment_name;
 pub(crate) use manage::{
     mount_boot_environment, rename_boot_environment, unmount_boot_environment,
 };
+pub(crate) use prepared::cancel_prepared_trial;
 pub(crate) use prune::{
     BootPruneReport, BootRemoval, TrialDiscard, discard_auto_staged_btrfs_trial,
     discard_btrfs_trial, prune_btrfs_boot_environments,

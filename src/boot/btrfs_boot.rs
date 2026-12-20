@@ -60,7 +60,7 @@ pub(super) fn mark_registered(root: &Root, id: &str) -> Result<()> {
     root.sync()
 }
 
-fn registration(root: &Root) -> Result<Option<Vec<u8>>> {
+pub(super) fn registration(root: &Root) -> Result<Option<Vec<u8>>> {
     let mut existing = [0u8; 128];
     match fgetxattr(root.as_file(), REGISTRATION, &mut existing[..]) {
         Ok(len) => Ok(Some(existing[..len].to_vec())),
@@ -267,14 +267,20 @@ impl BtrfsVolume {
         Ok(device)
     }
 
-    pub(super) fn record(&self, root: &Root, path: &Path) -> Result<BtrfsRecord> {
+    /// The path of `path` beneath the top-level volume, as a record stores it.
+    pub(super) fn relative(&self, path: &Path) -> Result<String> {
         let path = path
             .strip_prefix(&self.path)
             .context("the root must be beneath --btrfs-volume")?
             .to_str()
             .context("Btrfs root path is not UTF-8")?;
         validate_root_path(path)?;
-        let opened = self.root.subvolume(path)?;
+        Ok(path.to_owned())
+    }
+
+    pub(super) fn record(&self, root: &Root, path: &Path) -> Result<BtrfsRecord> {
+        let path = self.relative(path)?;
+        let opened = self.root.subvolume(&path)?;
         let original = root.as_file().metadata()?;
         let current = opened.as_file().metadata()?;
         ensure!(
@@ -294,7 +300,7 @@ impl BtrfsVolume {
             fsid: self.fsid.clone(),
             uuid: uuid_string(&info.uuid),
             subvolid: info.treeid,
-            path: path.to_owned(),
+            path,
         })
     }
 

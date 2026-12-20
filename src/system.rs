@@ -24,10 +24,10 @@ use crate::{
         repair_pending_live, resume_live,
     },
     boot::{
-        TrialPolicy, backup_running_btrfs, discard_auto_staged_btrfs_trial, discard_btrfs_trial,
-        entry_id, etc_merge, is_read_only, make_writable, pending_trial,
-        prune_btrfs_boot_environments, rollback_btrfs_boot_environment, stage_running_btrfs,
-        validate_environment_name, with_running_environment,
+        TrialPolicy, backup_running_btrfs, cancel_prepared_trial, discard_auto_staged_btrfs_trial,
+        discard_btrfs_trial, entry_id, etc_merge, is_read_only, is_registered_btrfs, make_writable,
+        pending_trial, prune_btrfs_boot_environments, rollback_btrfs_boot_environment,
+        stage_running_btrfs, validate_environment_name, with_running_environment,
     },
     fetch_plan,
     git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
@@ -1132,25 +1132,160 @@ impl System {
         }
 
         let _ = self.discard_pending_auto_staged(held, "before staging the new trial")?;
-        self.prune_before_staging(held, change)?;
+        self.prune_before_staging(held, &self.staging_directory(change)?.join("root"));
         let root = self.stage_change(held, change)?;
+        self.select_staged(held, &root, options.auto_staged)
+            .map(Some)
+    }
+
+    /// Register a staged trial at `root` and select it for the next boot.
+    fn select_staged(
+        &self,
+        held: &EnvironmentsLock,
+        root: &Path,
+        auto_staged: bool,
+    ) -> Result<String> {
+        let boot = self.boot();
         // The trial is selected below, but its /etc is merged at shutdown.
-        etc_merge::require_merge(&Image::open_query(&root)?)?;
+        etc_merge::require_merge(&Image::open_query(root)?)?;
         let mut activation = boot.activation.clone();
-        activation.auto_staged = options.auto_staged;
+        activation.auto_staged = auto_staged;
         let id = if boot.uefi {
-            activation.activate_btrfs_uefi(&root, &boot.volume, &boot.esp)
+            activation.activate_btrfs_uefi(root, &boot.volume, &boot.esp)
         } else if boot.uki {
-            activation.activate_btrfs_uki(&root, &boot.volume, &boot.esp)
+            activation.activate_btrfs_uki(root, &boot.volume, &boot.esp)
         } else {
-            activation.activate_btrfs(&root, &boot.volume, &boot.esp)
+            activation.activate_btrfs(root, &boot.volume, &boot.esp)
         }
         .with_context(|| format!("activating the prepared environment at {}", root.display()))?;
         arm_finalize();
         disarm_restage();
         clear_prefetched_upgrade();
         self.prune_after_transaction(held);
-        Ok(Some(id))
+        Ok(id)
+    }
+
+    /// Stage a saved staged plan as a trial without selecting it, so the next
+    /// boot still starts the running system. Returns the trial's boot entry ID.
+    ///
+    /// A retry reuses the staged root. `select_prepared` selects the trial
+    /// later, and `cancel_prepared` removes it.
+    pub(crate) fn prepare(&self, held: &EnvironmentsLock, change: &Change) -> Result<String> {
+        ensure!(
+            change.boot_reason.is_some() && !change.plan.is_recovery(),
+            "only a staged plan prepares a trial; this plan changes the running system"
+        );
+        self.check_running_allowing_auto_staged()?;
+        let running = Image::open_query(Path::new(ROOT))?.settings()?;
+        ensure!(
+            change.plan.image == running.id && change.plan.base_revision == running.revision,
+            "the plan was saved for {} revision {}, and {} revision {} is running; plan the \
+             change again",
+            change.plan.image,
+            change.plan.base_revision,
+            running.id,
+            running.revision
+        );
+        self.fetch_change_payloads(change)?;
+        let staged = self.staging_directory(change)?.join("root");
+        if staged.try_exists()? {
+            ensure!(
+                !is_registered_btrfs(&Root::open(&staged)?)?,
+                "a selection of this plan's trial already started; finish it with `cps apply \
+                 PLAN`, or cancel it with `cps boot discard-trial --prepared {}`",
+                change.plan.id()?
+            );
+        }
+        // Pruning frees space for the snapshot and never changes the selection.
+        self.prune_before_staging(held, &staged);
+        let root = self.stage_change(held, change)?;
+        let image = Image::open_query(&root)?;
+        etc_merge::require_merge(&image)?;
+        let settings = image.settings()?;
+        Ok(entry_id(&settings.id, settings.boot_revision()))
+    }
+
+    /// The staged root that `prepare` left for plan `plan_id`, checked
+    /// against the running system it must still descend from.
+    fn prepared_root(&self, plan_id: &str) -> Result<PathBuf> {
+        crate::model::validate_digest(plan_id).context("invalid plan ID")?;
+        let root = self
+            .boot()
+            .environments
+            .join(format!("upgrade-{plan_id}/root"));
+        ensure!(
+            root.try_exists()?,
+            "no trial is prepared for plan {plan_id}"
+        );
+        self.check_running_allowing_auto_staged()?;
+        let staged = Image::open_query(&root)?;
+        let settings = staged.settings()?;
+        let running = Image::open_query(Path::new(ROOT))?.settings()?;
+        let parent = settings
+            .boot_parent
+            .as_ref()
+            .context("the prepared root records no base")?;
+        ensure!(
+            parent.id == running.id && parent.image_revision() == running.revision,
+            "the running system changed after trial {plan_id} was prepared: it was staged from \
+             {} revision {}, and {} revision {} is running. Prepare the plan again",
+            parent.id,
+            parent.image_revision(),
+            running.id,
+            running.revision
+        );
+        drop(staged);
+        check_staged(&root, plan_id, &running.id, running.revision)?;
+        Ok(root)
+    }
+
+    /// Compare the running system with the trial prepared for `plan_id`
+    /// without changing anything. Fails like `select_prepared` when the
+    /// running system changed since the trial was staged, or when the
+    /// staged root fails verification.
+    pub(crate) fn preview_prepared(
+        &self,
+        _held: &EnvironmentsLock,
+        plan_id: &str,
+        paths: bool,
+    ) -> Result<(String, crate::ImageDiff)> {
+        let root = self.prepared_root(plan_id)?;
+        let staged = Image::open_query(&root)?;
+        etc_merge::require_merge(&staged)?;
+        let settings = staged.settings()?;
+        let diff = crate::image::diff::diff_open_images(
+            &Image::open_query(Path::new(ROOT))?,
+            &staged,
+            paths,
+        )?;
+        Ok((entry_id(&settings.id, settings.boot_revision()), diff))
+    }
+
+    /// Select the trial prepared for `plan_id` for the next boot, refusing
+    /// it if the running image or its revision changed since it was staged.
+    pub(crate) fn select_prepared(&self, held: &EnvironmentsLock, plan_id: &str) -> Result<String> {
+        let root = self.prepared_root(plan_id)?;
+        let _ = self.discard_pending_auto_staged(held, "before selecting the prepared trial")?;
+        self.prune_before_staging(held, &root);
+        self.select_staged(held, &root, false)
+    }
+
+    /// Remove the trial prepared for `plan_id` without changing the boot
+    /// selection or any other environment. Returns its boot entry ID, or
+    /// `None` when nothing was prepared. A retry after an interruption
+    /// finishes the removal.
+    pub(crate) fn cancel_prepared(
+        &self,
+        held: &EnvironmentsLock,
+        plan_id: &str,
+    ) -> Result<Option<String>> {
+        crate::model::validate_digest(plan_id).context("invalid plan ID")?;
+        let boot = self.boot();
+        let output = boot.environments.join(format!("upgrade-{plan_id}"));
+        let cancelled = cancel_prepared_trial(&boot.esp, &boot.volume, &output)?;
+        // Also clears a capture that an interrupted `prepare` left.
+        self.remove_empty_staging_directories(held);
+        Ok(cancelled)
     }
 
     /// Snapshot the running root as a known-good environment.
@@ -1444,7 +1579,7 @@ impl System {
         fetch_plan(Path::new(ROOT), &change.plan)
             .context("fetching the approved repair payloads")?;
         let _ = self.discard_pending_auto_staged(held, "before preparing a recovery root")?;
-        self.prune_before_staging(held, change)?;
+        self.prune_before_staging(held, &self.staging_directory(change)?.join("root"));
         let root = self.stage_change(held, change)?;
         clear_prefetched_upgrade();
         Ok(root)
@@ -1462,24 +1597,12 @@ impl System {
         let output = self.staging_directory(change)?;
         let root = output.join("root");
         if root.try_exists()? {
-            let staged = Image::open_query(&root)?;
-            staged.require_clean()?;
-            let settings = staged.settings()?;
-            ensure!(
-                settings.boot_parent.as_ref().is_some_and(|parent| {
-                    parent.id == change.plan.image
-                        && parent.image_revision() == change.plan.base_revision
-                }) && change.plan.base_revision.checked_add(1) == Some(settings.revision)
-                    && staged.applied(&plan_id)? == Some(settings.revision),
-                "existing staged environment does not match the approved transaction"
-            );
-            for finding in crate::verify::verify_image(&staged)? {
-                ensure!(
-                    !finding.is_error,
-                    "prepared environment verification failed: {}",
-                    finding.message
-                );
-            }
+            check_staged(
+                &root,
+                &plan_id,
+                &change.plan.image,
+                change.plan.base_revision,
+            )?;
         } else {
             if output.try_exists()? {
                 ensure!(
@@ -1624,15 +1747,13 @@ impl System {
     ///
     /// The trial of an interrupted activation of `change` stays, so that
     /// staging and activation resume it.
-    fn prune_before_staging(&self, held: &EnvironmentsLock, change: &Change) -> Result<()> {
+    fn prune_before_staging(&self, held: &EnvironmentsLock, staged: &Path) {
         let boot = self.boot();
-        let staged = self.staging_directory(change)?.join("root");
         self.prune_quietly(
             held,
             boot.auto_prune.then_some(boot.keep_environments),
-            Some(&staged),
+            Some(staged),
         );
-        Ok(())
     }
 
     fn prune_quietly(&self, held: &EnvironmentsLock, keep: Option<usize>, staged: Option<&Path>) {
@@ -1887,6 +2008,31 @@ impl Default for ApplyOptions {
             restage_on_discard: true,
         }
     }
+}
+
+/// Check that the staged root at `root` holds plan `plan_id` applied to
+/// `image` at `base_revision`, completely and with intact files.
+fn check_staged(root: &Path, plan_id: &str, image: &str, base_revision: u64) -> Result<()> {
+    let staged = Image::open_query(root)?;
+    staged.require_clean()?;
+    let settings = staged.settings()?;
+    ensure!(
+        settings
+            .boot_parent
+            .as_ref()
+            .is_some_and(|parent| parent.id == image && parent.image_revision() == base_revision)
+            && base_revision.checked_add(1) == Some(settings.revision)
+            && staged.applied(plan_id)? == Some(settings.revision),
+        "existing staged environment does not match the approved transaction"
+    );
+    for finding in crate::verify::verify_image(&staged)? {
+        ensure!(
+            !finding.is_error,
+            "prepared environment verification failed: {}",
+            finding.message
+        );
+    }
+    Ok(())
 }
 
 /// Whether `image` is a staged root produced by applying `plan` to its base.

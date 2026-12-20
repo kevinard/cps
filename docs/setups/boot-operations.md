@@ -84,6 +84,9 @@ change `/` until you reboot or cancel it with `sudo cps boot discard-trial`.
 Auto-staged trials created by `cps upgrade --unattended` show as `auto-trial`
 in `cps boot list` and `(auto-staged)` in `cps status`, and yield automatically
 to subsequent live changes or newer upgrades.
+A trial prepared with `cps apply --no-select` has no boot entry until
+`cps boot activate --prepared PLAN_ID` selects it (see
+[Prepare a trial without selecting it](../client/system.md#prepare-a-trial-without-selecting-it)).
 
 ## Roll back
 
