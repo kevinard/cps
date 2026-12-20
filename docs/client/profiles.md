@@ -17,6 +17,7 @@ curated, tested package set or reproduce an exact machine state elsewhere:
 - [Install a particular release](#install-a-particular-release)
 - [Update a profile image](#update-a-profile-image)
 - [Keep a separately approved package out of profile upgrades](#keep-a-separately-approved-package-out-of-profile-upgrades)
+- [Compare a release with an approved composition](#compare-a-release-with-an-approved-composition)
 - [Add local publishers to a profile image](#add-local-publishers-to-a-profile-image)
 - [Facet rules on profile images](#facet-rules-on-profile-images)
 - [Provisioning the same composition on another machine](#provisioning-the-same-composition-on-another-machine)
@@ -74,7 +75,8 @@ dependencies. Keep these rules in mind:
 - A profile update stops if it would require a downgrade, a publisher switch,
   or violate a [freeze](configuration.md#freezing-package-versions).
 - During a phased rollout, out-of-cohort images stay on their current
-  composition (`upgrade --check` reports `phased_update`); pass
+  composition (`upgrade --check` reports `phased_update` and a `deferred`
+  release); pass
   `--force-rollout` to `upgrade` to take the update immediately.
 
 ## Keep a separately approved package out of profile upgrades
@@ -115,6 +117,46 @@ build of the same name replaces it only after `cps remove`. `cps apply`
 refuses a plan made before another change committed (`stale plan for
 revision N`). Between `unfreeze` and `freeze`, an upgrade can also move the
 package, so run the three steps together.
+
+## Compare a release with an approved composition
+
+Tools that approve an exact composition before hosts apply it, such as a CI
+job or a fleet scheduler, read the release identity CPS reports in three
+places:
+
+| Where | What it describes |
+| --- | --- |
+| `cps status --json`, `release` | The signed release the image has applied |
+| `cps upgrade --check --json`, `release` | The current signed release an upgrade would apply, with `eligibility` |
+| A saved plan, `release` | The signed release the plan applies, present only when the plan changes the identity |
+
+`release.identity` is a SHA-256 over the profile's signed constraints
+together with the publisher, track and profile name: architecture, facets,
+variants, roots, the exact manifest digest of every package, companion
+catalog pins and the shared-library gate. The rollout percentage and
+advisories are left out, so [widening a rollout](../publisher/profiles.md#phased-profile-updates)
+keeps the identity while `release.publication` records the new primary
+catalog digest, sequence and percentage. Any changed root, build or companion
+pin is a new identity. `eligibility` is `installed` when the image already
+records the target identity, `deferred` when the image is outside the
+target's rollout, and `eligible` otherwise.
+
+A tool that authorizes compositions compares `release.identity` (or the
+fields beside it) with what it approved, and decides itself whether a new
+publication of an approved identity is acceptable. For example:
+
+```sh
+cps upgrade --root image -n --save-plan upgrade.json
+jq -r '.release.identity // "unchanged"' upgrade.json
+cps apply --root image upgrade.json
+```
+
+`cps apply` plans the request again and refuses a plan whose `release`, or
+anything else, differs from the verified result, and the usual freshness,
+withdrawal and rollout checks still run. A plan saved with `--force-rollout`
+records the override in `force_phased_update`, and without it `cps apply`
+checks the rollout again. See
+[JSON output](../reference/json.md#release-identity) for every field.
 
 ## Add local publishers to a profile image
 

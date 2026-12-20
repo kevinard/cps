@@ -178,7 +178,9 @@ images share a cohort).
 To **widen a rollout** without changing cohorts, keep the exact same
 composition, roots, and companion pins, then either raise `rollout-percentage`
 in `publish-policy.kdl` and publish with `refresh-profiles=#true`, or run
-`cps repo widen-rollout` on the current catalog. Keep `upgrade-from-sha256` for
+`cps repo widen-rollout` on the current catalog. Clients report the same
+[release identity](../client/profiles.md#compare-a-release-with-an-approved-composition)
+for every widened publication. Keep `upgrade-from-sha256` for
 any earlier composition still deployed in the fleet. See
 [Widen a phased rollout](release-process.md#widen-a-phased-rollout) to automate
 stepped widening.

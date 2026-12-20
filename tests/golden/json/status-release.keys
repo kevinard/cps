@@ -1,0 +1,14 @@
+pending
+release.architecture
+release.format
+release.identity
+release.packages.test/lib
+release.packages.test/tool
+release.profile
+release.publication.catalog
+release.publication.rollout_percentage
+release.publication.sequence
+release.publisher
+release.roots.test/tool
+release.track
+revision

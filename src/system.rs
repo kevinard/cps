@@ -38,7 +38,7 @@ use crate::{
     list_boot_environments,
     model::validate_publisher,
     plan::{
-        SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update_with_state,
+        ReleaseTarget, SystemMode, UpdateDiagnostics, UpdateSelection, inspect_update_with_state,
         matching_advisories, plan_system,
     },
     query::{InstallSource, SelectSource, select_install_sources},
@@ -183,6 +183,10 @@ pub(crate) struct UpdateReport {
     pub end_of_life: Vec<EndedTrack>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phased_update: Option<PhasedUpdateDeferred>,
+    /// The signed release the upgrade would apply, on images that follow a
+    /// release profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseTarget>,
     pub blockers: Vec<String>,
     pub reboot_required: Option<bool>,
     pub reboot_reason: Option<String>,
@@ -340,6 +344,7 @@ impl UpdateReport {
             advisories,
             end_of_life: Vec::new(),
             phased_update,
+            release: None,
             blockers,
             reboot_required: (status != UpdateStatus::Blocked)
                 .then_some(staged_trial.is_some() || reboot_reason.is_some()),
@@ -815,6 +820,7 @@ impl System {
         let mut end_of_life = Vec::new();
         let mut staged_trial = None;
         let mut payload_cache = None;
+        let mut release = None;
         let result = (|| {
             let system = Self::load(config)?
                 .with_base_only(base_only)
@@ -826,6 +832,7 @@ impl System {
             freshness = system.publisher_freshness().unwrap_or_default();
             deferred = refreshed?;
             end_of_life = ended_tracks(Path::new(ROOT))?;
+            release = crate::plan::release_target(Path::new(ROOT))?;
             let diagnostics = UpdateDiagnostics {
                 held_back: &mut held_back,
                 explain,
@@ -861,6 +868,7 @@ impl System {
         );
         report.publisher_freshness = freshness;
         report.end_of_life = end_of_life;
+        report.release = release;
         report
     }
 

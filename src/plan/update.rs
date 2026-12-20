@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::{catalogs::Catalogs, freeze};
 use crate::{
-    image::{Image, State},
+    image::{Image, ReleaseIdentity, State},
     model::{Version, VersionConstraint},
     repo::{CatalogPin, ReleaseAdvisory, ReleaseProfile},
 };
@@ -101,6 +101,63 @@ pub(super) fn check_rollout(
         .into());
     }
     Ok(())
+}
+
+/// Whether an upgrade would apply a target release to this image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReleaseEligibility {
+    /// The image already records the target's identity.
+    Installed,
+    /// The target's rollout admits this image.
+    Eligible,
+    /// The image is outside the target's phased rollout.
+    Deferred,
+}
+
+/// The signed release an upgrade would apply, and whether it would.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct ReleaseTarget {
+    #[serde(flatten)]
+    pub release: ReleaseIdentity,
+    pub eligibility: ReleaseEligibility,
+}
+
+/// The signed release an upgrade of the image at `path` would apply, read
+/// from the cached catalogs with the planner's verification but without
+/// planning. `None` when the image follows no release profile.
+pub(crate) fn release_target(path: &Path) -> Result<Option<ReleaseTarget>> {
+    let image = Image::open_query(path)?;
+    let state = image.state()?;
+    let Some(selected) = image.select_profile(&state.publishers, &state.settings, None)? else {
+        return Ok(None);
+    };
+    let name = state
+        .publishers
+        .release_profile()
+        .context("missing profile name")?;
+    let release = selected.release(name)?;
+    let eligibility = if state
+        .settings
+        .release
+        .as_ref()
+        .is_some_and(|applied| applied.identity == release.identity)
+    {
+        ReleaseEligibility::Installed
+    } else {
+        let primary = selected
+            .pin(&release.publisher)
+            .context("missing primary profile pin")?;
+        match check_rollout(&image, &state, primary, &selected.record) {
+            Ok(()) => ReleaseEligibility::Eligible,
+            Err(error) if error.is::<PhasedUpdateDeferred>() => ReleaseEligibility::Deferred,
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(Some(ReleaseTarget {
+        release,
+        eligibility,
+    }))
 }
 
 /// A newer catalog version outside the actionable upgrade plan.
