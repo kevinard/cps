@@ -48,6 +48,7 @@ struct SbomComponent {
     license: Option<String>,
     homepage: Option<String>,
     source_url: Option<String>,
+    source_repo: Option<String>,
     manifest_sha256: String,
     attestation_sha256: Option<String>,
     catalog_sha256: Option<String>,
@@ -143,6 +144,7 @@ pub(crate) fn export_lock_sbom(lock_path: &Path, format: SbomFormat) -> Result<V
                 license: None,
                 homepage: None,
                 source_url: None,
+                source_repo: None,
                 manifest_sha256: manifest_sha256.to_owned(),
                 attestation_sha256: None,
                 catalog_sha256: catalogs.get(publisher).map(|c| (*c).to_owned()),
@@ -313,6 +315,7 @@ fn component_from_published(
         license: m.license.clone(),
         homepage: m.homepage.clone(),
         source_url: m.source_url.clone(),
+        source_repo: m.source_repo.clone(),
         manifest_sha256: pkg.sha256.clone(),
         attestation_sha256: None,
         catalog_sha256: None,
@@ -500,6 +503,9 @@ fn render_cyclonedx(
             if let Some(url) = &comp.source_url {
                 refs.push(json!({ "type": "distribution", "url": url }));
             }
+            if let Some(url) = &comp.source_repo {
+                refs.push(json!({ "type": "vcs", "url": url }));
+            }
             if !refs.is_empty() {
                 obj.insert("externalReferences".to_owned(), Value::Array(refs));
             }
@@ -623,6 +629,13 @@ fn render_spdx(
             "referenceType": "purl",
             "referenceLocator": purl,
         })];
+        if let Some(repo) = &comp.source_repo {
+            ext_refs.push(json!({
+                "referenceCategory": "OTHER",
+                "referenceType": "vcs",
+                "referenceLocator": repo,
+            }));
+        }
         if let Some(att) = &comp.attestation_sha256 {
             ext_refs.push(json!({
                 "referenceCategory": "OTHER",
@@ -849,6 +862,64 @@ mod tests {
                 && r["relationshipType"] == "DEPENDS_ON"
                 && r["relatedSpdxElement"] == foo_bar_id
         }));
+
+        // Verify source-repo emits VCS external references in both CycloneDX and SPDX.
+        let vcs_manifest = "schema-version 1 kind=\"package-manifest\"\n\
+            package \"apps/vcs\" publisher=\"canopa\" version=\"1.0.0-1\" \
+            homepage=\"https://vcs.example.org/\" \
+            source-repo=\"https://github.com/example/vcs\" {}\n";
+        std::fs::write(&f.recipe, vcs_manifest)?;
+        crate::publish(&f.repo, &f.proto, &f.recipe, &f.private)?;
+        let vcs_cdx = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            &[],
+            SbomFormat::CycloneDx,
+            false,
+        )?;
+        let vcs_comp = vcs_cdx["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "apps/vcs")
+            .unwrap();
+        assert!(
+            vcs_comp["externalReferences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["type"] == "vcs" && r["url"] == "https://github.com/example/vcs")
+        );
+        let vcs_spdx = export_repo_sbom(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            None,
+            None,
+            &[],
+            SbomFormat::Spdx,
+            false,
+        )?;
+        let vcs_pkg = vcs_spdx["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "apps/vcs")
+            .unwrap();
+        assert!(
+            vcs_pkg["externalRefs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r["referenceCategory"] == "OTHER"
+                        && r["referenceType"] == "vcs"
+                        && r["referenceLocator"] == "https://github.com/example/vcs"
+                })
+        );
         Ok(())
     }
 }

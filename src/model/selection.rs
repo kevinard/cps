@@ -767,6 +767,7 @@ mod tests {
             license: None,
             homepage: None,
             source_url: None,
+            source_repo: None,
             dependency: requires
                 .iter()
                 .map(|package| {

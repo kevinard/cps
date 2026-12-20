@@ -28,6 +28,7 @@ pub(crate) mod publish_policy;
 pub(crate) mod publish_release;
 pub(crate) mod signer;
 pub(crate) mod tree;
+pub(crate) mod updates;
 pub(crate) mod worker;
 
 /// A kind of KDL document CPS reads, named by its `schema-version` header.
@@ -48,6 +49,8 @@ pub(crate) enum Kind {
     PublishPolicy,
     PublishRelease,
     RecipeTree,
+    TreeUpdates,
+    RecipeUpdates,
     Signer,
 }
 
@@ -67,6 +70,8 @@ impl Kind {
             Self::PublishPolicy => "publish-policy",
             Self::PublishRelease => "publish-release",
             Self::RecipeTree => "recipe-tree",
+            Self::TreeUpdates => "tree-updates",
+            Self::RecipeUpdates => "recipe-updates",
             Self::Signer => "signer",
         }
     }
@@ -86,6 +91,8 @@ impl Kind {
             | Self::PublishPolicy
             | Self::PublishRelease
             | Self::RecipeTree
+            | Self::TreeUpdates
+            | Self::RecipeUpdates
             | Self::Signer => 1,
         }
     }
@@ -285,6 +292,7 @@ pub(crate) fn parse_package(
             "license",
             "homepage",
             "source-url",
+            "source-repo",
         ],
         true,
     )?;
@@ -307,6 +315,7 @@ pub(crate) fn parse_package(
         license: fields.string("license")?,
         homepage: fields.string("homepage")?,
         source_url: fields.string("source-url")?,
+        source_repo: fields.string("source-repo")?,
         dependency: Vec::new(),
         provides: BTreeMap::new(),
         optional_dependencies: Vec::new(),
@@ -680,6 +689,7 @@ pub(crate) fn manifest_text(manifest: &Manifest) -> String {
         ("license", &manifest.license),
         ("homepage", &manifest.homepage),
         ("source-url", &manifest.source_url),
+        ("source-repo", &manifest.source_repo),
     ] {
         if let Some(value) = value {
             package.insert(key, value.as_str());
@@ -1921,6 +1931,32 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "accepted {invalid}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_source_repo_roundtrips_and_validates() -> Result<()> {
+        let text = "schema-version 1 kind=\"package-manifest\"\n\
+            package \"apps/tool\" publisher=\"canopa\" version=\"1.0.0-1\" \
+            homepage=\"https://tool.example.org/\" \
+            source-url=\"https://tool.example.org/tool-1.0.0.tar.xz\" \
+            source-repo=\"https://github.com/example/tool\" {\n\
+            }\n";
+        let manifest = parse_manifest(text)?;
+        manifest.validate(false)?;
+        assert_eq!(
+            manifest.source_repo.as_deref(),
+            Some("https://github.com/example/tool")
+        );
+        let emitted = manifest_text(&manifest);
+        assert!(emitted.contains("source-repo=\"https://github.com/example/tool\""));
+        assert_eq!(parse_manifest(&emitted)?.source_repo, manifest.source_repo);
+
+        let bad = "schema-version 1 kind=\"package-manifest\"\n\
+            package \"apps/tool\" publisher=\"canopa\" version=\"1.0.0-1\" \
+            source-repo=\"http://github.com/example/tool\" {}\n";
+        let bad_manifest = parse_manifest(bad)?;
+        assert!(bad_manifest.validate(false).is_err());
         Ok(())
     }
 }

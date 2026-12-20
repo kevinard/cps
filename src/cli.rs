@@ -305,7 +305,9 @@ impl Command {
                     command: boot::BootCommand::List { .. }
                 }
                 | Self::Tree {
-                    command: tree::TreeCommand::Check { .. } | tree::TreeCommand::Lint { .. }
+                    command: tree::TreeCommand::Check { .. }
+                        | tree::TreeCommand::Lint { .. }
+                        | tree::TreeCommand::CheckUpdates { .. }
                 }
         )
     }

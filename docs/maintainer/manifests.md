@@ -26,7 +26,7 @@ Every manifest is a KDL 2 document starting with `schema-version 1 kind="package
 
 ```kdl
 schema-version 1 kind="package-manifest"
-package "apps/editor" publisher="canopa" version="2.1.0-1" upstream-version="2.1" summary="A lightweight text editor" license="MIT OR Apache-2.0" homepage="https://editor.example.org/" source-url="https://editor.example.org/releases/editor-2.1.tar.gz" {
+package "apps/editor" publisher="canopa" version="2.1.0-1" upstream-version="2.1" summary="A lightweight text editor" license="MIT OR Apache-2.0" homepage="https://editor.example.org/" source-url="https://editor.example.org/releases/editor-2.1.tar.gz" source-repo="https://github.com/example/editor" {
     require "library/libdisplay" version=">=1.4.0-0, <2.0.0-0"
     recommends "apps/editor-help" version=">=2.1.0-0"
     optional "apps/editor-spellcheck" version=">=2.0.0-0" description="Check spelling while typing"
@@ -46,7 +46,7 @@ package "apps/editor" publisher="canopa" version="2.1.0-1" upstream-version="2.1
 | `upstream-version` | Free-form upstream label shown by `cps info`. |
 | `architecture` | Restricts the whole package to one architecture (such as `x86_64`). Omit for portable or multi-architecture manifests. |
 | `summary`, `license` | One-line description and [SPDX license expression](https://spdx.github.io/spdx-spec/v2.3/SPDX-license-expressions/). |
-| `homepage`, `source-url` | Upstream `https://` or `http://` URLs (without credentials). |
+| `homepage`, `source-url`, `source-repo` | Upstream normalized `https://` URLs (without credentials): project homepage, source release download URL, and source repository (VCS). |
 | `requires-reboot` | `#true` to [require a trial boot](#require-a-trial-boot). |
 
 Only packages matching an image's `architecture` participate in dependency resolution, and source builds must declare the same target architecture. Because package IDs are unique within a repository, publish the same package name and version for different architectures into separate repositories.

@@ -807,6 +807,9 @@ pub(crate) struct Manifest {
     /// Where the upstream source release can be downloaded over HTTPS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// The upstream project's HTTPS source repository (VCS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
     #[serde(default)]
     pub dependency: Vec<Dependency>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -924,6 +927,9 @@ impl Manifest {
         }
         if let Some(source_url) = &self.source_url {
             metadata::validate_https_url(source_url).context("invalid source-url")?;
+        }
+        if let Some(source_repo) = &self.source_repo {
+            metadata::validate_https_url(source_repo).context("invalid source-repo")?;
         }
         for name in self.provides.keys() {
             validate_capability(name)?;

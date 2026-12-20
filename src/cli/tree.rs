@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::Result;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 
 use crate::tree::{
     TreeContext, TreeOverrides,
@@ -9,6 +9,7 @@ use crate::tree::{
     bump::bump_recipe,
     lint::{check_tree, lint_tree},
     tracks::{mint_track, resign_track},
+    updates::{CheckUpdatesOptions, UpdateFormat, check_updates, render_report},
 };
 
 use super::{Exit, args::parse_repository};
@@ -134,6 +135,58 @@ pub(super) enum TreeCommand {
         #[arg(value_name = "PACKAGE")]
         packages: Vec<String>,
     },
+    /// Check recipes for newer upstream releases using nvchecker
+    CheckUpdates {
+        #[command(flatten)]
+        tree: TreeArgs,
+        /// Path to tree-level updates.kdl policy (default: <tree>/updates.kdl if present)
+        #[arg(long, value_name = "PATH")]
+        policy: Option<PathBuf>,
+        /// Path to an nvchecker keyfile (default: generated from GITHUB_TOKEN/GITLAB_TOKEN)
+        #[arg(long, value_name = "PATH")]
+        keyfile: Option<PathBuf>,
+        /// Only check recipes listed in the watchlist of updates.kdl
+        #[arg(long)]
+        watchlist_only: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = UpdateFormatArg::Text)]
+        format: UpdateFormatArg,
+        /// Offline check: fail if any remote-source recipe has no inferred or overridden rule
+        #[arg(long)]
+        check_coverage: bool,
+        /// Write the generated nvchecker.toml to PATH and exit without running nvchecker
+        #[arg(long, value_name = "PATH")]
+        export_config: Option<PathBuf>,
+        /// Maximum concurrent nvchecker requests
+        #[arg(short = 'j', long, default_value_t = 20, value_parser = parse_jobs)]
+        jobs: usize,
+        /// Per-request HTTP timeout in seconds passed to nvchecker
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Exit with status 3 when updates are found
+        #[arg(long)]
+        fail_on_updates: bool,
+        /// Optional subset of recipes (CATEGORY/NAME) to check
+        #[arg(value_name = "RECIPE")]
+        recipes: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum UpdateFormatArg {
+    Text,
+    Markdown,
+    Json,
+}
+
+impl From<UpdateFormatArg> for UpdateFormat {
+    fn from(arg: UpdateFormatArg) -> Self {
+        match arg {
+            UpdateFormatArg::Text => Self::Text,
+            UpdateFormatArg::Markdown => Self::Markdown,
+            UpdateFormatArg::Json => Self::Json,
+        }
+    }
 }
 
 pub(super) fn run(command: TreeCommand) -> Result<Exit> {
@@ -240,6 +293,45 @@ pub(super) fn run(command: TreeCommand) -> Result<Exit> {
         } => {
             let ctx = tree.load(None)?;
             build_image(&ctx, root.as_deref(), &packages)?;
+        }
+        TreeCommand::CheckUpdates {
+            tree,
+            policy,
+            keyfile,
+            watchlist_only,
+            format,
+            check_coverage,
+            export_config,
+            jobs,
+            timeout,
+            fail_on_updates,
+            recipes,
+        } => {
+            let ctx = tree.load(None)?;
+            let report = check_updates(
+                &ctx,
+                &CheckUpdatesOptions {
+                    policy,
+                    keyfile,
+                    watchlist_only,
+                    check_coverage,
+                    export_config: export_config.clone(),
+                    jobs,
+                    timeout,
+                    recipes,
+                },
+            )?;
+            if export_config.is_none() {
+                print!("{}", render_report(&report, format.into())?);
+            }
+            if check_coverage && !report.unmapped.is_empty() {
+                return Ok(Exit::Found);
+            }
+            if fail_on_updates
+                && (!report.watchlist_updates.is_empty() || !report.updates.is_empty())
+            {
+                return Ok(Exit::Found);
+            }
         }
     }
     Ok(Exit::Ok)

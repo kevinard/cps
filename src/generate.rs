@@ -65,6 +65,7 @@ pub(crate) fn generate_manifest_for_architecture(
         license: None,
         homepage: None,
         source_url: None,
+        source_repo: None,
         dependency: Vec::new(),
         provides: BTreeMap::new(),
         optional_dependencies: Vec::new(),

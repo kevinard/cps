@@ -511,6 +511,7 @@ fn print_package_info(info: &PackageInfo) -> Result<()> {
         ("Summary", info.summary.as_deref()),
         ("License", info.license.as_deref()),
         ("Homepage", info.homepage.as_deref()),
+        ("Source", info.source_repo.as_deref()),
         ("Package ID", Some(info.id.as_str())),
     ];
     let mut out = std::io::stdout().lock();

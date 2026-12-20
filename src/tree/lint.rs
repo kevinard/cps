@@ -120,6 +120,7 @@ pub(crate) fn lint_tree(ctx: &TreeContext) -> Result<Vec<String>> {
     }
 
     lint_track_suffixes(ctx, &recipes_root, &mut errors)?;
+    errors.extend(crate::tree::updates::validate_updates_config(ctx)?);
     Ok(errors)
 }
 

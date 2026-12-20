@@ -34,6 +34,9 @@
 .B \&image
 \&Install published packages into a scratch image and verify runtime and pristine integrity
 .TP
+.B \&check\-updates
+\&Check recipes for newer upstream releases using nvchecker
+.TP
 .B \&help
 \&Print this message or the help of the given subcommand(s)
 .SH OPTIONS
@@ -260,6 +263,56 @@
 .TP
 .B \&\-\-root <ROOT>
 \&Scratch image root directory (default: .cache/image)
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps tree check\-updates"
+\&Check recipes for newer upstream releases using nvchecker
+.PP
+.B \&cps tree check\-updates [OPTIONS] [RECIPE]...
+.PP
+.B Arguments
+.TP
+.B \&[RECIPE]...
+\&Optional subset of recipes (CATEGORY/NAME) to check
+.PP
+.B Options
+.TP
+.B \&\-\-config <CONFIG>
+\&Path to repo.kdl (default: search current and parent directories)
+.TP
+.B \&\-\-cache <CACHE>
+\&Override the tree cache directory [default: $CPS_TREE_CACHE or .cache]
+.TP
+.B \&\-\-upstream <PUBLISHER=CACHE_DIR>
+\&Override an upstream publisher's cache directory (repeatable)
+.TP
+.B \&\-\-policy <PATH>
+\&Path to tree\-level updates.kdl policy (default: <tree>/updates.kdl if present)
+.TP
+.B \&\-\-keyfile <PATH>
+\&Path to an nvchecker keyfile (default: generated from GITHUB_TOKEN/GITLAB_TOKEN)
+.TP
+.B \&\-\-watchlist\-only
+\&Only check recipes listed in the watchlist of updates.kdl
+.TP
+.B \&\-\-format <FORMAT>
+\&Output format [default: text] [possible values: text, markdown, json]
+.TP
+.B \&\-\-check\-coverage
+\&Offline check: fail if any remote\-source recipe has no inferred or overridden rule
+.TP
+.B \&\-\-export\-config <PATH>
+\&Write the generated nvchecker.toml to PATH and exit without running nvchecker
+.TP
+.B \&\-j, \-\-jobs <JOBS>
+\&Maximum concurrent nvchecker requests [default: 20]
+.TP
+.B \&\-\-timeout <SECS>
+\&Per\-request HTTP timeout in seconds passed to nvchecker
+.TP
+.B \&\-\-fail\-on\-updates
+\&Exit with status 3 when updates are found
 .TP
 .B \&\-h, \-\-help
 \&Print help

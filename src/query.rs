@@ -1040,6 +1040,8 @@ pub(crate) struct PackageInfo {
     pub license: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
     /// Whether this manifest is the installed one rather than a catalog entry.
     pub installed: bool,
     /// The installed version when the manifest comes from a catalog.
@@ -1079,6 +1081,7 @@ pub(crate) fn package_info(root: &Path, spec: &str, source: ManifestSource) -> R
         summary: manifest.summary,
         license: manifest.license,
         homepage: manifest.homepage,
+        source_repo: manifest.source_repo,
         installed: is_installed && source != ManifestSource::Catalog,
         installed_version: installed
             .filter(|_| !is_installed || source == ManifestSource::Catalog)

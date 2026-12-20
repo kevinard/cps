@@ -12,6 +12,7 @@ pub(crate) mod build;
 pub(crate) mod bump;
 pub(crate) mod lint;
 pub(crate) mod tracks;
+pub(crate) mod updates;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

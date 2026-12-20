@@ -57,7 +57,7 @@ type annotations.
 **Order.** The `package` node's argument is the package name, followed by
 these properties in this order, each only when set: `publisher`, `version`,
 `upstream-version`, `architecture`, `requires-reboot=#true`, `summary`,
-`license`, `homepage`, `source-url`. Its children come in this order:
+`license`, `homepage`, `source-url`, `source-repo`. Its children come in this order:
 
 1. Dependencies in the order the manifest declares them: `require`,
    `require-capability`, `recommends`, `incorporate`, `exclude`,
