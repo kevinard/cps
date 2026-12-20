@@ -1918,16 +1918,27 @@ fn note_live_restage(discarded: bool) {
 }
 
 fn arm_restage() -> bool {
-    if fs::create_dir_all("/run/cps")
-        .and_then(|()| fs::write(RESTAGE_FLAG, b""))
-        .is_err()
-    {
+    arm_restage_at(
+        Path::new(RESTAGE_FLAG),
+        crate::systemd::restart_restage_timer,
+    )
+}
+
+/// Write `flag` and start the re-stage timer with `restart`. A refused start,
+/// such as a masked `cps-restage.timer`, removes the flag again so nothing
+/// re-stages in the background.
+fn arm_restage_at(flag: &Path, restart: impl FnOnce() -> bool) -> bool {
+    let written = flag
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(flag, b""));
+    if written.is_err() {
         return false;
     }
-    if crate::systemd::restart_restage_timer() {
+    if restart() {
         true
     } else {
-        let _ = fs::remove_file(RESTAGE_FLAG);
+        let _ = fs::remove_file(flag);
         false
     }
 }
@@ -2165,6 +2176,18 @@ fn fresh(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_restage_timer_leaves_nothing_scheduled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let flag = dir.path().join("cps/restage-pending");
+        // A masked cps-restage.timer refuses the restart.
+        assert!(!arm_restage_at(&flag, || false));
+        assert!(!flag.exists());
+        assert!(arm_restage_at(&flag, || true));
+        assert!(flag.exists());
+        Ok(())
+    }
 
     #[test]
     fn update_report_distinguishes_rollout_deferral_from_a_blocker() -> Result<()> {

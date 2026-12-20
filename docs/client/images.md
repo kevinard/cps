@@ -25,6 +25,7 @@ The transaction and recovery model below applies equally to
 - [Inspect transaction history](#inspect-transaction-history)
 - [Verify an image and locate its state](#verify-an-image-and-locate-its-state)
 - [Export an SBOM](#export-an-sbom)
+  - [Revisions and SBOM identity](#revisions-and-sbom-identity)
 - [Who may use an image](#who-may-use-an-image)
 - [Reconcile or remove packages](#reconcile-or-remove-packages)
 - [Repair files or restore vendor defaults](#repair-files-or-restore-vendor-defaults)
@@ -317,6 +318,42 @@ cps repo sbom --repo repo --trust-root canopa.trust.json --profile server
 For signed profiles that include companion publishers, pass repeatable
 `--companion REPO:TRUST_ROOT` arguments to `cps repo sbom`. Set
 `SOURCE_DATE_EPOCH` for reproducible timestamps across independent exports.
+
+### Revisions and SBOM identity
+
+An image revision is a local counter: it starts at `0` when the image is
+created and advances by one per committed transaction, and a staged trial
+continues its parent's count. Two hosts can share a revision and differ in
+every package, so compare package sets or SBOMs across hosts, never
+revisions. Each image and boot environment also has its own image ID.
+
+SBOM bytes depend only on these inputs:
+
+| Input | `--root` | `--lock` |
+| --- | --- | --- |
+| CPS version, `--format`, and timestamp (`SOURCE_DATE_EPOCH`, else the current time) | Yes | Yes |
+| Architecture and release profile name | Yes | Yes |
+| Each package's publisher, name, version, and manifest SHA-256 | Yes | Yes |
+| Image ID and revision | Yes | No |
+| Manifest metadata (summary, license, links) and resolved dependencies | Yes | No |
+| Catalog pin of each publisher | With `--include-provenance` | Yes |
+| Build attestation digests | With `--include-provenance` | No |
+
+The serial number and SPDX namespace derive from the same inputs. A `--root`
+export always differs between hosts because it names the image. To give
+every host with the same composition one blob, export from an image lock with
+a fixed timestamp and hash the file:
+
+```sh
+cps image lock --root / > host.lock.json
+SOURCE_DATE_EPOCH=0 cps image sbom --lock host.lock.json -o host.cdx.json
+sha256sum host.cdx.json
+```
+
+Hosts with the same packages, catalog pins, architecture, and profile then
+write identical bytes, provided they run the same CPS version. Keep the
+digest and the mapping from hosts to blobs outside CPS, and expect new
+digests after a CPS upgrade.
 
 ## Who may use an image
 

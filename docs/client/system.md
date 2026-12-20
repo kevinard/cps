@@ -14,6 +14,7 @@ journaled transaction model.
 - [Check updates and diagnose held packages](#check-updates-and-diagnose-held-packages)
 - [Live-only and unattended upgrades](#live-only-and-unattended-upgrades)
   - [Configure unattended upgrades](#configure-unattended-upgrades)
+  - [Let an external scheduler own upgrades](#let-an-external-scheduler-own-upgrades)
 - [Remove packages and select publishers](#remove-packages-and-select-publishers)
 - [Freeze packages and change settings](#freeze-packages-and-change-settings)
 - [How live changes apply](#how-live-changes-apply)
@@ -169,6 +170,36 @@ Explicit CLI flags (`--base-only`, `--no-stage`, `--dry-run`, `--no-refresh`,
 `--no-recommends`, `--force-rollout`) override `image.kdl` defaults. Timer
 scheduling (`OnCalendar`, `RandomizedDelaySec`) stays in `cps-upgrade.timer`
 via standard systemd drop-ins.
+
+### Let an external scheduler own upgrades
+
+An administrator, CI job, or fleet scheduler can decide when a host upgrades
+and reboots while CPS still applies the `unattended-upgrade` policy. Two units
+start upgrades on their own: `cps-upgrade.timer`, when enabled, and
+`cps-restage.timer`, which CPS starts itself after a live change discards an
+auto-staged trial. Turn both off, and keep `reboot "never"` (the default) so
+CPS never reboots or hands over by itself:
+
+```sh
+sudo systemctl disable --now cps-upgrade.timer
+sudo systemctl mask --now cps-restage.timer
+```
+
+The scheduler then runs the same steps on its own timing:
+
+```sh
+sudo cps upgrade --check --json   # exit 3: updates are ready
+sudo cps upgrade --unattended     # or: sudo systemctl start cps-upgrade.service
+sudo systemctl reboot             # or: sudo cps boot handover
+```
+
+With `cps-restage.timer` masked, a live change that discards an auto-staged
+trial cannot schedule a re-stage: CPS drops the request and prints
+`The next unattended upgrade will re-stage it.` Nothing upgrades until the
+scheduler runs `cps upgrade --unattended` again. Manual commands work as
+before. To keep a staged upgrade that live changes cannot discard, stage it
+with `sudo cps upgrade --yes` instead: a manual trial blocks live changes
+until the reboot or `sudo cps boot discard-trial`.
 
 ## Remove packages and select publishers
 

@@ -550,6 +550,7 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                 &profile,
                 catalog.as_deref(),
                 &companions,
+                &crate::csaf::deterministic_timestamp()?,
             )?;
             write_json_output(&document, output.as_deref())?;
         }
