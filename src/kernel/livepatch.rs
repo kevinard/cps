@@ -15,16 +15,18 @@ use rustix::fs::{FlockOperation, flock};
 use serde::Serialize;
 
 use crate::{
-    image::Image,
+    image::{Image, Installed},
     model::{Action, Node, validate_name as validate_package_name},
 };
 
 use super::{livepatch_build, pinned_file, pinned_reader};
 
+mod candidates;
+
 pub(super) const PACKAGE_DIR: &str = "usr/lib/livepatch";
 
+const SYSFS: &str = "/sys";
 const LIVEPATCH: &str = "/sys/kernel/livepatch";
-const SIGNATURE_ENFORCEMENT: &str = "/sys/module/module/parameters/sig_enforce";
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
@@ -40,6 +42,12 @@ pub(crate) enum Command {
     },
     /// Show the running kernel and its livepatch transitions
     Status {
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show installed livepatches for the running kernel build, their state, and activation order
+    Candidates {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -74,6 +82,7 @@ impl Command {
         match self {
             Self::Build(args) => args.run(),
             Self::Status { json } => status(&running_release()?, json),
+            Self::Candidates { json } => candidates::run(json),
             Self::Apply {
                 path,
                 sha256,
@@ -125,6 +134,14 @@ fn running_build_id() -> Result<String> {
     build_id()?.context("the running kernel has no exposed GNU build ID")
 }
 
+/// Whether `actions` install any module for `build_id`.
+fn has_module(actions: &[Action], build_id: &str) -> bool {
+    let prefix = format!("{PACKAGE_DIR}/{build_id}/");
+    actions
+        .iter()
+        .any(|action| matches!(action, Action::File { path, .. } if path.starts_with(&prefix)))
+}
+
 fn package_module<'a>(
     actions: &'a [Action],
     build_id: &str,
@@ -153,34 +170,51 @@ fn package_module<'a>(
     Ok(module)
 }
 
-fn installed_module(image: &Image, package: &str, build_id: &str) -> Result<(File, String)> {
-    validate_package_name(package)?;
-    image.require_clean()?;
-    let installed = image
-        .installed_package(package)?
-        .with_context(|| format!("package {package} is not installed"))?;
-    image.require_catalog_admission(package, &installed)?;
-    let (path, name, digest) = package_module(&installed.published.manifest.action, build_id)?;
+/// Find `installed`'s module for `build_id` and check its catalog admission,
+/// managed path and digest, every check that `apply-package` makes before
+/// loading it. Returns the checked bytes, sealed against later changes, and
+/// the module name. `Ok(None)` means the package has no module for this build.
+fn verified_module<'a>(
+    image: &Image,
+    package: &str,
+    installed: &'a Installed,
+    build_id: &str,
+) -> Result<Option<(File, &'a str)>> {
+    let actions = &installed.published.manifest.action;
+    if !has_module(actions, build_id) {
+        return Ok(None);
+    }
+    image.require_catalog_admission(package, installed)?;
+    let (path, name, sha256) = package_module(actions, build_id)?;
     let managed = image
         .managed_path(path)?
         .context("livepatch module is not managed by CPS")?;
     ensure!(
         managed.owners.contains(package)
             && !managed.preserve
-            && matches!(&managed.node, Node::File { sha256, .. } if sha256 == digest),
+            && matches!(&managed.node, Node::File { sha256: digest, .. } if digest == sha256),
         "installed livepatch path differs from package {package}"
     );
-    Ok((
-        pinned_reader(image.root.file(path)?, digest, path)?,
-        name.to_owned(),
-    ))
+    Ok(Some((
+        pinned_reader(image.root.file(path)?, sha256, path)?,
+        name,
+    )))
+}
+
+fn installed_module(image: &Image, package: &str, build_id: &str) -> Result<(File, String)> {
+    validate_package_name(package)?;
+    image.require_clean()?;
+    let installed = image
+        .installed_package(package)?
+        .with_context(|| format!("package {package} is not installed"))?;
+    let (file, name) = verified_module(image, package, &installed, build_id)?
+        .with_context(|| format!("package has no livepatch for kernel build {build_id}"))?;
+    Ok((file, name.to_owned()))
 }
 
 fn apply(mut module: File, expected_name: Option<&str>, timeout: u32) -> Result<()> {
-    let enforcement = fs::read_to_string(SIGNATURE_ENFORCEMENT)
-        .context("checking kernel module signature enforcement")?;
     ensure!(
-        enforcement.trim() == "Y",
+        signature_enforced(Path::new(SYSFS))?,
         "enable kernel module signature enforcement before applying a livepatch"
     );
     let release = running_release()?;
@@ -224,6 +258,13 @@ fn lock() -> Result<File> {
         .open("/run/cps-livepatch.lock")?;
     flock(&file, FlockOperation::LockExclusive).context("locking livepatch operations")?;
     Ok(file)
+}
+
+/// Whether the kernel under `sys` refuses unsigned modules.
+fn signature_enforced(sys: &Path) -> Result<bool> {
+    let enforcement = fs::read_to_string(sys.join("module/module/parameters/sig_enforce"))
+        .context("checking kernel module signature enforcement")?;
+    Ok(enforcement.trim() == "Y")
 }
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
@@ -271,42 +312,48 @@ pub(super) fn module_name(file: &mut File, release: &str) -> Result<String> {
     Ok(name.into())
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Patch {
     name: String,
     enabled: bool,
     transition: bool,
 }
 
-fn status(release: &str, json: bool) -> Result<()> {
-    let build_id = build_id()?;
-    let entries = match fs::read_dir(LIVEPATCH) {
-        Ok(entries) => Some(entries),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+/// The livepatches registered under `sys`, sorted by name, or `None` when
+/// the kernel does not expose Linux Livepatch.
+fn registered_patches(sys: &Path) -> Result<Option<Vec<Patch>>> {
+    let entries = match fs::read_dir(sys.join("kernel/livepatch")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("reading the running kernel's livepatches"),
     };
-    let supported = entries.is_some();
     let mut patches = Vec::new();
-    if let Some(entries) = entries {
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if let (Some(enabled), Some(transition)) = (
-                read_flag(&path.join("enabled"))?,
-                read_flag(&path.join("transition"))?,
-            ) {
-                patches.push(Patch {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    enabled,
-                    transition,
-                });
-            }
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if let (Some(enabled), Some(transition)) = (
+            read_flag(&path.join("enabled"))?,
+            read_flag(&path.join("transition"))?,
+        ) {
+            patches.push(Patch {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                enabled,
+                transition,
+            });
         }
     }
     patches.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Some(patches))
+}
+
+fn status(release: &str, json: bool) -> Result<()> {
+    let build_id = build_id()?;
+    let patches = registered_patches(Path::new(SYSFS))?;
+    let supported = patches.is_some();
+    let patches = patches.unwrap_or_default();
     if json {
         println!(
             "{}",
@@ -336,14 +383,24 @@ fn status(release: &str, json: bool) -> Result<()> {
 }
 
 fn build_id() -> Result<Option<String>> {
-    let bytes = match fs::read("/sys/kernel/notes") {
+    kernel_build_id(Path::new(SYSFS))
+}
+
+/// The GNU build ID of the kernel under `sys`.
+fn kernel_build_id(sys: &Path) -> Result<Option<String>> {
+    let bytes = match fs::read(sys.join("kernel/notes")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("reading the running kernel's ELF notes"),
     };
+    note_build_id(&bytes)
+}
+
+/// The GNU build ID among ELF note records, as Linux exports them in sysfs
+/// with four-byte alignment.
+fn note_build_id(bytes: &[u8]) -> Result<Option<String>> {
     let endian = NativeEndian::default();
-    // Linux exports these note records directly, with four-byte alignment.
-    let mut notes = NoteIterator::<elf::FileHeader64<NativeEndian>>::new(endian, 4, &bytes)?;
+    let mut notes = NoteIterator::<elf::FileHeader64<NativeEndian>>::new(endian, 4, bytes)?;
     while let Some(note) = notes.next()? {
         if note.name() == elf::ELF_NOTE_GNU && note.n_type(endian) == elf::NT_GNU_BUILD_ID {
             return Ok(Some(hex::encode(note.desc())));

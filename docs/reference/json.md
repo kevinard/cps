@@ -25,6 +25,7 @@ nothing matches.
 | `boot list` | An array of boot environments (`auto_staged` is `true` for unblessed auto-staged trials). `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |
 | `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff |
 | `kernel livepatch status` | The running kernel's `release`, `build_id` when available, `supported` flag, and `patches` with their `enabled` and `transition` flags |
+| `kernel livepatch candidates` | The `status` fields plus `signature_enforced`, `candidates`, `status`, `order`, and optional `reason`. See [Livepatch candidates](#livepatch-candidates) |
 | `image diff` | Both images' metadata and their package and path changes |
 | `image sbom`, `repo sbom` | Deterministic CycloneDX 1.6 (default) or SPDX 2.3 JSON SBOM for an installed image, image lock, catalog, or signed release profile |
 | `repo csaf` | CSAF 2.0 `csaf_vex` JSON document for a signed release profile's advisories and VEX statements |
@@ -47,3 +48,39 @@ core `--json` documents to key lists under
 documents cannot happen unnoticed. Files that CPS reads back, such as
 saved plans and image locks, carry their own `format` and are described in
 [Configuration and data formats](README.md#configuration-and-data-formats).
+
+## Livepatch candidates
+
+`cps kernel livepatch candidates --json` reports the installed livepatches for
+the running kernel's GNU build ID. It reads package metadata, module files,
+and sysfs, and never loads a module, so a scheduler can run it after every
+boot to decide whether activation must be repeated.
+
+Each entry in `candidates` describes one installed package with a module
+under `usr/lib/livepatch/BUILD_ID/`:
+
+| Field | Meaning |
+| --- | --- |
+| `package`, `id` | Package name and exact ID, `cps://PUBLISHER/NAME@VERSION` |
+| `module`, `path`, `sha256` | Module name (also its livepatch name in sysfs), installed path, and manifest digest |
+| `module_build_id` | GNU build ID of the installed module file |
+| `state` | `installed` (not loaded), `loaded` (loaded but not an enabled livepatch), `enabling`, `active`, or `disabling` |
+| `loaded_build_id`, `identity` | GNU build ID of the loaded module with this name, and `match`, `mismatch`, or `unknown` against the installed file. `null` when nothing is loaded |
+| `after` | Other candidates this one requires, which must be active first |
+| `excludes` | Packages this one excludes. A cumulative patch excludes the packages it supersedes |
+| `error` | Present when the catalog admission, managed path, digest, or module checks fail |
+
+The top-level `status` is one of:
+
+| `status` | Meaning |
+| --- | --- |
+| `none` | No installed package has a module for this kernel build |
+| `pending` | `order` lists the packages to activate with `cps kernel livepatch apply-package`, first to last; at least one is not active |
+| `active` | Every package in `order` is active, and each loaded module has its installed module's GNU build ID |
+| `ambiguous` | Metadata does not establish one compatible set, for example two candidates with no `require` between them, or installed candidates that exclude each other. `reason` explains |
+| `blocked` | A candidate failed verification, a different module with the same name is loaded, a module must be unloaded first, or the kernel lacks Livepatch or signature enforcement. `reason` explains |
+
+`order` is empty unless `status` is `pending` or `active`. `patches` lists
+every registered livepatch, including ones that no installed package owns,
+such as an older cumulative patch that the next activation replaces.
+

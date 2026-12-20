@@ -36,6 +36,9 @@
 .B \&status
 \&Show the running kernel and its livepatch transitions
 .TP
+.B \&candidates
+\&Show installed livepatches for the running kernel build, their state, and activation order
+.TP
 .B \&apply
 \&Load a kernel\-trusted livepatch and wait for the transition
 .TP
@@ -117,6 +120,18 @@
 \&Show the running kernel and its livepatch transitions
 .PP
 .B \&cps kernel livepatch status [OPTIONS]
+.PP
+.B Options
+.TP
+.B \&\-\-json
+\&Print JSON instead of text
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps kernel livepatch candidates"
+\&Show installed livepatches for the running kernel build, their state, and activation order
+.PP
+.B \&cps kernel livepatch candidates [OPTIONS]
 .PP
 .B Options
 .TP

@@ -325,8 +325,18 @@ cps kernel livepatch status
 `apply-package` takes a bare package name on a clean image and verifies the
 running kernel's build ID, module digest, signature enforcement, and catalog
 admission before loading. Installing and activating are separate steps, so
-re-activate after a reboot if the running kernel still needs the patch. Undo an
-active patch with `sudo cps kernel livepatch disable MODULE` (see
+re-activate after a reboot if the running kernel still needs the patch.
+
+To decide what to activate, for example from a scheduler after each boot, run
+`cps kernel livepatch candidates --json`. It makes the same checks without
+loading anything and lists the installed modules for the running build with
+their state (`installed`, `loaded`, or `active`). When its `status` is
+`pending`, apply each package in `order`; `active` means every module in the
+set is enabled and matches its installed bytes. Two installed patches for the
+same build need a `require` between them to set their order, or the report is
+`ambiguous` (see [Livepatch candidates](../reference/json.md#livepatch-candidates)).
+
+Undo an active patch with `sudo cps kernel livepatch disable MODULE` (see
 [cps-kernel(1)](../reference/man/cps-kernel.1) and
 [Build and publish a kernel livepatch](../publisher/publishing.md#build-and-publish-a-kernel-livepatch)).
 
