@@ -147,7 +147,11 @@ pub(crate) fn load_profile_packages(
     Ok(resolved)
 }
 
-/// Export signed advisories for `profile_name` as a CSAF 2.0 `csaf_vex` JSON document.
+/// Export signed advisories for `profile_name` as a CSAF 2.0 `csaf_vex` JSON
+/// document dated `generated_at` (see [`deterministic_timestamp`]). The same
+/// verified inputs, date, and CPS version always give the same document, so an
+/// offline recipient can check an export by regenerating it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn export_profile_csaf(
     repo: &Path,
     publisher: &str,
@@ -155,6 +159,7 @@ pub(crate) fn export_profile_csaf(
     profile_name: &str,
     catalog_hash: Option<&str>,
     companions: &[CompanionRepo],
+    generated_at: &str,
 ) -> Result<Value> {
     let key = read_trust_root(trust_root)?;
     let (mut catalog, hash) = read_verified_catalog(repo, publisher, &key, catalog_hash)?;
@@ -163,7 +168,6 @@ pub(crate) fn export_profile_csaf(
         .with_context(|| format!("profile {profile_name:?} not found in catalog {hash}"))?
         .clone();
     let packages = load_profile_packages(repo, &mut catalog, profile_name, &profile, companions)?;
-    let generated_at = deterministic_timestamp()?;
     build_csaf_document(
         publisher,
         catalog.track().as_str(),
@@ -172,7 +176,7 @@ pub(crate) fn export_profile_csaf(
         profile_name,
         &profile,
         &packages,
-        &generated_at,
+        generated_at,
     )
 }
 

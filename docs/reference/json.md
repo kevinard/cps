@@ -29,7 +29,7 @@ nothing matches.
 | `image diff` | Both images' metadata and their package and path changes |
 | `image sbom`, `repo sbom` | Deterministic CycloneDX 1.6 (default) or SPDX 2.3 JSON SBOM for an installed image, image lock, catalog, or signed release profile |
 | `repo csaf` | CSAF 2.0 `csaf_vex` JSON document for a signed release profile's advisories and VEX statements |
-| `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, `changes`, optional `payloads_cached` and `download_bytes` when updates are available, and optional `staged_trial` when a pending auto-staged trial already matches the planned upgrade, and optional `end_of_life`, an array of ended tracks with `publisher`, `track`, and `successor` |
+| `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, `changes`, optional `payloads_cached` and `download_bytes` when updates are available, optional `staged_trial` when a pending auto-staged trial already matches the planned upgrade, optional [`phased_update`](#phased-rollout-deferral) when a phased rollout defers the target profile, and optional `end_of_life`, an array of ended tracks with `publisher`, `track`, and `successor` |
 | `recipe order` | An array of recipes, each with its packages and the recipes it follows |
 | `recipe rebuilds` | The changed packages, the packages to rebuild, and their recipes |
 | `repo withdrawals`, `repo obsoletions` | The current catalog's withdrawn package IDs with their manifest digests, or its obsoleted package IDs |
@@ -84,3 +84,31 @@ The top-level `status` is one of:
 every registered livepatch, including ones that no installed package owns,
 such as an older cumulative patch that the next activation replaces.
 
+## Phased rollout deferral
+
+`upgrade --check` adds `phased_update` only when a
+[phased rollout](../publisher/profiles.md#phased-profile-updates) holds this
+image back from the target profile. `status` is then `deferred` and the exit
+status is `0`.
+
+| Field | Meaning |
+| --- | --- |
+| `publisher` | Primary publisher of the target profile |
+| `profile` | Release profile the image follows |
+| `catalog` | SHA-256 of the signed catalog that holds the target profile |
+| `percentage` | The target profile's signed `rollout-percentage` (`0` to `99`) |
+| `cohort` | This image's cohort for that target (`0` to `99`); the upgrade proceeds once `percentage` exceeds it |
+
+The cohort is a hash of the target publisher, profile name, roots,
+composition (manifest digests), and companion pins, together with the
+image's rollout identity: the ID of the image where its transaction history
+began. Boot environments and clones of one image keep that identity, so for
+one target they share a cohort. The percentage and catalog digest are left
+out, so widening a rollout without changing the composition keeps every
+cohort. A different target can place the same image in another cohort.
+
+The field is absent, and the rollout plays no part, when the image already
+has the target composition, when the profile has no `rollout-percentage` or
+sets `100`, or when the image has no installed packages. Those cases report
+`up_to_date` or `updates_available` as usual. `cps upgrade --force-rollout`
+applies a deferred target without changing the cohort.

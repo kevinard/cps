@@ -15,6 +15,7 @@ still allowing compatible local packages.
 - [Companion publishers](#companion-publishers)
 - [Phased profile updates](#phased-profile-updates)
 - [Security advisories](#security-advisories)
+  - [Verify a CSAF export offline](#verify-a-csaf-export-offline)
 
 ## Checking release composition
 
@@ -229,3 +230,40 @@ To export a profile's signed advisories as a CSAF 2.0 VEX JSON document (pass
 ```sh
 cps repo csaf --repo repo --trust-root canopa.trust.json --profile server
 ```
+
+### Verify a CSAF export offline
+
+A CSAF export carries no signature of its own. Instead it is reproducible:
+the same signed catalog, profile, companion catalogs, date, and CPS version
+always produce the same bytes. A recipient checks an export by regenerating
+it from verified inputs and comparing. The export names those inputs:
+
+| Input | Where the export records it |
+| --- | --- |
+| Signed catalog SHA-256 | `document.tracking.revision_history[0].summary` |
+| Publisher, track, profile, architecture | `document.publisher.name`, `document.notes[0].text` |
+| Date | `document.tracking.current_release_date` |
+| CPS version | `document.tracking.generator.engine.version` |
+| Companion catalogs | Pinned inside the signed profile |
+
+The recipient needs the publisher's trust root obtained out of band, a copy
+of the repository that still holds that catalog (a publisher repository or a
+synced client cache such as `/var/lib/cps/canopa`), a repository and trust
+root for each companion publisher, and the same CPS version. Name the
+profile you expect, not the one the export claims:
+
+```sh
+catalog=$(jq -r '.document.tracking.revision_history[0].summary | split(" ")[2]' export.json)
+date=$(jq -r .document.tracking.current_release_date export.json)
+SOURCE_DATE_EPOCH=$(date -d "$date" +%s) cps repo csaf --repo repo \
+    --trust-root canopa.trust.json --profile server --catalog "$catalog" \
+    -o regenerated.json
+cmp export.json regenerated.json
+```
+
+`cps repo csaf` verifies the catalog against the pinned trust root and each
+companion catalog against its pin, so a match proves the export is exactly
+what that signed profile says. `cmp` fails on any changed byte and on an
+export from another profile, catalog, or companion set. Compare the file as
+CPS wrote it: reformatting the JSON also fails. To send exports where no
+repository copy is available, sign the exported file with your own tooling.

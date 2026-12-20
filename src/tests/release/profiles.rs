@@ -2253,6 +2253,15 @@ publisher "canopa" {{
             published="2026-12-16T00:00:00Z" \
             summary="Memory safety fix" action="Restart server daemons"
     }}
+    profile "desktop" architecture="x86_64" {{
+        package "library/runtime@2.0.0-0"
+        package "library/unchanged@1.0.0-0"
+        advisory "CPS-2026-FIX-1" package="library/runtime" affected="<2.0.0-0" \
+            cve="CVE-2026-12345,GHSA-1111-2222-3333" severity="high" \
+            cvss="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" \
+            published="2026-12-16T00:00:00Z" \
+            summary="Memory safety fix" action="Restart server daemons"
+    }}
 }}
 "#
     ))?;
@@ -2266,8 +2275,22 @@ publisher "canopa" {{
     );
     assert_eq!(matching[0].fixed.as_ref().unwrap().to_string(), "2.0.0-0");
 
-    let csaf =
-        crate::export_profile_csaf(&f.repo, "canopa", &f.trust, "server", Some(&second), &[])?;
+    let export = |profile: &str, generated_at: &str| -> Result<Vec<u8>> {
+        let document = crate::export_profile_csaf(
+            &f.repo,
+            "canopa",
+            &f.trust,
+            profile,
+            Some(&second),
+            &[],
+            generated_at,
+        )?;
+        let mut bytes = serde_json::to_vec_pretty(&document)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    };
+    let exported = export("server", "2026-12-20T00:00:00Z")?;
+    let csaf: serde_json::Value = serde_json::from_slice(&exported)?;
     assert_eq!(csaf["document"]["csaf_version"], "2.0");
     assert_eq!(csaf["document"]["category"], "csaf_vex");
     let vulns = csaf["vulnerabilities"].as_array().unwrap();
@@ -2283,6 +2306,15 @@ publisher "canopa" {{
     assert!(vulns.iter().any(|v| {
         v["cve"] == "CVE-2026-88888" && v["product_status"]["under_investigation"].is_array()
     }));
+
+    // An offline recipient regenerates the export from the signed catalog it
+    // names, dated by its own tracking date, and compares bytes.
+    let date = csaf["document"]["tracking"]["current_release_date"]
+        .as_str()
+        .unwrap();
+    assert_eq!(export("server", date)?, exported);
+    // The same advisories under another profile do not match.
+    assert_ne!(export("desktop", date)?, exported);
     Ok(())
 }
 
@@ -2368,6 +2400,7 @@ publisher "canopa" {{
         "server",
         Some(&catalog_hash),
         &[],
+        "2026-12-20T00:00:00Z",
     )
     .unwrap_err();
     assert!(format!("{csaf_err:#}").contains("--companion"));
@@ -2402,6 +2435,7 @@ publisher "canopa" {{
         "server",
         Some(&catalog_hash),
         &companions,
+        "2026-12-20T00:00:00Z",
     )?;
     let products = csaf["product_tree"]["full_product_names"]
         .as_array()
