@@ -362,7 +362,12 @@ fn candidates(
 
 /// Spend the remaining attempts of an unselected systemd-boot trial so that
 /// `cps boot destroy` accepts it. systemd-boot never selects an exhausted entry.
-fn exhaust_trial(esp: &Path, volume: &BtrfsVolume, id: &str, dry_run: bool) -> Result<()> {
+pub(super) fn exhaust_trial(
+    esp: &Path,
+    volume: &BtrfsVolume,
+    id: &str,
+    dry_run: bool,
+) -> Result<()> {
     let esp = std::fs::canonicalize(esp).context("opening the EFI system partition")?;
     let session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {

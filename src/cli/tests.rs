@@ -13,6 +13,36 @@ fn command_line_is_consistent() {
 }
 
 #[test]
+fn prepared_trials_are_staged_selected_and_cancelled_by_plan_id() {
+    let id = "a".repeat(64);
+    for args in [
+        vec!["apply", "--no-select", "plan.json"],
+        vec!["boot", "activate", "--prepared", &id],
+        vec![
+            "boot",
+            "activate",
+            "--prepared",
+            &id,
+            "-n",
+            "--json",
+            "--paths",
+        ],
+        vec!["boot", "discard-trial", "--prepared", &id],
+        vec!["boot", "discard-trial"],
+    ] {
+        assert!(parse(&args).is_ok(), "{args:?}: {:?}", parse(&args));
+    }
+    for args in [
+        vec!["apply", "--no-select", "--dry-run", "plan.json"],
+        vec!["boot", "activate", "--prepared", &id, "before-update"],
+        vec!["boot", "activate", "--prepared", &id, "--root", "/volume/@"],
+        vec!["boot", "activate", "--prepared", &id, "--esp", "/efi"],
+    ] {
+        assert!(parse(&args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
 fn boot_activation_accepts_an_environment_or_explicit_root() {
     for args in [
         vec!["boot", "activate", "before-update"],

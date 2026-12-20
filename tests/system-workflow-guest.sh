@@ -10,6 +10,15 @@ environments() {
     cps boot list --esp /efi | $bb grep -vF 'Canopa backup'
 }
 
+# The boot loader configuration, entries, and boot files on the ESP.
+esp_state() {
+    find /efi/loader /efi/EFI -type f -exec sha256sum '{}' +
+}
+
+plan_id() {
+    cps status --json --plan "$1" | $bb sed -n 's/^ *"plan_id": "\([0-9a-f]*\)",$/\1/p'
+}
+
 newest_backup() {
     cps boot list --esp /efi | $bb awk -F '\t' '$5 ~ /^Canopa backup/ { print $3; exit }'
 }
@@ -337,6 +346,45 @@ fi
 cps upgrade --dry-run --save-plan /volume/@captures/upgrade.json
 cps status --json --plan /volume/@captures/upgrade.json | $bb grep -F '"phase": "planned"'
 cps status --json --plan /volume/@captures/upgrade.json --validate | $bb grep -F '"phase": "payload_validated"'
+
+# A prepared trial leaves the ESP, and so the next boot, as it was.
+esp_before=$(esp_state)
+cps apply --no-select /volume/@captures/upgrade.json | $bb grep -F 'Prepared trial '
+cps status --json --plan /volume/@captures/upgrade.json | $bb grep -F '"phase": "prepared_for_boot"'
+plan=$(plan_id /volume/@captures/upgrade.json)
+test -n "$plan"
+test -d "/volume/@captures/upgrade-$plan/root"
+test "$(esp_state)" = "$esp_before"
+test "$(environments)" = "$before"
+test ! -e /run/cps/finalize-trial
+cps status | $bb grep -Fx 'No reboot pending.'
+cps boot activate --prepared "$plan" --dry-run | $bb grep -F 'Would select cps-'
+test "$(esp_state)" = "$esp_before"
+# A live change after preparing refuses the selection.
+cps freeze --yes --reason 'Hold for the test' test/cps-demo
+cps unfreeze --yes test/cps-demo
+if cps boot activate --prepared "$plan" > /run/rejected 2>&1; then exit 1; fi
+$bb grep -F 'running system changed after trial' /run/rejected
+# Cancelling removes only the prepared root, and a repeat finds nothing.
+esp_before=$(esp_state)
+cps boot discard-trial --prepared "$plan" | $bb grep -F 'Cancelled prepared trial '
+test ! -e "/volume/@captures/upgrade-$plan"
+cps boot discard-trial --prepared "$plan" | $bb grep -Fx "No trial is prepared for plan $plan"
+test "$(esp_state)" = "$esp_before"
+test "$(environments)" = "$before"
+# Prepare again and select by plan ID.
+cps upgrade --dry-run --save-plan /volume/@captures/upgrade.json
+cps apply --no-select /volume/@captures/upgrade.json
+plan=$(plan_id /volume/@captures/upgrade.json)
+cps boot activate --prepared "$plan" | $bb grep -F 'Selected cps-'
+cps status --json --plan /volume/@captures/upgrade.json | $bb grep -F '"phase": "staged_for_boot"'
+test -e /run/cps/finalize-trial
+if cps boot discard-trial --prepared "$plan" > /run/rejected 2>&1; then exit 1; fi
+$bb grep -F 'is selected for the next boot' /run/rejected
+cps boot discard-trial | $bb grep -F 'Cancelled trial '
+test "$(environments)" = "$before"
+echo 'CPS_VM_SYSTEM: prepared, refused, cancelled, and selected a trial by plan ID'
+
 cps upgrade --yes --save-plan /volume/@captures/upgrade.json
 progress=$(cps status --json --plan /volume/@captures/upgrade.json)
 printf '%s\n' "$progress" | $bb grep -F '"phase": "staged_for_boot"'

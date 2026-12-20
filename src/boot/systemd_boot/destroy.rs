@@ -314,7 +314,7 @@ fn check_selection<'a>(
     Ok(selected)
 }
 
-fn check_inactive(root: &Root) -> Result<()> {
+pub(super) fn check_inactive(root: &Root) -> Result<()> {
     crate::mountinfo::offline_path(root)?;
     let device = root.as_file().metadata()?.dev();
     let number = format!("{}:{}", libc::major(device), libc::minor(device));
@@ -347,7 +347,7 @@ fn check_inactive(root: &Root) -> Result<()> {
     })
 }
 
-fn check_artifacts(esp: &Root, id: &str) -> Result<()> {
+pub(super) fn check_artifacts(esp: &Root, id: &str) -> Result<()> {
     let fat = super::is_fat(esp.as_file())?;
     let path = format!("EFI/cps/{id}");
     let directory = match esp.subdir(&path) {
@@ -371,7 +371,7 @@ fn check_artifacts(esp: &Root, id: &str) -> Result<()> {
     })
 }
 
-fn remove_artifacts(esp: &Root, id: &str) -> Result<()> {
+pub(super) fn remove_artifacts(esp: &Root, id: &str) -> Result<()> {
     let path = format!("EFI/cps/{id}");
     match esp.dir(&path) {
         Ok(directory) => {

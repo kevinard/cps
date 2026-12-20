@@ -23,7 +23,7 @@ nothing matches.
 | `publisher set-track --json` | An array of the installed packages the new track would downgrade: `name`, `installed`, and `available` (`null` when the track does not offer the package) |
 | `publisher mirror list`, `publisher mirror rank` | Mirror candidates per publisher with source, status, timestamp, and latency |
 | `boot list` | An array of boot environments (`auto_staged` is `true` for unblessed auto-staged trials). `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |
-| `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff |
+| `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff. With `--prepared PLAN_ID`, `target` is the prepared trial's boot entry ID and `diff` compares the running system with it |
 | `kernel livepatch status` | The running kernel's `release`, `build_id` when available, `supported` flag, and `patches` with their `enabled` and `transition` flags |
 | `kernel livepatch candidates` | The `status` fields plus `signature_enforced`, `candidates`, `status`, `order`, and optional `reason`. See [Livepatch candidates](#livepatch-candidates) |
 | `image diff` | Both images' metadata and their package and path changes |

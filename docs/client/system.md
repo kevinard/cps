@@ -23,6 +23,7 @@ journaled transaction model.
   - [Apply a livepatch](#apply-a-livepatch)
 - [Recover an interrupted change](#recover-an-interrupted-change)
 - [Follow a saved plan](#follow-a-saved-plan)
+  - [Prepare a trial without selecting it](#prepare-a-trial-without-selecting-it)
 - [Repair, restore defaults, and verify](#repair-restore-defaults-and-verify)
 - [Install a package's build dependencies](#install-a-packages-build-dependencies)
 
@@ -374,6 +375,38 @@ and inspect a plan's phase with `cps status --plan upgrade.json` (`--json` and
 change to `/` or a live plan that now requires a reboot (see
 [cps-apply(1)](../reference/man/cps-apply.1) and
 [cps-status(1)](../reference/man/cps-status.1)).
+
+### Prepare a trial without selecting it
+
+A staged plan normally becomes a trial selected for the next boot, so any
+restart activates it. To do the slow work first and choose the reboot later,
+for example before draining a server, stage the plan without selecting it:
+
+```sh
+sudo cps apply --no-select upgrade.json
+cps status --plan upgrade.json --json
+sudo cps boot activate --prepared PLAN_ID --dry-run
+sudo cps boot activate --prepared PLAN_ID
+```
+
+`--no-select` snapshots, applies, and verifies the trial, then prints its boot
+entry ID and the plan ID. The plan ID is also `plan_id` in
+`cps status --plan PLAN --json`, whose `phase` is `prepared_for_boot` until the
+trial is selected and `staged_for_boot` after. Nothing changes on the EFI
+system partition until then, so a restart boots the current system.
+
+`boot activate --prepared` checks the trial again, registers it, and selects it
+for the next boot. `--dry-run` runs the same checks without selecting it and
+prints the package changes (`--json` gives the shape of `boot activate
+--dry-run`). Selection is refused when the running image or its revision
+changed after staging, for example after a live change, or when the staged root
+fails verification; prepare the plan again in that case.
+
+Cancel a prepared trial with `sudo cps boot discard-trial --prepared PLAN_ID`.
+It removes only that trial, never another one, and leaves the boot selection
+unchanged. After an interrupted `--no-select`, selection, or cancellation,
+running it again finishes the cleanup. It refuses once the trial is selected;
+use plain `cps boot discard-trial` then.
 
 ## Repair, restore defaults, and verify
 

@@ -235,6 +235,9 @@
 .B \&\-\-btrfs\-volume <BTRFS_VOLUME>
 \&Mounted Btrfs top\-level volume holding the roots (default: from \-\-config)
 .TP
+.B \&\-\-prepared <PLAN_ID>
+\&Select the trial that `cps apply \-\-no\-select` prepared for this plan ID
+.TP
 .B \&\-n, \-\-dry\-run
 \&Compare the configured default with the environment without changing boot selection
 .TP
@@ -344,6 +347,9 @@
 .TP
 .B \&\-\-config <CONFIG>
 \&[default: /etc/cps/image.kdl]
+.TP
+.B \&\-\-prepared <PLAN_ID>
+\&Only remove the unselected trial that `cps apply \-\-no\-select` prepared for this plan ID
 .TP
 .B \&\-h, \-\-help
 \&Print help
