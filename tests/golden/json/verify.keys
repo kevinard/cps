@@ -1,2 +1,5 @@
+[].code
 [].is_error
 [].message
+[].packages.[]
+[].path

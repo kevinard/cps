@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::{
     Plan, Request, apply, apply::apply_with, create_image, model::digest, plan, publish,
-    test_support::*, verify,
+    test_support::*, verify, verify::Code,
 };
 
 pub(crate) const INTERRUPTED: i32 = 86;
@@ -847,19 +847,44 @@ fn pristine_verification_checks_the_complete_offline_root() -> Result<()> {
     let normal = verify(&f.root)?;
     assert_eq!(normal.len(), 1);
     assert!(!normal[0].is_error);
+    assert_eq!(normal[0].code, Code::ConfigModified);
     let pristine = crate::verify_pristine(&f.root)?;
     assert_eq!(pristine.len(), 5);
-    for detail in [
-        CONFIG,
-        "usr: content, type, or metadata differs",
-        "unmanaged path \"unowned\"",
-        "unexpected hard link",
-        "unexpected extended attributes",
+    for (code, path, packages, detail) in [
+        (Code::Content, CONFIG, &["test/pristine"][..], CONFIG),
+        (
+            Code::Mode,
+            "usr",
+            // Implicit parent directories have no owning package.
+            &[],
+            "usr: content, type, or metadata differs",
+        ),
+        (
+            Code::Unmanaged,
+            "unowned",
+            &[],
+            "unmanaged path \"unowned\"",
+        ),
+        (
+            Code::LinkCount,
+            COMPOSITOR,
+            &["test/pristine"],
+            "unexpected hard link",
+        ),
+        (
+            Code::Xattrs,
+            COMPOSITOR,
+            &["test/pristine"],
+            "unexpected extended attributes",
+        ),
     ] {
         assert!(
-            pristine
-                .iter()
-                .any(|finding| finding.is_error && finding.message.contains(detail))
+            pristine.iter().any(|finding| finding.is_error
+                && finding.code == code
+                && finding.path.as_deref() == Some(path)
+                && finding.packages == packages
+                && finding.message.contains(detail)),
+            "{code:?} {path}: {pristine:?}"
         );
     }
     fs::remove_file(alias)?;
@@ -868,6 +893,48 @@ fn pristine_verification_checks_the_complete_offline_root() -> Result<()> {
     fs::set_permissions(&usr, fs::Permissions::from_mode(0o755))?;
     fs::write(&config, "vendor")?;
     assert!(crate::verify_pristine(&f.root)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn verification_findings_name_their_check_path_and_packages() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let f = Fixture::new()?;
+    let mut actions = String::new();
+    for name in ["mode", "content", "missing", "type"] {
+        actions += &f.file(&format!("usr/bin/{name}"), name, "0755", "")?;
+    }
+    actions += "    symlink \"usr/bin/link\" target=\"mode\"\n";
+    f.package("test/tool", "1.0.0-0", actions)?;
+    f.create()?;
+    install(&f.root, "test/tool")?;
+    let bin = f.root.join("usr/bin");
+    fs::set_permissions(bin.join("mode"), fs::Permissions::from_mode(0o700))?;
+    fs::write(bin.join("content"), "edited")?;
+    fs::remove_file(bin.join("missing"))?;
+    fs::remove_file(bin.join("type"))?;
+    fs::create_dir(bin.join("type"))?;
+    fs::remove_file(bin.join("link"))?;
+    symlink("content", bin.join("link"))?;
+
+    let findings = verify(&f.root)?
+        .into_iter()
+        .map(|finding| {
+            assert!(finding.is_error);
+            assert_eq!(finding.packages, ["test/tool"]);
+            (finding.path.unwrap(), finding.code)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let expected = [
+        ("usr/bin/content", Code::Content),
+        ("usr/bin/link", Code::Content),
+        ("usr/bin/missing", Code::Missing),
+        ("usr/bin/mode", Code::Mode),
+        ("usr/bin/type", Code::Type),
+    ]
+    .map(|(path, code)| (path.to_owned(), code));
+    assert_eq!(findings, BTreeMap::from(expected));
     Ok(())
 }
 
@@ -3665,11 +3732,11 @@ fn install_upgrade_and_resume_offline() -> Result<()> {
     assert!(findings[0].message.contains("locally modified config"));
 
     fs::write(f.root.join(PLUGIN), "unexpected change")?;
-    assert!(
-        verify(&f.root)?
-            .iter()
-            .any(|finding| finding.is_error && finding.message.contains(PLUGIN))
-    );
+    assert!(verify(&f.root)?.iter().any(|finding| finding.is_error
+        && finding.code == Code::Content
+        && finding.path.as_deref() == Some(PLUGIN)
+        && finding.packages == ["desktop/plugin"]
+        && finding.message.contains(PLUGIN)));
     Ok(())
 }
 

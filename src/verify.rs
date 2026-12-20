@@ -17,10 +17,98 @@ use crate::{
     repo::profiles::runtime::{self, DEFAULT_LIBRARY_DIRS},
 };
 
+/// One result of a verification. `cps verify --json` prints these as is, so
+/// field names and [`Code`] values are a stable interface.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct Finding {
+    pub code: Code,
     pub is_error: bool,
     pub message: String,
+    /// The image path the finding is about, relative to the image root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The installed packages that manage `path`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+}
+
+/// What a finding is about. Each code is either always an error or always a
+/// note, so `is_error` follows from it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Code {
+    /// The installed packages do not satisfy their dependencies.
+    Dependencies,
+    /// The path ownership index differs from the installed manifests.
+    PathIndex,
+    /// A system command staged an /etc merge that has not run.
+    EtcMerge,
+    /// A managed path is absent.
+    Missing,
+    /// A managed path has another file type.
+    Type,
+    /// A file's contents or a symbolic link's target differ.
+    Content,
+    /// A file's or directory's permission bits differ.
+    Mode,
+    /// The owner or group differs.
+    Ownership,
+    /// A file's capabilities differ.
+    Capabilities,
+    /// A path is not the hard link its manifest declares.
+    Hardlink,
+    /// CPS could not inspect a managed path.
+    Unreadable,
+    /// A preserved configuration file was edited locally.
+    ConfigModified,
+    /// A preserved configuration file was removed locally.
+    ConfigRemoved,
+    /// Pristine only: a path that no package, trigger, or action owns.
+    Unmanaged,
+    /// Pristine only: a regular file has unexpected hard links.
+    LinkCount,
+    /// Pristine only: extended attributes other than an SELinux label or
+    /// declared file capabilities.
+    Xattrs,
+    /// Pristine only: an entry inside the /var mount point.
+    VarNotEmpty,
+    /// Pristine only: the /var mount point is missing.
+    VarMissing,
+}
+
+impl Code {
+    fn is_error(self) -> bool {
+        !matches!(self, Self::ConfigModified | Self::ConfigRemoved)
+    }
+}
+
+impl Finding {
+    fn new(code: Code, message: String) -> Self {
+        Self {
+            code,
+            is_error: code.is_error(),
+            message,
+            path: None,
+            packages: Vec::new(),
+        }
+    }
+
+    /// A finding about `path`, which `packages` manage.
+    fn at(code: Code, message: String, path: &str, packages: &BTreeSet<String>) -> Self {
+        Self {
+            path: Some(path.to_owned()),
+            packages: packages.iter().cloned().collect(),
+            ..Self::new(code, message)
+        }
+    }
+
+    /// A finding about an unowned `path`.
+    fn unowned(code: Code, message: String, path: &str) -> Self {
+        Self {
+            path: Some(path.to_owned()),
+            ..Self::new(code, message)
+        }
+    }
 }
 
 /// How a check compares regular files with their manifests.
@@ -182,10 +270,7 @@ pub(crate) fn verify_image_quick(image: &Image) -> Result<Vec<Finding>> {
     image.require_clean()?;
     let mut findings = check_image(image, false, true)?;
     if let Some(message) = crate::boot::etc_merge::missing_merge(image)? {
-        findings.push(Finding {
-            is_error: true,
-            message,
-        });
+        findings.push(Finding::new(Code::EtcMerge, message));
     }
     Ok(findings)
 }
@@ -296,31 +381,28 @@ fn check_state(
     let mut fresh = BTreeMap::new();
     let mut stale = BTreeSet::new();
     if let Err(error) = check_dependencies(&state.installed) {
-        findings.push(Finding {
-            is_error: true,
-            message: error.to_string(),
-        });
+        findings.push(Finding::new(Code::Dependencies, error.to_string()));
     }
     if expected != state.paths {
-        findings.push(Finding {
-            is_error: true,
-            message: "path ownership index differs from installed manifests".into(),
-        });
+        findings.push(Finding::new(
+            Code::PathIndex,
+            "path ownership index differs from installed manifests".into(),
+        ));
     }
     for (path, managed) in &expected {
         if !include(path) {
             continue;
         }
         validate_path(path)?;
+        let finding = |code, message| Finding::at(code, message, path, &managed.owners);
         if let Node::Hardlink { target } = &managed.node {
-            let message = match root.hardlink_matches(path, target) {
+            findings.push(match root.hardlink_matches(path, target) {
                 Ok(true) => continue,
-                Ok(false) => format!("{path}: expected a hard link to {target}"),
-                Err(error) => format!("{path}: {error:#}"),
-            };
-            findings.push(Finding {
-                is_error: true,
-                message,
+                Ok(false) => finding(
+                    Code::Hardlink,
+                    format!("{path}: expected a hard link to {target}"),
+                ),
+                Err(error) => finding(Code::Unreadable, format!("{path}: {error:#}")),
             });
             continue;
         }
@@ -341,10 +423,7 @@ fn check_state(
         let observed = match observed {
             Ok(node) => node,
             Err(error) => {
-                findings.push(Finding {
-                    is_error: true,
-                    message: format!("{path}: {error:#}"),
-                });
+                findings.push(finding(Code::Unreadable, format!("{path}: {error:#}")));
                 continue;
             }
         };
@@ -353,12 +432,12 @@ fn check_state(
         {
             continue;
         }
-        let reason = match (&managed.node, &observed) {
+        let (code, reason) = match (&managed.node, &observed) {
             (_, None) if !pristine && managed.preserve => {
-                findings.push(Finding {
-                    is_error: false,
-                    message: format!("locally removed config {path}"),
-                });
+                findings.push(finding(
+                    Code::ConfigRemoved,
+                    format!("locally removed config {path}"),
+                ));
                 continue;
             }
             (
@@ -381,17 +460,17 @@ fn check_state(
                 && (mode, owner, group, capabilities)
                     == (actual_mode, actual_owner, actual_group, actual_capabilities) =>
             {
-                findings.push(Finding {
-                    is_error: false,
-                    message: format!("locally modified config {path}"),
-                });
+                findings.push(finding(
+                    Code::ConfigModified,
+                    format!("locally modified config {path}"),
+                ));
                 continue;
             }
-            (_, None) => "missing".to_owned(),
+            (_, None) => (Code::Missing, "missing".to_owned()),
             (file @ Node::File { .. }, Some(observed @ Node::File { .. }))
                 if file.capabilities() != observed.capabilities() =>
             {
-                "file capabilities differ".to_owned()
+                (Code::Capabilities, "file capabilities differ".to_owned())
             }
             (expected, Some(observed))
                 if expected.ownership().is_some_and(|(owner, group)| {
@@ -404,14 +483,17 @@ fn check_state(
                         .map(|(owner, group)| format!("{owner}:{group}"))
                         .unwrap_or_default()
                 };
-                format!("owned by {}, expected {}", show(observed), show(expected))
+                (
+                    Code::Ownership,
+                    format!("owned by {}, expected {}", show(observed), show(expected)),
+                )
             }
-            _ => "content, type, or metadata differs".to_owned(),
+            (expected, Some(observed)) => (
+                difference(expected, observed),
+                "content, type, or metadata differs".to_owned(),
+            ),
         };
-        findings.push(Finding {
-            is_error: true,
-            message: format!("{path}: {reason}"),
-        });
+        findings.push(finding(code, format!("{path}: {reason}")));
     }
     if pristine {
         let aliases = hardlink_groups(&expected);
@@ -425,14 +507,15 @@ fn check_state(
             Ok(directory) => {
                 for entry in fs::read_dir(Root::fd_path(&directory))? {
                     let name = entry?.file_name();
-                    findings.push(Finding {
-                        is_error: true,
-                        message: format!(
-                            "unexpected path \"{var}/{}\": an inactive root leaves /var empty \
-                             for tmpfiles.d to populate at boot",
-                            name.to_string_lossy()
+                    let name = name.to_string_lossy();
+                    findings.push(Finding::unowned(
+                        Code::VarNotEmpty,
+                        format!(
+                            "unexpected path \"{var}/{name}\": an inactive root leaves /var empty \
+                             for tmpfiles.d to populate at boot"
                         ),
-                    });
+                        &format!("{var}/{name}"),
+                    ));
                 }
             }
             // An installer may already have mounted the /var subvolume
@@ -444,10 +527,11 @@ fn check_state(
                     Some(&(Errno::NOENT | Errno::NOTDIR | Errno::LOOP))
                 ) =>
             {
-                findings.push(Finding {
-                    is_error: true,
-                    message: format!("missing directory {var:?}, the mount point of /var"),
-                });
+                findings.push(Finding::unowned(
+                    Code::VarMissing,
+                    format!("missing directory {var:?}, the mount point of /var"),
+                    var,
+                ));
             }
             Err(error) => return Err(error).context("inspecting the /var mount point"),
         }
@@ -468,10 +552,11 @@ fn check_state(
                     if actions.covers(path, entry, kind) {
                         return Ok(true);
                     }
-                    findings.push(Finding {
-                        is_error: true,
-                        message: format!("unmanaged path {path:?}"),
-                    });
+                    findings.push(Finding::unowned(
+                        Code::Unmanaged,
+                        format!("unmanaged path {path:?}"),
+                        path,
+                    ));
                     return Ok(false);
                 };
                 let file = match &managed.node {
@@ -483,22 +568,26 @@ fn check_state(
                     && !matches!(managed.node, Node::Hardlink { .. })
                     && info.st_nlink as usize != links
                 {
-                    findings.push(Finding {
-                        is_error: true,
-                        message: format!(
+                    findings.push(Finding::at(
+                        Code::LinkCount,
+                        format!(
                             "unexpected hard link count at {path:?}: expected {links}, found {}",
                             info.st_nlink
                         ),
-                    });
+                        path,
+                        &managed.owners,
+                    ));
                 }
                 if matches!(kind, FileType::RegularFile | FileType::Directory)
                     && Root::has_xattrs(entry, file.node.capabilities().is_some())
                         .with_context(|| format!("listing attributes at {path:?}"))?
                 {
-                    findings.push(Finding {
-                        is_error: true,
-                        message: format!("unexpected extended attributes at {path:?}"),
-                    });
+                    findings.push(Finding::at(
+                        Code::Xattrs,
+                        format!("unexpected extended attributes at {path:?}"),
+                        path,
+                        &managed.owners,
+                    ));
                 }
                 Ok(true)
             },
@@ -509,4 +598,47 @@ fn check_state(
         observed: fresh,
         stale,
     })
+}
+
+/// The first of type, content, mode, and ownership in which a managed node
+/// and what is on disk differ.
+fn difference(expected: &Node, observed: &Node) -> Code {
+    match (expected, observed) {
+        (
+            Node::File {
+                sha256, size, mode, ..
+            },
+            Node::File {
+                sha256: actual_sha256,
+                size: actual_size,
+                mode: actual_mode,
+                ..
+            },
+        ) => {
+            if (sha256, size) != (actual_sha256, actual_size) {
+                Code::Content
+            } else if mode != actual_mode {
+                Code::Mode
+            } else {
+                Code::Ownership
+            }
+        }
+        (
+            Node::Dir { mode, .. },
+            Node::Dir {
+                mode: actual_mode, ..
+            },
+        ) if mode != actual_mode => Code::Mode,
+        (
+            Node::Symlink { target, .. },
+            Node::Symlink {
+                target: actual_target,
+                ..
+            },
+        ) if target != actual_target => Code::Content,
+        (Node::Dir { .. }, Node::Dir { .. }) | (Node::Symlink { .. }, Node::Symlink { .. }) => {
+            Code::Ownership
+        }
+        _ => Code::Type,
+    }
 }
