@@ -258,6 +258,19 @@ pub(super) enum ConfigCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Compare preserved configuration files with their packaged defaults
+    #[command(after_help = "\
+Reports every preserved configuration path that installed packages manage as
+unchanged, modified, deleted, or unreadable, whether or not a vendor update is
+pending. Files that no package manages are not listed. Exits with 3 when any
+path is not unchanged.")]
+    Status {
+        #[command(flatten)]
+        image: Image,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare a preserved configuration file with its verified pending vendor copy
     Diff {
         #[command(flatten)]
@@ -335,6 +348,32 @@ pub(super) fn run_config(command: ConfigCommand) -> Result<Exit> {
                 Some(1) => Ok(Exit::Found),
                 _ => anyhow::bail!("configuration diff failed with {status}"),
             };
+        }
+        ConfigCommand::Status { image, json } => {
+            let rows = crate::plan::config_status(&image.root)?;
+            let drift = rows
+                .iter()
+                .any(|row| row.state != crate::plan::ConfigState::Unchanged);
+            if json {
+                print_json(&rows)?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "STATE\tUPDATE\tPATH\tPACKAGES")?;
+                for row in &rows {
+                    let update = if row.update_pending { "pending" } else { "-" };
+                    writeln!(
+                        out,
+                        "{}\t{update}\t{}\t{}",
+                        row.state.as_str(),
+                        row.path,
+                        row.packages.join(", ")
+                    )?;
+                    if let Some(error) = &row.error {
+                        eprintln!("warning: {}: {error}", row.path);
+                    }
+                }
+            }
+            return Ok(if drift { Exit::Found } else { Exit::Ok });
         }
         ConfigCommand::List { image, json } => {
             let root = image.root;

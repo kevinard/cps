@@ -44,7 +44,7 @@ enum Command {
         #[command(subcommand)]
         command: config::MediatorCommand,
     },
-    /// Review and resolve pending changes to preserved configuration
+    /// Review preserved configuration and resolve pending changes to it
     Config {
         #[command(subcommand)]
         command: config::ConfigCommand,
@@ -286,6 +286,7 @@ impl Command {
                 }
                 | Self::Config {
                     command: config::ConfigCommand::List { .. }
+                        | config::ConfigCommand::Status { .. }
                         | config::ConfigCommand::Diff { .. }
                 }
                 | Self::Trigger {

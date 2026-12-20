@@ -18,6 +18,7 @@ nothing matches.
 | `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision and pending transaction (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, optional `prefetched_upgrade` with `base_revision`, `packages`, `summary`, `reboot_required`, and optional `reboot_reason`, `publishers`, `publisher_error`, and `end_of_life` on a live host; `end_of_life` has the shape of the `upgrade --check` field); `status --plan PLAN` prints `TransactionProgress` |
 | `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
+| `config status` | An array of preserved configuration paths: `path`, `state`, `packages`, `update_pending`, and `error` when `state` is `unreadable`. See [Configuration status](#configuration-status) |
 | `trigger list` | An array of active triggers: `trigger` (`PACKAGE:NAME`), `watch`, and `outputs` |
 | `publisher list` | An array of publishers: `name`, `repository`, `track` |
 | `publisher set-track --json` | An array of the installed packages the new track would downgrade: `name`, `installed`, and `available` (`null` when the track does not offer the package) |
@@ -112,3 +113,23 @@ has the target composition, when the profile has no `rollout-percentage` or
 sets `100`, or when the image has no installed packages. Those cases report
 `up_to_date` or `updates_available` as usual. `cps upgrade --force-rollout`
 applies a deferred target without changing the cohort.
+
+## Configuration status
+
+`cps config status --json` prints one entry for each path that an installed
+package marks as preserved configuration (`preserve=#true`), sorted by path:
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The path, relative to the image root |
+| `state` | `unchanged`, `modified`, `deleted`, or `unreadable`, compared with the default that the package's verified manifest declares |
+| `packages` | The names of the installed packages that manage the path |
+| `update_pending` | `true` when an upgrade staged a vendor copy that `cps config resolve` has not resolved |
+| `error` | Present only when `state` is `unreadable`: why CPS could not inspect the path |
+
+`modified` covers contents, file type, mode, owner, and group. The state
+compares with the current default even when no vendor update exists, so a
+local edit stays `modified` across upgrades that leave the file alone. The
+document never includes file contents or digests, and it does not cover
+files that no package manages. The `state` values are a stable set; a
+release may add values.

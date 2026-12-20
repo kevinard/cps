@@ -56,6 +56,79 @@ pub(crate) fn list_config_updates(root: &Path) -> Result<Vec<ConfigUpdate>> {
         .collect())
 }
 
+/// How a preserved configuration file compares with the default that its
+/// verified package manifest declares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConfigState {
+    Unchanged,
+    /// Its contents, type, mode, owner, or group differ.
+    Modified,
+    Deleted,
+    /// CPS could not inspect it.
+    Unreadable,
+}
+
+impl ConfigState {
+    /// The name that JSON output uses too.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// The state of one preserved configuration path, as `config status` prints it.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigStatus {
+    pub path: String,
+    pub state: ConfigState,
+    /// The installed packages that manage the path.
+    pub packages: Vec<String>,
+    /// Whether a vendor copy awaits `config resolve`.
+    pub update_pending: bool,
+    /// Why an unreadable path could not be inspected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Compare every preserved configuration path of the installed packages with
+/// its packaged default, whether or not a vendor update is pending. Paths
+/// that no package manages are out of scope.
+pub(crate) fn config_status(root: &Path) -> Result<Vec<ConfigStatus>> {
+    let image = Image::open_query(root)?;
+    image.require_clean()?;
+    let state = image.state()?;
+    let paths = manifest_paths(&state)?;
+    ensure!(
+        paths == state.paths,
+        "path ownership index differs from installed manifests"
+    );
+    let pending = updates(&state.settings, &paths)?;
+    Ok(paths
+        .iter()
+        .filter(|(_, managed)| managed.preserve)
+        .map(|(path, managed)| {
+            let (state, error) = match image.root.inspect(path) {
+                Ok(None) => (ConfigState::Deleted, None),
+                Ok(Some(node)) if node == managed.node => (ConfigState::Unchanged, None),
+                Ok(Some(_)) => (ConfigState::Modified, None),
+                Err(error) => (ConfigState::Unreadable, Some(format!("{error:#}"))),
+            };
+            ConfigStatus {
+                path: path.clone(),
+                state,
+                packages: managed.owners.iter().cloned().collect(),
+                update_pending: pending.contains_key(path),
+                error,
+            }
+        })
+        .collect())
+}
+
 /// Copy the local and verified vendor inputs for a pending configuration diff.
 /// Both outputs must be empty and the vendor output must be readable for hashing.
 pub(crate) fn config_diff_inputs(
