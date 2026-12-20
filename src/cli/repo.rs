@@ -19,6 +19,13 @@ mod client;
 pub(super) use client::MirrorAuthArgs;
 mod server;
 
+const DEBUGINFOD_EXAMPLES: &str = "Examples:
+  cps repo debuginfod --repo /srv/cps/canopa --trust-root canopa-trust.json \\
+      -o /srv/cps-www/debuginfod
+
+Run it after each publication: it writes only new files. Serve the directory
+over HTTPS and point clients at it with DEBUGINFOD_URLS.";
+
 const BRANCH_EXAMPLES: &str = "Examples:
   cps repo branch --repo /srv/cps/canopa-2027 --from /srv/cps/canopa \\
       --catalog \"$(cat /srv/cps/canopa/current)\" --track 2027 --key catalog.der
@@ -249,6 +256,18 @@ pub(super) enum RepoCommand {
         /// Write the JSON document to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Write a static debuginfod tree of the ELF files in the current catalog
+    #[command(after_help = DEBUGINFOD_EXAMPLES)]
+    Debuginfod {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Pinned trust root of the publisher, which also names it
+        #[arg(long)]
+        trust_root: PathBuf,
+        /// Directory to create or update, served as the debuginfod URL
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// Check that every object a signed catalog reaches is present and intact
     Verify {
@@ -553,6 +572,28 @@ pub(super) fn run(command: RepoCommand) -> Result<()> {
                 &crate::csaf::deterministic_timestamp()?,
             )?;
             write_json_output(&document, output.as_deref())?;
+        }
+        RepoCommand::Debuginfod {
+            repo,
+            trust_root,
+            output,
+        } => {
+            let export = crate::export_debuginfod(
+                &repo,
+                &pinned_publisher(&trust_root)?,
+                &trust_root,
+                &output,
+            )?;
+            for conflict in &export.conflicts {
+                eprintln!(
+                    "Warning: {} of {} has the build ID of payload {}; buildid/{} keeps serving it",
+                    conflict.path, conflict.package, conflict.kept, conflict.endpoint
+                );
+            }
+            println!(
+                "Wrote {} of {} debuginfod files for catalog {}",
+                export.written, export.endpoints, export.catalog
+            );
         }
         RepoCommand::Verify {
             repo,

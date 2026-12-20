@@ -73,6 +73,9 @@
 .B \&csaf
 \&Export signed release profile advisories as a CSAF 2.0 VEX JSON document
 .TP
+.B \&debuginfod
+\&Write a static debuginfod tree of the ELF files in the current catalog
+.TP
 .B \&verify
 \&Check that every object a signed catalog reaches is present and intact
 .TP
@@ -878,6 +881,31 @@
 .TP
 .B \&\-h, \-\-help
 \&Print help
+.SS "\&cps repo debuginfod"
+\&Write a static debuginfod tree of the ELF files in the current catalog
+.PP
+.B \&cps repo debuginfod \-\-repo <REPO> \-\-trust\-root <TRUST_ROOT> \-\-output <OUTPUT>
+.PP
+.B Options
+.PP
+.B \&\-\-repo <REPO>
+.TP
+.B \&\-\-trust\-root <TRUST_ROOT>
+\&Pinned trust root of the publisher, which also names it
+.TP
+.B \&\-o, \-\-output <OUTPUT>
+\&Directory to create or update, served as the debuginfod URL
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.PP
+\&Run it after each publication: it writes only new files. Serve the directory over HTTPS and point clients at it with DEBUGINFOD_URLS.
+.PP
+.B Examples
+.PP
+.B \&cps repo debuginfod \-\-repo /srv/cps/canopa \-\-trust\-root canopa\-trust.json \e
+.PP
+.B \&\-o /srv/cps\-www/debuginfod
 .SS "\&cps repo verify"
 \&Check that every object a signed catalog reaches is present and intact
 .PP

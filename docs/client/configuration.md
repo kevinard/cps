@@ -141,6 +141,11 @@ cps debug restore /usr/lib/libexample.a \
 CPS verifies both input and reconstructed output digests before writing the
 file.
 
+If your publisher serves a debuginfod tree, gdb and other debuginfod clients
+fetch debug files by build ID without this facet: set `DEBUGINFOD_URLS` to the
+URL the publisher gives (see
+[Serve debug symbols over debuginfod](../publisher/debuginfod.md)).
+
 ### Changing variants
 
 Check active variants (`architecture` is fixed at image creation) or toggle
