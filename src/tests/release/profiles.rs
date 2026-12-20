@@ -457,6 +457,181 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     Ok(())
 }
 
+/// An independently published package beside a signed OS profile: a freeze
+/// keeps it out of profile upgrades, the profile protects the OS from a
+/// targeted install, installed packages stay with their publisher, and each
+/// saved plan lists every package it changes and the build it selects.
+#[test]
+fn independent_packages_and_profile_upgrades_change_only_what_the_plan_lists() -> Result<()> {
+    use crate::{add_publisher, transaction_status};
+
+    let f = Fixture::new()?;
+    let fleet = Fixture::new()?;
+    for version in ["1.0.0-0", "2.0.0-0", "3.0.0-0"] {
+        f.package("library/runtime", version, String::new())?;
+        f.package(
+            "desktop/base",
+            version,
+            dependency("require", "library/runtime", version),
+        )?;
+    }
+    let agent = |version: &str, requires: String| {
+        fleet.package_as("fleet", "fleet/agent", version, requires)
+    };
+    agent("1.0.0-0", "    require \"library/runtime\"\n".into())?;
+    // The OS publisher also offers the agent; the installed source isolates it.
+    f.package(
+        "fleet/agent",
+        "2.0.0-0",
+        dependency("require", "library/runtime", "2.0.0-0"),
+    )?;
+    let release = f.dir.path().join("refresh.kdl");
+    let publish_profile = |version: &str| -> Result<String> {
+        fs::write(
+            f.repo.join("publish-policy.kdl"),
+            format!(
+                "schema-version 1 kind=\"publish-policy\"\npublisher \"canopa\" {{\n    builder-key \"unused.der\"\n    profile \"desktop\" architecture=\"x86_64\" {{ package \"desktop/base@{version}\"; }}\n}}\n"
+            ),
+        )?;
+        let base = fs::read_to_string(f.repo.join("current"))?;
+        fs::write(
+            &release,
+            format!(
+                "schema-version 1 kind=\"publish-release\"\nrelease \"canopa\" base-sha256={:?} refresh-profiles=#true\n",
+                base.trim()
+            ),
+        )?;
+        publish_release(&f.repo, &f.private, &release)
+    };
+    publish_profile("1.0.0-0")?;
+    let config = f.dir.path().join("image.kdl");
+    fs::write(
+        &config,
+        format!(
+            "schema-version 1 kind=\"image-config\"\narchitecture \"x86_64\"\nrelease-profile \"desktop\"\npublisher \"canopa\" {{ repository {:?}; trust-root {:?}; }}\n",
+            f.repo, f.trust
+        ),
+    )?;
+    create_configured_image(&f.root, &config)?;
+    apply(&f.root, &plan(&f.root, Request::InstallProfile)?)?;
+    add_publisher(&f.root, "fleet", &fleet.repo, &fleet.trust)?;
+    let install = |package: &str| Request::Install {
+        packages: vec![package.into()],
+    };
+    let first = plan(&f.root, install("cps://fleet/fleet/agent"))?;
+    let selected = |plan: &Plan| -> Result<BTreeMap<String, String>> {
+        Ok(serde_json::from_value(
+            serde_json::to_value(plan)?["selected"].take(),
+        )?)
+    };
+    let agent_build = selected(&first)?["fleet/agent"].clone();
+    apply(&f.root, &first)?;
+    let agent_packages = vec!["fleet/agent".to_owned()];
+    let freeze = || Request::Freeze {
+        packages: agent_packages.clone(),
+        reason: Some("approved separately".into()),
+    };
+    let unfreeze = || Request::Unfreeze {
+        packages: agent_packages.clone(),
+    };
+    let changed = |plan: &Plan| -> Vec<String> {
+        plan.package_changes()
+            .iter()
+            .map(|change| change.name.clone())
+            .collect()
+    };
+    let agent_version = || -> Result<String> {
+        let installed = list_packages(&f.root, Scope::Installed)?;
+        let row = installed.iter().find(|row| row.name == "fleet/agent");
+        Ok(row
+            .context("missing agent")?
+            .id
+            .rsplit('@')
+            .next()
+            .unwrap()
+            .to_owned())
+    };
+    let revision = || -> Result<u64> { Ok(transaction_status(&f.root)?.revision) };
+
+    // A profile upgrade also upgrades explicitly installed packages, whichever
+    // publisher they come from, unless a freeze pins them.
+    agent(
+        "2.0.0-0",
+        dependency("require", "library/runtime", "2.0.0-0"),
+    )?;
+    publish_profile("2.0.0-0")?;
+    let unpinned = plan(&f.root, Request::Update)?;
+    assert_eq!(
+        changed(&unpinned),
+        ["desktop/base", "fleet/agent", "library/runtime"]
+    );
+    apply(&f.root, &plan(&f.root, freeze())?)?;
+    let upgrade = plan(&f.root, Request::Update)?;
+    assert_eq!(upgrade.request, Request::UpdateProfile);
+    assert_eq!(changed(&upgrade), ["desktop/base", "library/runtime"]);
+    assert!(upgrade.package_changes().iter().all(|change| {
+        change.publisher.as_deref() == Some("canopa") && change.to.as_deref() == Some("2.0.0-0")
+    }));
+    assert_eq!(selected(&upgrade)?["fleet/agent"], agent_build);
+    apply(&f.root, &upgrade)?;
+    assert_eq!(agent_version()?, "1.0.0-0");
+
+    // A targeted install changes only the requested package. The agent stays
+    // frozen until the operator lifts the freeze.
+    let error = plan(&f.root, install("fleet/agent@2.0.0-0")).unwrap_err();
+    assert!(format!("{error:#}").contains("frozen at 1.0.0-0"));
+    apply(&f.root, &plan(&f.root, unfreeze())?)?;
+    let targeted = plan(&f.root, install("fleet/agent@2.0.0-0"))?;
+    assert_eq!(changed(&targeted), ["fleet/agent"]);
+    assert!(matches!(targeted.request, Request::Install { .. }));
+    let change = &targeted.package_changes()[0];
+    assert_eq!(
+        (
+            change.publisher.as_deref(),
+            change.from.as_deref(),
+            change.to.as_deref()
+        ),
+        (Some("fleet"), Some("1.0.0-0"), Some("2.0.0-0"))
+    );
+    let mut unchanged = selected(&targeted)?;
+    assert_ne!(unchanged.remove("fleet/agent").unwrap(), agent_build);
+    let mut applied = selected(&upgrade)?;
+    applied.remove("fleet/agent");
+    assert_eq!(unchanged, applied);
+
+    // A plan saved before another change is stale and changes nothing.
+    apply(&f.root, &plan(&f.root, freeze())?)?;
+    let before = revision()?;
+    let error = apply(&f.root, &targeted).unwrap_err();
+    assert!(format!("{error:#}").contains("stale plan"));
+    assert_eq!((revision()?, agent_version()?), (before, "1.0.0-0".into()));
+    apply(&f.root, &plan(&f.root, unfreeze())?)?;
+    apply(&f.root, &plan(&f.root, install("fleet/agent@2.0.0-0"))?)?;
+    apply(&f.root, &plan(&f.root, freeze())?)?;
+    assert_eq!(agent_version()?, "2.0.0-0");
+
+    // A dependency the signed profile protects cannot move for the agent,
+    // and a frozen agent stops a profile upgrade it conflicts with.
+    agent(
+        "3.0.0-0",
+        dependency("require", "library/runtime", "1.0.0-0"),
+    )?;
+    apply(&f.root, &plan(&f.root, unfreeze())?)?;
+    let error = plan(&f.root, install("fleet/agent@3.0.0-0")).unwrap_err();
+    assert!(format!("{error:#}").contains("cannot satisfy package constraints"));
+    apply(&f.root, &plan(&f.root, freeze())?)?;
+    publish_profile("3.0.0-0")?;
+    let before = revision()?;
+    let error = plan(&f.root, Request::Update).unwrap_err();
+    assert!(format!("{error:#}").contains("freezes: fleet/agent@2.0.0-0"));
+    assert_eq!((revision()?, agent_version()?), (before, "2.0.0-0".into()));
+
+    // Installed packages stay with their publisher, frozen or not.
+    let error = plan(&f.root, install("cps://canopa/fleet/agent@2.0.0-0")).unwrap_err();
+    assert!(format!("{error:#}").contains("installed from sticky publisher fleet"));
+    Ok(())
+}
+
 #[test]
 fn signed_profiles_include_recommendations_in_the_published_composition() -> Result<()> {
     let f = Fixture::new()?;

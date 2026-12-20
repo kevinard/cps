@@ -74,6 +74,21 @@ and verifies the needed payloads, `cps apply -n` runs an optional preflight
 check, and `cps apply` journals and runs the transaction. Once recorded, staged
 payloads let the transaction finish completely offline.
 
+To check a saved plan before applying it, read these fields:
+
+| Field | Holds |
+| --- | --- |
+| `request.kind` | What the plan does, such as `install`, `remove`, or `update_profile` for an upgrade that applies the signed release profile |
+| `package_changes` | Every package the plan installs, upgrades, downgrades, or removes: `name`, `from` and `to` versions (`null` for an install or a removal), and `publisher` on images with more than one publisher. A package missing here keeps its exact build. |
+| `selected` | The signed manifest SHA-256 of every package installed after the plan |
+| `freeze_changes`, `intent_changes` | Freezes and local request marks the plan changes |
+| `base_revision`, `catalogs` | The image revision and the signed catalog of each publisher the plan was made from |
+
+A package ID names one build: a publisher cannot publish another build of
+the same version, and an installed package stays with its publisher until it
+is removed. `cps apply` plans the request again from the plan's catalogs and
+refuses any difference from the saved plan.
+
 A no-op request prints `Nothing to do.` and commits no revision. `cps apply`
 refuses stale plans created before another committed change (`stale plan for
 revision N`) and stops on `pre-existing drift` if an unchanged managed file was
