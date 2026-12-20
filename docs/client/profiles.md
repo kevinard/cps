@@ -16,6 +16,7 @@ curated, tested package set or reproduce an exact machine state elsewhere:
 - [Images that follow a signed release profile](#images-that-follow-a-signed-release-profile)
 - [Install a particular release](#install-a-particular-release)
 - [Update a profile image](#update-a-profile-image)
+- [Keep a separately approved package out of profile upgrades](#keep-a-separately-approved-package-out-of-profile-upgrades)
 - [Add local publishers to a profile image](#add-local-publishers-to-a-profile-image)
 - [Facet rules on profile images](#facet-rules-on-profile-images)
 - [Provisioning the same composition on another machine](#provisioning-the-same-composition-on-another-machine)
@@ -75,6 +76,45 @@ dependencies. Keep these rules in mind:
 - During a phased rollout, out-of-cohort images stay on their current
   composition (`upgrade --check` reports `phased_update`); pass
   `--force-rollout` to `upgrade` to take the update immediately.
+
+## Keep a separately approved package out of profile upgrades
+
+A profile upgrade also upgrades your explicitly installed packages and their
+dependencies, whichever publisher they come from, and a targeted install can
+change more than the package you name. When a package follows its own
+approval, such as a management agent from another publisher, freeze it:
+
+```sh
+cps install --root image cps://fleet/fleet/agent
+cps freeze --root image --reason "approved separately" fleet/agent
+```
+
+A profile upgrade then keeps the frozen version, or stops before changing
+anything when the new composition conflicts with it. To upgrade the package
+alone, lift the freeze, save and check the plan, apply it, and freeze again:
+
+```sh
+cps unfreeze --root image fleet/agent
+cps install --root image -n --save-plan agent.json fleet/agent@2.0.0-0
+jq '[.request.kind, (.package_changes[] | .name)]' agent.json
+cps apply --root image agent.json
+cps freeze --root image --reason "approved separately" fleet/agent
+```
+
+Check both plans with the [saved plan fields](images.md#save-review-and-apply-a-plan):
+
+- A profile upgrade has `request.kind` `update_profile`, and the frozen
+  package is absent from `package_changes`, so `selected` keeps its build.
+- A targeted install has `request.kind` `install`, and `package_changes`
+  lists the requested package and any dependencies it adds. It cannot change
+  a package the signed profile protects; a dependency that would need one
+  fails when planning.
+
+The installed package stays with its publisher, so another publisher's
+build of the same name replaces it only after `cps remove`. `cps apply`
+refuses a plan made before another change committed (`stale plan for
+revision N`). Between `unfreeze` and `freeze`, an upgrade can also move the
+package, so run the three steps together.
 
 ## Add local publishers to a profile image
 
