@@ -6,7 +6,9 @@
 Build CPS from a fresh checkout, find your way around the codebase, and run the
 lints, tests, and benchmarks. For QEMU boot tests and signed package fixtures,
 see [Test boot and rollback in a VM](boot-tests.md) and
-[Build signed packages for tests](build-fixtures.md).
+[Build signed packages for tests](build-fixtures.md). For the boot
+measurement design notes, see
+[Boot measurements across upgrades](boot-measurements.md).
 
 ## On this page
 
