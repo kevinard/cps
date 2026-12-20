@@ -21,8 +21,8 @@ use crate::{
     boot::kernel::{self, Artifacts},
     image::{
         CONFIG_UPDATES_DIRECTORY, IMAGE_FORMAT, Image, Installed, Managed, ProfileIntent,
-        STATE_DIRECTORY, Settings, State, history::TransactionDetails, lock::ImageLock,
-        publisher_generation_is_initial, root::Root,
+        ReleaseIdentity, STATE_DIRECTORY, Settings, State, history::TransactionDetails,
+        lock::ImageLock, publisher_generation_is_initial, root::Root,
     },
     model::{
         Node, PackageSpec, Selection, digest, facet_pattern_covers, package_pattern_matches,
@@ -46,7 +46,9 @@ pub(crate) use rename::Renames;
 pub(crate) use resolve::{
     Candidates, Retention, check as check_dependencies, resolve as resolve_packages,
 };
-pub(crate) use update::{HeldBackUpdate, PhasedUpdateDeferred};
+pub(crate) use update::{
+    HeldBackUpdate, PhasedUpdateDeferred, ReleaseEligibility, ReleaseTarget, release_target,
+};
 
 fn is_config_update(path: &str) -> bool {
     path.strip_prefix(CONFIG_UPDATES_DIRECTORY)
@@ -462,6 +464,11 @@ pub(crate) struct Plan {
     /// key and re-signs the same packages.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) trust_updates: BTreeSet<String>,
+    /// The signed release the plan applies, present only when its identity
+    /// differs from the one the image records, which is work even when no
+    /// package changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<ReleaseIdentity>,
     pub(crate) request: Request,
     selected: BTreeMap<String, String>,
     package_changes: Vec<PackageChange>,
@@ -560,6 +567,7 @@ impl Plan {
     pub(crate) fn changes_image(&self) -> bool {
         self.has_changes()
             || !self.trust_updates.is_empty()
+            || self.release.is_some()
             || !self.freeze_changes.is_empty()
             || !self.recomposed.is_empty()
             || self.config_update_revision.is_some()
@@ -604,6 +612,7 @@ impl Plan {
             excluded_packages: BTreeSet::new(),
             catalogs: BTreeMap::new(),
             trust_updates: BTreeSet::new(),
+            release: None,
             request,
             selected: installed
                 .iter()
@@ -667,6 +676,12 @@ impl Plan {
         }
         for publisher in &self.trust_updates {
             lines.push(format!("Advance the trusted catalog of {publisher}"));
+        }
+        if let Some(release) = &self.release {
+            lines.push(format!(
+                "Apply signed release {}/{} {}",
+                release.publisher, release.profile, release.identity
+            ));
         }
         for change in &self.package_changes {
             let name = change.publisher.as_ref().map_or_else(
@@ -1418,6 +1433,8 @@ struct Composition<'c> {
     catalogs: BTreeMap<String, String>,
     trust_updates: BTreeSet<String>,
     profile: Option<&'c ReleaseProfile>,
+    /// The signed release the selection applies, when its identity changes.
+    release: Option<ReleaseIdentity>,
     /// The facet and variant policy a recomposition moves to.
     next_policy: Option<crate::model::ImagePolicy>,
     recomposed: BTreeSet<String>,
@@ -1785,6 +1802,11 @@ impl<'a> Planner<'a> {
             applied_profile,
             &mut installed,
         )?;
+        let release = applied_profile
+            .or(lock.and(catalogs.profile.as_ref()))
+            .map(|profile| record_release(&mut state, profile))
+            .transpose()?
+            .flatten();
         if lock.is_none()
             && let Some(intent) = &mut state.settings.profile_intent
         {
@@ -1807,6 +1829,7 @@ impl<'a> Planner<'a> {
                 catalogs: catalogs.pins.clone(),
                 trust_updates,
                 profile: catalogs.profile.as_ref(),
+                release,
                 ..Composition::of(installed, paths)
             },
         )
@@ -1851,6 +1874,34 @@ impl<'a> Planner<'a> {
             .advance_pins(&state.settings.catalog_checkpoints)?;
         Ok((receipts, trust_updates_between(&previous, state)))
     }
+}
+
+/// Record `profile`, read from the primary catalog the planned state
+/// advanced to, as the release whose composition the image protects. An
+/// unchanged identity keeps the publication that first carried it, so a wider
+/// rollout alone is no work. Returns the release when its identity changes.
+fn record_release(state: &mut State, profile: &ReleaseProfile) -> Result<Option<ReleaseIdentity>> {
+    let primary = &state.publishers.as_slice()[0].name;
+    let name = state
+        .publishers
+        .release_profile()
+        .context("missing profile name")?;
+    let checkpoint = state
+        .settings
+        .catalog_checkpoints
+        .get(primary)
+        .context("missing primary catalog checkpoint")?;
+    let release = ReleaseIdentity::new(primary, name, checkpoint, profile)?;
+    if state
+        .settings
+        .release
+        .as_ref()
+        .is_some_and(|applied| applied.identity == release.identity)
+    {
+        return Ok(None);
+    }
+    state.settings.release = Some(release.clone());
+    Ok(Some(release))
 }
 
 /// Remove the named packages, keeping every other installed package.
@@ -2066,6 +2117,7 @@ impl Planner<'_> {
             catalogs,
             trust_updates,
             profile,
+            release,
             next_policy,
             recomposed,
         } = composition;
@@ -2096,6 +2148,7 @@ impl Planner<'_> {
             live_only_stage_packages: self.scope.stage_packages.clone(),
             excluded_packages: self.scope.excluded_packages.clone(),
             trust_updates,
+            release,
             catalogs,
             systemd: systemd::plan_actions(&state, &installed, &paths),
             kernel_install,
@@ -2727,6 +2780,10 @@ impl Planner<'_> {
                 profile,
                 &mut installed,
             )?;
+            let release = profile
+                .map(|profile| record_release(&mut attempt, profile))
+                .transpose()?
+                .flatten();
             let (plan, next, receipts) = self.finalize(
                 attempt,
                 if update_profile {
@@ -2739,6 +2796,7 @@ impl Planner<'_> {
                     catalogs: catalogs.pins.clone(),
                     trust_updates,
                     profile,
+                    release,
                     ..Composition::of(installed, paths)
                 },
             )?;

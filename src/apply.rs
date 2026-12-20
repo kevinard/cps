@@ -235,6 +235,9 @@ fn pending_record(image: &Image) -> Result<Option<PendingRecord>> {
 pub(crate) struct TransactionStatus {
     pub revision: u64,
     pub pending: Option<PendingTransaction>,
+    /// The signed release whose composition the image protects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::image::ReleaseIdentity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -300,6 +303,7 @@ pub(crate) fn transaction_status(path: &Path) -> Result<TransactionStatus> {
     Ok(TransactionStatus {
         revision: settings.revision,
         pending,
+        release: settings.release,
     })
 }
 

@@ -633,6 +633,159 @@ fn independent_packages_and_profile_upgrades_change_only_what_the_plan_lists() -
 }
 
 #[test]
+fn release_identity_survives_a_wider_rollout_and_follows_the_composition() -> Result<()> {
+    use crate::{
+        PhasedUpdateDeferred, PlanOptions,
+        plan::{ReleaseEligibility, release_target},
+        transaction_status, widen_rollout,
+    };
+
+    let f = Fixture::new()?;
+    let companion = Fixture::new()?;
+    companion.package_as("seed", "library/runtime", "1.0.0-0", String::new())?;
+    let pin = fs::read_to_string(companion.repo.join("current"))?;
+    for version in ["1.0.0-0", "2.0.0-0", "3.0.0-0"] {
+        f.package(
+            "desktop/base",
+            version,
+            dependency("require", "library/runtime", "1.0.0-0"),
+        )?;
+    }
+    let release = f.dir.path().join("refresh.kdl");
+    let publish_profile = |version: &str, rollout: Option<u8>| -> Result<String> {
+        let rollout = rollout.map_or_else(String::new, |rollout| {
+            format!(" rollout-percentage={rollout}")
+        });
+        fs::write(
+            f.repo.join("publish-policy.kdl"),
+            format!(
+                r#"schema-version 1 kind="publish-policy"
+publisher "canopa" {{
+    builder-key "unused.der"
+    profile "desktop" architecture="x86_64"{rollout} {{
+        package "desktop/base@{version}"
+        publisher "seed" catalog-sha256={:?} {{ repository {:?}; trust-root {:?}; }}
+    }}
+}}
+"#,
+                pin.trim(),
+                companion.repo,
+                companion.trust,
+            ),
+        )?;
+        let base = fs::read_to_string(f.repo.join("current"))?;
+        fs::write(
+            &release,
+            format!(
+                "schema-version 1 kind=\"publish-release\"\nrelease \"canopa\" base-sha256={:?} refresh-profiles=#true\n",
+                base.trim()
+            ),
+        )?;
+        publish_release(&f.repo, &f.private, &release)
+    };
+    let baseline = publish_profile("1.0.0-0", None)?;
+    let config = f.dir.path().join("image.kdl");
+    fs::write(
+        &config,
+        format!(
+            r#"schema-version 1 kind="image-config"
+architecture "x86_64"
+release-profile "desktop"
+publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
+publisher "seed" {{ repository {:?}; trust-root {:?}; }}
+"#,
+            f.repo, f.trust, companion.repo, companion.trust,
+        ),
+    )?;
+    create_configured_image(&f.root, &config)?;
+    let install = plan(&f.root, Request::InstallProfile)?;
+    let installed = install.release.clone().unwrap();
+    apply(&f.root, &install)?;
+    assert_eq!(
+        transaction_status(&f.root)?.release.as_ref(),
+        Some(&installed)
+    );
+    assert_eq!(
+        (installed.publisher.as_str(), installed.profile.as_str()),
+        ("canopa", "desktop")
+    );
+    assert_eq!(installed.architecture, "x86_64");
+    assert_eq!(installed.publication.catalog, baseline);
+    assert_eq!(installed.publication.rollout_percentage, 100);
+    assert_eq!(installed.roots["desktop/base"].to_string(), "1.0.0-0");
+    assert_eq!(
+        installed.packages.keys().collect::<Vec<_>>(),
+        ["desktop/base", "library/runtime"]
+    );
+    assert_eq!(installed.companions["seed"], pin.trim());
+    let target = |root: &Path| release_target(root).map(Option::unwrap);
+    assert_eq!(target(&f.root)?.eligibility, ReleaseEligibility::Installed);
+
+    // Eligibility agrees with the planner without applying anything.
+    let five = publish_profile("2.0.0-0", Some(5))?;
+    let at_five = target(&f.root)?;
+    assert_ne!(at_five.release.identity, installed.identity);
+    assert_eq!(at_five.release.publication.catalog, five);
+    assert_eq!(at_five.release.publication.rollout_percentage, 5);
+    let planned = |root: &Path| match plan(root, Request::Update) {
+        Ok(_) => Ok(ReleaseEligibility::Eligible),
+        Err(error) if error.is::<PhasedUpdateDeferred>() => Ok(ReleaseEligibility::Deferred),
+        Err(error) => Err(error),
+    };
+    assert_eq!(at_five.eligibility, planned(&f.root)?);
+
+    // Widening keeps the identity and changes only the publication.
+    let widened = widen_rollout(&f.repo, "canopa", &f.private, &five, "desktop", 25)?;
+    let at_25 = target(&f.root)?;
+    assert_eq!(at_25.release.identity, at_five.release.identity);
+    assert_ne!(at_25.release.publication.catalog, five);
+    assert_eq!(at_25.release.publication.catalog, widened);
+    assert!(at_25.release.publication.sequence > at_five.release.publication.sequence);
+    assert_eq!(at_25.release.publication.rollout_percentage, 25);
+    assert_eq!(at_25.eligibility, planned(&f.root)?);
+
+    // A saved plan carries the target it resolves, checked again on apply.
+    let options = PlanOptions {
+        force_phased_update: true,
+        ..PlanOptions::default()
+    };
+    let upgrade = crate::plan::plan(&f.root, Request::Update, options)?;
+    assert_eq!(upgrade.release.as_ref(), Some(&at_25.release));
+    let mut tampered = serde_json::to_value(&upgrade)?;
+    tampered["release"]["publication"]["rollout_percentage"] = 100.into();
+    assert!(
+        format!(
+            "{:#}",
+            apply(&f.root, &serde_json::from_value(tampered)?).unwrap_err()
+        )
+        .contains("saved plan differs from the verified plan")
+    );
+    apply(&f.root, &upgrade)?;
+    assert_eq!(
+        transaction_status(&f.root)?.release.as_ref(),
+        Some(&at_25.release)
+    );
+    assert_eq!(target(&f.root)?.eligibility, ReleaseEligibility::Installed);
+
+    // Widening an installed composition is no work.
+    widen_rollout(&f.repo, "canopa", &f.private, &widened, "desktop", 50)?;
+    let at_50 = target(&f.root)?;
+    assert_eq!(at_50.eligibility, ReleaseEligibility::Installed);
+    assert_eq!(at_50.release.publication.rollout_percentage, 50);
+    let noop = plan(&f.root, Request::Update)?;
+    assert!(noop.release.is_none() && !noop.changes_image());
+    assert_eq!(
+        transaction_status(&f.root)?.release.as_ref(),
+        Some(&at_25.release)
+    );
+
+    // A new build is a new identity.
+    publish_profile("3.0.0-0", Some(50))?;
+    assert_ne!(target(&f.root)?.release.identity, at_25.release.identity);
+    Ok(())
+}
+
+#[test]
 fn signed_profiles_include_recommendations_in_the_published_composition() -> Result<()> {
     let f = Fixture::new()?;
     f.package("desktop/help", "1.0.0-0", String::new())?;

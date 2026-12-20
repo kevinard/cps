@@ -15,7 +15,7 @@ nothing matches.
 | `owner`, `contents`, `deps`, `rdeps` | An array of package IDs or paths |
 | `why` | The package's local request, signed profile role, dependents, recommenders, and the dependency path that keeps it installed |
 | `verify` | An array of findings, each with `is_error` and `message` |
-| `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision and pending transaction (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, optional `prefetched_upgrade` with `base_revision`, `packages`, `summary`, `reboot_required`, and optional `reboot_reason`, `publishers`, `publisher_error`, and `end_of_life` on a live host; `end_of_life` has the shape of the `upgrade --check` field); `status --plan PLAN` prints `TransactionProgress` |
+| `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision, pending transaction, and on profile images the applied [`release`](#release-identity) (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, optional `prefetched_upgrade` with `base_revision`, `packages`, `summary`, `reboot_required`, and optional `reboot_reason`, `publishers`, `publisher_error`, and `end_of_life` on a live host; `end_of_life` has the shape of the `upgrade --check` field); `status --plan PLAN` prints `TransactionProgress` |
 | `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
 | `trigger list` | An array of active triggers: `trigger` (`PACKAGE:NAME`), `watch`, and `outputs` |
@@ -29,11 +29,46 @@ nothing matches.
 | `image diff` | Both images' metadata and their package and path changes |
 | `image sbom`, `repo sbom` | Deterministic CycloneDX 1.6 (default) or SPDX 2.3 JSON SBOM for an installed image, image lock, catalog, or signed release profile |
 | `repo csaf` | CSAF 2.0 `csaf_vex` JSON document for a signed release profile's advisories and VEX statements |
-| `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, `changes`, optional `payloads_cached` and `download_bytes` when updates are available, optional `staged_trial` when a pending auto-staged trial already matches the planned upgrade, optional [`phased_update`](#phased-rollout-deferral) when a phased rollout defers the target profile, and optional `end_of_life`, an array of ended tracks with `publisher`, `track`, and `successor` |
+| `upgrade --check` | The update report, with `status`, `advisories`, `held_back`, `blockers`, `deferred_publishers`, `publisher_freshness`, `changes`, optional `payloads_cached` and `download_bytes` when updates are available, optional `staged_trial` when a pending auto-staged trial already matches the planned upgrade, optional [`phased_update`](#phased-rollout-deferral) when a phased rollout defers the target profile, optional `end_of_life`, an array of ended tracks with `publisher`, `track`, and `successor`, and on profile images the target [`release`](#release-identity) with its `eligibility` |
 | `recipe order` | An array of recipes, each with its packages and the recipes it follows |
 | `recipe rebuilds` | The changed packages, the packages to rebuild, and their recipes |
 | `repo withdrawals`, `repo obsoletions` | The current catalog's withdrawn package IDs with their manifest digests, or its obsoleted package IDs |
 | `repo reproducibility list` | An array of active attested packages: `package`, `status` (`unverified`, `reproducible`, or `non-reproducible`), `attestation`, and optional `witness_key` or `reason` |
+
+## Release identity
+
+`status`, `upgrade --check`, and [saved plans](../client/images.md#save-review-and-apply-a-plan)
+describe a signed release profile with the same object (see
+[Compare a release with an approved composition](../client/profiles.md#compare-a-release-with-an-approved-composition)):
+
+```json
+{
+  "format": 1,
+  "identity": "SHA-256 of the signed constraints",
+  "publisher": "canopa",
+  "track": "stable",
+  "architecture": "x86_64",
+  "profile": "desktop",
+  "roots": {"desktop/base": "2.0.0-0"},
+  "packages": {"desktop/base": "MANIFEST-SHA256", "library/runtime": "MANIFEST-SHA256"},
+  "companions": {"seed": "CATALOG-SHA256"},
+  "publication": {"catalog": "CATALOG-SHA256", "sequence": 7, "rollout_percentage": 25}
+}
+```
+
+`identity` changes with the publisher, track, profile name, architecture,
+facets, variants, roots, any package's manifest digest, a companion pin, or
+the shared-library gate, and stays the same when only the rollout or
+advisories change. `packages` maps each package of the composition to its
+signed manifest SHA-256, and `companions` each companion publisher to the
+catalog the profile pins. `publication` is the primary catalog that carried
+the composition: on `status` the one the image applied, on `upgrade --check`
+and in a plan the current one. `rollout_percentage` is 100 without a phased
+rollout. `upgrade --check` adds `eligibility`: `installed`, `eligible`, or
+`deferred`. A saved plan has `release` only when it changes the image's
+identity. `format` changes only if the meaning of `identity` does.
+
+## Stability
 
 Field names are lowercase with underscores. A field without a value is
 either omitted or `null`, as each command does consistently; read both as

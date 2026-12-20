@@ -6,9 +6,11 @@ pub(crate) mod diff;
 pub(crate) mod history;
 pub(crate) mod lock;
 pub(crate) mod publishers;
+mod release;
 pub(crate) mod root;
 
 pub(crate) use adopt::adopt_image;
+pub(crate) use release::ReleaseIdentity;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -127,6 +129,11 @@ pub(crate) struct Settings {
     pub(crate) profile_packages: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) profile_intent: Option<ProfileIntent>,
+    /// The signed release whose composition `profile_packages` holds.
+    /// Images that applied their profile before CPS recorded it have none
+    /// until the next profile update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<ReleaseIdentity>,
     pub(crate) config_updates: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) dormant_configs: BTreeMap<String, DormantConfig>,
@@ -938,6 +945,7 @@ fn initialize(
         bootstrap_catalog,
         catalog_checkpoints: BTreeMap::new(),
         profile_packages: BTreeMap::new(),
+        release: None,
         profile_intent: None,
         config_updates: BTreeMap::new(),
         dormant_configs: BTreeMap::new(),
@@ -1331,6 +1339,13 @@ impl Image {
                     && settings.bootstrap_catalog.is_none()
                     && !settings.catalog_checkpoints.is_empty()),
             "protected packages require an installed signed profile"
+        );
+        ensure!(
+            settings
+                .release
+                .as_ref()
+                .is_none_or(|release| release.packages == settings.profile_packages),
+            "the recorded release differs from the protected packages"
         );
         ensure!(
             !matches!(

@@ -1680,6 +1680,10 @@ pub(crate) struct CatalogCheckpoint {
 }
 
 impl CatalogCheckpoint {
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     /// A client's pinned trust root after it accepts this checkpoint's
     /// catalog: the pinned history through the catalog's newest version.
     pub(crate) fn advance_pin(&self, pinned: &[u8]) -> Result<Vec<u8>> {

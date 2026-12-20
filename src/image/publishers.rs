@@ -121,6 +121,16 @@ impl SelectedProfile {
             .chain(&self.record.companions)
             .find(|pin| pin.publisher == publisher)
     }
+
+    /// The identity of the profile named `name`.
+    pub(crate) fn release(&self, name: &str) -> Result<super::ReleaseIdentity> {
+        super::ReleaseIdentity::new(
+            &self.primary.publisher,
+            name,
+            &self.checkpoint,
+            &self.record,
+        )
+    }
 }
 
 impl Image {

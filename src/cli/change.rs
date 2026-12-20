@@ -3,6 +3,7 @@ use super::{
     publisher::forget_git_publisher,
 };
 use crate::kdl_format::{UnattendedMode, UnattendedReboot, UnattendedUpgradeConfig};
+use crate::plan::ReleaseEligibility;
 use crate::system::{self, System, UpdateStatus};
 use crate::{
     GitSnapshotRef, MarkChoice, PhasedUpdateDeferred, Plan, PlanOptions, Request, apply,
@@ -1306,6 +1307,21 @@ fn check_system_updates(
         }
         for ended in &report.end_of_life {
             println!("{ended}");
+        }
+        if let Some(target) = &report.release {
+            let release = &target.release;
+            let state = match target.eligibility {
+                ReleaseEligibility::Installed => "installed",
+                ReleaseEligibility::Eligible => "eligible",
+                ReleaseEligibility::Deferred => "deferred",
+            };
+            println!(
+                "Release {}/{} {} at {}% rollout ({state})",
+                release.publisher,
+                release.profile,
+                release.identity,
+                release.publication.rollout_percentage
+            );
         }
         if let Some(deferred) = &report.phased_update {
             println!("{deferred}");

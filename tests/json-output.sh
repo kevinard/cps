@@ -75,6 +75,35 @@ check status "$cps" status --root image --json
 check config-list "$cps" config list --root image --json
 check publisher-list "$cps" publisher list --root image --json
 check image-diff "$cps" image diff --json before image
+# A signed release profile adds the release identity to status and plans.
+cat > repo/publish-policy.kdl <<POLICY
+schema-version 1 kind="publish-policy"
+publisher "canopa" {
+    builder-key "unused.der"
+    profile "desktop" architecture="$(uname -m)" rollout-percentage=5 {
+        package "test/tool"
+    }
+}
+POLICY
+cat > refresh.kdl <<RELEASE
+schema-version 1 kind="publish-release"
+release "canopa" base-sha256="$(cat repo/current)" refresh-profiles=#true
+RELEASE
+"$cps" publish release --repo repo --key private.der refresh.kdl > /dev/null
+cat > image.kdl <<CONFIG
+schema-version 1 kind="image-config"
+architecture "$(uname -m)"
+release-profile "desktop"
+publisher "canopa" {
+    repository "repo"
+    trust-root "repo/trust/1.json"
+}
+CONFIG
+"$cps" image create --root profile --config image.kdl > /dev/null
+"$cps" install --profile --root profile -n --save-plan install.json > /dev/null
+check plan-release jq .release install.json
+"$cps" apply --root profile install.json > /dev/null
+check status-release "$cps" status --root profile --json
 check obsoletions "$cps" repo obsoletions --repo repo --trust-root repo/trust/1.json --json
 "$cps" repo withdraw --repo repo --key private.der cps://canopa/test/tool@1.0.0-0 > /dev/null
 check withdrawals "$cps" repo withdrawals --repo repo --trust-root repo/trust/1.json --json
