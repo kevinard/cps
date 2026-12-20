@@ -21,6 +21,7 @@ Status 3 separates a result a script acts on from a failure:
 | `cps verify` | Verification reports an error finding. |
 | `cps publisher audit-builds` | An installed package fails the build audit. |
 | `cps recipe repin --check` | A recipe has a stale pin. |
+| `cps config status` | A preserved configuration file is modified, deleted, or unreadable. |
 | `cps config diff` | The local and vendor configuration differ (or current and saved local copies differ with `--saved`). |
 | `cps image diff` | The images have different packages or paths. |
 | `cps manifest dependencies` | A detected dependency has no matching declaration. |

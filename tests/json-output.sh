@@ -73,6 +73,7 @@ check verify "$cps" verify --root image --json
 check history "$cps" history --root image --json
 check status "$cps" status --root image --json
 check config-list "$cps" config list --root image --json
+check config-status "$cps" config status --root image --json
 check publisher-list "$cps" publisher list --root image --json
 check image-diff "$cps" image diff --json before image
 # A signed release profile adds the release identity to status and plans.

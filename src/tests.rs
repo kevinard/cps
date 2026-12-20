@@ -3185,6 +3185,65 @@ fn changes_facets_without_resolving_new_packages_and_recovers_offline() -> Resul
 }
 
 #[test]
+fn config_status_compares_preserved_files_with_their_defaults() -> Result<()> {
+    use crate::plan::{ConfigState, config_status};
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new()?;
+    let release = |version: &str, updated: &str| -> Result<()> {
+        let mut actions = f.file("usr/bin/tool", "tool", "0755", "")?;
+        for name in ["unchanged", "updated", "edited", "deleted", "unreadable"] {
+            let contents = if name == "updated" { updated } else { name };
+            let path = format!("etc/tool/{name}.conf");
+            actions += &f.file(&path, contents, "0644", "preserve=#true")?;
+        }
+        f.package("test/tool", version, actions)
+    };
+    release("1.0.0-0", "first default")?;
+    f.create()?;
+    install(&f.root, "test/tool")?;
+    let etc = f.root.join("etc/tool");
+    fs::write(etc.join("updated.conf"), "local")?;
+    release("2.0.0-0", "second default")?;
+    apply(&f.root, &plan(&f.root, Request::Update)?)?;
+    fs::write(etc.join("edited.conf"), "local")?;
+    fs::remove_file(etc.join("deleted.conf"))?;
+    let unreadable = etc.join("unreadable.conf");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+    // Root reads the file regardless of its mode.
+    let root = rustix::process::geteuid().is_root();
+
+    let rows = config_status(&f.root)?;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644))?;
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.packages, ["test/tool"]);
+            assert_eq!(row.error.is_some(), row.state == ConfigState::Unreadable);
+            (row.path, (row.state, row.update_pending))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let expected = [
+        ("deleted", ConfigState::Deleted, false),
+        ("edited", ConfigState::Modified, false),
+        ("unchanged", ConfigState::Unchanged, false),
+        (
+            "unreadable",
+            if root {
+                ConfigState::Unchanged
+            } else {
+                ConfigState::Unreadable
+            },
+            false,
+        ),
+        ("updated", ConfigState::Modified, true),
+    ]
+    .map(|(name, state, pending)| (format!("etc/tool/{name}.conf"), (state, pending)));
+    assert_eq!(rows, BTreeMap::from(expected));
+    Ok(())
+}
+
+#[test]
 fn reinstall_reclaims_the_same_package_config_after_removal() -> Result<()> {
     let f = Fixture::new()?;
     let name = "test/config";

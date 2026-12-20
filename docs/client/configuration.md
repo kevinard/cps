@@ -168,7 +168,18 @@ cps config diff --root staged /etc/canopa/session/preferences.conf
 cps config resolve --root staged --take vendor etc/canopa/session/preferences.conf
 ```
 
-`config list` accepts `--json`. `config diff` accepts paths with or without a
+To check every preserved config file against its packaged default, whether
+or not an upgrade staged a vendor copy, run `config status`. It lists each
+file as `unchanged`, `modified` (contents or metadata), `deleted`, or
+`unreadable`, marks those with a pending vendor copy, and exits with `3` when
+any file is not `unchanged`. It never prints file contents, and files that
+no package marks as preserved configuration are not listed:
+
+```sh
+cps config status --json
+```
+
+`config list` and `config status` accept `--json`. `config diff` accepts paths with or without a
 leading `/`, compares against the verified vendor copy (or `--saved` for an
 `/etc` merge copy), treats a locally deleted file as empty, and exits with `0`
 when identical, `3` when different, or `1` on error (see
