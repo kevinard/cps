@@ -1,14 +1,16 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
 use anyhow::{Context, Result, ensure};
 use object::{Object, ObjectSection, ReadCache, ReadRef};
 use rustix::io::Errno;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{image::root::Root, model::digest_reader};
 
@@ -21,6 +23,87 @@ pub(super) const NAME: &str = "uki.efi";
 pub(super) const HASH: &str = "# cps-uki-sha256 ";
 pub(super) const CMDLINE: &str = "# cps-uki-cmdline ";
 
+/// The UKI sections systemd-stub measures into PCR 11, in its order.
+const MEASURED: [&str; 10] = [
+    ".linux", ".osrel", ".cmdline", ".initrd", ".ucode", ".splash", ".dtb", ".uname", ".sbat",
+    ".pcrpkey",
+];
+/// Sections systemd-stub measures in an order or number CPS does not predict.
+const UNPREDICTED: [&str; 4] = [".profile", ".dtbauto", ".hwids", ".efifw"];
+/// The words systemd-pcrphase extends PCR 11 with as boot reaches each phase.
+/// CPS signs policies for every prefix: `enter-initrd`, `enter-initrd:leave-initrd`, ….
+const PHASE_WORDS: [&str; 4] = ["enter-initrd", "leave-initrd", "sysinit", "ready"];
+/// The largest `.pcrpkey` section or public key file CPS reads.
+const PUBLIC_KEY_LIMIT: u64 = 16 * 1024;
+
+/// A per-host key pair that signs a PCR 11 policy into every UKI CPS builds,
+/// as `ukify --pcr-private-key` does. Keep it with the `sbctl` keys on a
+/// persistent mount: a key inside a boot environment would be copied into
+/// every snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct PcrKey {
+    pub private: PathBuf,
+    pub public: PathBuf,
+}
+
+impl PcrKey {
+    /// Check the key for signing UKIs of `root` and read its public half.
+    pub(super) fn signer(&self, root: &Root) -> Result<PcrSigner<'_>> {
+        let private = File::open(&self.private)
+            .with_context(|| format!("opening the PCR private key {}", self.private.display()))?
+            .metadata()?;
+        ensure!(
+            private.is_file() && private.mode() & 0o077 == 0,
+            "the PCR private key {} must be a regular file readable only by its owner",
+            self.private.display()
+        );
+        let running = Root::open(Path::new("/"))?;
+        let inside =
+            |root: &Root| -> Result<bool> { Ok(root.as_file().metadata()?.dev() == private.dev()) };
+        // Btrfs gives every subvolume its own device number.
+        ensure!(
+            !inside(root)? && !(super::is_registered_btrfs(&running)? && inside(&running)?),
+            "keep the PCR private key {} outside boot environments, on a persistent mount",
+            self.private.display()
+        );
+        let public = File::open(&self.public)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| crate::repo::read_limited(file, PUBLIC_KEY_LIMIT))
+            .with_context(|| format!("reading the PCR public key {}", self.public.display()))?;
+        ensure!(
+            public.starts_with(b"-----BEGIN PUBLIC KEY-----"),
+            "the PCR public key {} must be a PEM public key",
+            self.public.display()
+        );
+        Ok(PcrSigner { key: self, public })
+    }
+}
+
+/// A PCR key checked for one activation.
+pub(super) struct PcrSigner<'a> {
+    key: &'a PcrKey,
+    public: Vec<u8>,
+}
+
+/// The PCR 11 value systemd measures at the end of one boot phase.
+#[derive(Debug, Serialize)]
+pub(crate) struct PhaseValue {
+    pub phase: String,
+    pub sha256: String,
+}
+
+/// What systemd-stub and systemd-pcrphase measure into PCR 11 for a UKI.
+#[derive(Debug)]
+pub(super) struct Measurement {
+    pub linux_sha256: String,
+    pub initrd_sha256: String,
+    /// The embedded `.pcrpkey`, in PEM.
+    pub pcr_public_key: Option<String>,
+    /// Whether the UKI carries a signed PCR policy (`.pcrsig`).
+    pub pcr_signed: bool,
+    pub pcr11: Vec<PhaseValue>,
+}
+
 pub(super) fn prepare(
     esp: &Path,
     id: &str,
@@ -28,6 +111,7 @@ pub(super) fn prepare(
     kernel: (&mut File, &str),
     initrd: (&mut File, &str),
     registered_digest: Option<&str>,
+    signer: Option<&PcrSigner>,
 ) -> Result<(File, String)> {
     let path = format!("EFI/cps/{id}/{NAME}");
     let mut file = match Root::open(esp)?.file(&path) {
@@ -41,7 +125,8 @@ pub(super) fn prepare(
             let work = scratch.path();
             copy_input(kernel.0, &work.join("linux"), kernel.1)?;
             copy_input(initrd.0, &work.join("initrd"), initrd.1)?;
-            let output = artifact_helper("ukify", work)
+            let mut ukify = artifact_helper("ukify", work);
+            ukify
                 .env("TMPDIR", work)
                 .stdin(Stdio::null())
                 .args([
@@ -53,7 +138,20 @@ pub(super) fn prepare(
                     "--os-release=ID=canopa\nNAME=Canopa\n",
                     "--output=uki.efi",
                 ])
-                .arg(format!("--cmdline={cmdline}"))
+                .arg(format!("--cmdline={cmdline}"));
+            if let Some(PcrSigner { key, .. }) = signer {
+                let phases: Vec<_> = (1..=PHASE_WORDS.len())
+                    .map(|words| PHASE_WORDS[..words].join(":"))
+                    .collect();
+                ukify
+                    .arg("--pcr-private-key")
+                    .arg(&key.private)
+                    .arg("--pcr-public-key")
+                    .arg(&key.public)
+                    .arg(format!("--phases={}", phases.join(" ")))
+                    .arg("--pcr-banks=sha256");
+            }
+            let output = ukify
                 .output()
                 .context("running ukify (install systemd-ukify)")?;
             ensure!(
@@ -88,8 +186,120 @@ pub(super) fn prepare(
         );
     }
     verify_contents(&mut file, cmdline, Some((kernel.1, initrd.1)))?;
+    // A registered UKI keeps the policy it was built with.
+    if let Some(signer) = signer.filter(|_| registered_digest.is_none()) {
+        let measurement = measure(&mut file)?;
+        ensure!(
+            measurement.pcr_signed
+                && measurement.pcr_public_key.as_deref().map(str::as_bytes)
+                    == Some(signer.public.as_slice()),
+            "the UKI at {path} lacks a PCR 11 policy signed by the configured PCR key; \
+             remove it and activate again"
+        );
+    }
     file.rewind()?;
     Ok((file, sha256))
+}
+
+/// Predict PCR 11 for each signed boot phase from the UKI's sections, as
+/// `systemd-measure calculate` does.
+pub(super) fn measure(file: &mut File) -> Result<Measurement> {
+    let (sections, pcr_signed) = {
+        let cache = ReadCache::new(&mut *file);
+        let image = object::File::parse(&cache).context("reading UKI PE headers")?;
+        ensure!(
+            matches!(image, object::File::Pe32(_) | object::File::Pe64(_)),
+            "expected a PE executable for the UKI"
+        );
+        let mut sections = Vec::new();
+        for section in image.sections() {
+            let name = section.name()?;
+            ensure!(
+                !UNPREDICTED.contains(&name),
+                "CPS cannot predict PCR 11 for a UKI with a {name} section"
+            );
+            if let Some(order) = MEASURED.iter().position(|measured| *measured == name) {
+                let (offset, size) = section.file_range().unwrap_or_default();
+                // systemd-stub measures the virtual size, zero-filled past the file data.
+                ensure!(
+                    section.size() == size,
+                    "UKI section {name} is larger than its file data"
+                );
+                sections.push((order, offset, size));
+            }
+        }
+        sections.sort_unstable();
+        ensure!(
+            sections.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "duplicate measured UKI section"
+        );
+        (sections, image.section_by_name(".pcrsig").is_some())
+    };
+    let mut pcr = [0; 32];
+    let extend = |pcr: &mut [u8; 32], measurement: [u8; 32]| {
+        *pcr = Sha256::new()
+            .chain_update(*pcr)
+            .chain_update(measurement)
+            .finalize()
+            .into();
+    };
+    let (mut linux, mut initrd, mut public_key) = (None, None, None);
+    for (order, offset, size) in sections {
+        let name = MEASURED[order];
+        // The name is measured with its terminating NUL.
+        extend(
+            &mut pcr,
+            Sha256::new()
+                .chain_update(name)
+                .chain_update([0])
+                .finalize()
+                .into(),
+        );
+        file.seek(SeekFrom::Start(offset))?;
+        let mut section = (&mut *file).take(size);
+        let digest: [u8; 32] = if name == ".pcrpkey" {
+            ensure!(
+                size <= PUBLIC_KEY_LIMIT,
+                "UKI .pcrpkey section is too large"
+            );
+            let mut key = String::new();
+            section
+                .read_to_string(&mut key)
+                .context("reading the UKI .pcrpkey section")?;
+            let digest = Sha256::digest(&key).into();
+            public_key = Some(key);
+            digest
+        } else {
+            let mut hasher = Sha256::new();
+            io::copy(&mut section, &mut hasher)?;
+            hasher.finalize().into()
+        };
+        ensure!(section.limit() == 0, "truncated UKI section {name}");
+        match name {
+            ".linux" => linux = Some(hex::encode(digest)),
+            ".initrd" => initrd = Some(hex::encode(digest)),
+            _ => {}
+        }
+        extend(&mut pcr, digest);
+    }
+    let pcr11 = PHASE_WORDS
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            extend(&mut pcr, Sha256::digest(word).into());
+            PhaseValue {
+                phase: PHASE_WORDS[..=index].join(":"),
+                sha256: hex::encode(pcr),
+            }
+        })
+        .collect();
+    Ok(Measurement {
+        linux_sha256: linux.context("missing UKI section .linux")?,
+        initrd_sha256: initrd.context("missing UKI section .initrd")?,
+        pcr_public_key: public_key,
+        pcr_signed,
+        pcr11,
+    })
 }
 
 fn copy_input(source: &mut File, path: &Path, expected: &str) -> Result<()> {
@@ -211,8 +421,8 @@ fn component_ranges(file: &mut File, cmdline: &str, for_handover: bool) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::Write;
+pub(super) mod tests {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
 
     use super::*;
     use crate::model::digest;
@@ -221,7 +431,7 @@ mod tests {
         "root=UUID=ebcd29cb-f4ac-43ef-8f65-f7975a22d024 rootfstype=btrfs rootflags=subvolid=277 rw";
 
     /// Build a minimal PE32+ image with the given sections.
-    fn pe(sections: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(in crate::boot) fn pe(sections: &[(&str, &[u8])]) -> Vec<u8> {
         let headers = 64 + 4 + 20 + 240 + 40 * sections.len();
         let mut data_offset = headers.next_multiple_of(512);
         let mut image = vec![0u8; data_offset];
@@ -267,7 +477,7 @@ mod tests {
         Ok(file)
     }
 
-    fn valid() -> Vec<u8> {
+    pub(in crate::boot) fn valid() -> Vec<u8> {
         pe(&[
             (".linux", b"kernel image"),
             (".initrd", b"initramfs image"),
@@ -339,6 +549,7 @@ mod tests {
                 (&mut kernel, &linux),
                 (&mut ramdisk, &initrd),
                 registered,
+                None,
             )
         };
         let missing = run(Some(&"a".repeat(64))).unwrap_err().to_string();
@@ -352,6 +563,156 @@ mod tests {
         assert_eq!(sha256, digest(&valid()));
         let changed = run(Some(&"b".repeat(64))).unwrap_err().to_string();
         assert!(changed.contains("digest mismatch"), "{changed}");
+        Ok(())
+    }
+
+    const PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----\n";
+
+    /// A UKI with every section CPS builds, in another order than systemd-stub measures them.
+    fn signed() -> Vec<u8> {
+        pe(&[
+            (".text", b"stub code"),
+            (".pcrpkey", PUBLIC_KEY.as_bytes()),
+            (".sbat", b"sbat,1\n"),
+            (".cmdline", CMDLINE.as_bytes()),
+            (".linux", b"kernel image"),
+            (".uname", b"6.12.0\n"),
+            (".osrel", b"ID=canopa\nNAME=Canopa\n"),
+            (".initrd", b"initramfs image"),
+            (".pcrsig", b"{}"),
+        ])
+    }
+
+    #[test]
+    fn pcr11_predictions_match_systemd_measure() -> Result<()> {
+        let measurement = measure(&mut file(&signed())?)?;
+        let (linux, initrd) = components();
+        assert_eq!(
+            (measurement.linux_sha256, measurement.initrd_sha256),
+            (linux, initrd)
+        );
+        assert_eq!(measurement.pcr_public_key.as_deref(), Some(PUBLIC_KEY));
+        assert!(measurement.pcr_signed);
+        // `systemd-measure calculate --bank=sha256` (systemd 262) with the same
+        // section files and the four default phases.
+        let expected = [
+            (
+                "enter-initrd",
+                "37e3856882342042270bfdc05894e56a12fdd709d820c79575eade425a18f171",
+            ),
+            (
+                "enter-initrd:leave-initrd",
+                "ebd50002c694691451def1cc0001179313e9cfb7fec2b83c8b5a5920e610fba0",
+            ),
+            (
+                "enter-initrd:leave-initrd:sysinit",
+                "4a2a98e57af7d67b6e5fd1c4aab60b502dd7ee561e689e994ec9279c92019520",
+            ),
+            (
+                "enter-initrd:leave-initrd:sysinit:ready",
+                "07efa602763199f82e82ef789328325a70fe828d11dc0215efb8f18aa6fcb95d",
+            ),
+        ];
+        let values: Vec<_> = measurement
+            .pcr11
+            .iter()
+            .map(|value| (value.phase.as_str(), value.sha256.as_str()))
+            .collect();
+        assert_eq!(values, expected);
+
+        let unsigned = measure(&mut file(&valid())?)?;
+        assert!(unsigned.pcr_public_key.is_none() && !unsigned.pcr_signed);
+        Ok(())
+    }
+
+    #[test]
+    fn pcr11_predictions_reject_sections_they_cannot_order() -> Result<()> {
+        let error = |sections: &[(&str, &[u8])]| {
+            format!(
+                "{:#}",
+                measure(&mut file(&pe(sections)).unwrap()).unwrap_err()
+            )
+        };
+        let base: [(&str, &[u8]); 2] = [(".linux", b"kernel image"), (".initrd", b"initramfs")];
+        for name in UNPREDICTED {
+            let message = error(&[base[0], base[1], (name, b"x")]);
+            assert!(message.contains(&format!("{name} section")), "{message}");
+        }
+        let message = error(&[base[0], base[1], (".initrd", b"other")]);
+        assert!(message.contains("duplicate measured"), "{message}");
+        assert!(error(&[base[0]]).contains("missing UKI section .initrd"));
+        Ok(())
+    }
+
+    #[test]
+    fn new_ukis_must_carry_the_configured_pcr_policy() -> Result<()> {
+        let esp = tempfile::tempdir()?;
+        let id = "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-2";
+        let (linux, initrd) = components();
+        let key = PcrKey {
+            private: "/nonexistent/pcr-private.pem".into(),
+            public: "/nonexistent/pcr-public.pem".into(),
+        };
+        let signer = PcrSigner {
+            key: &key,
+            public: PUBLIC_KEY.as_bytes().to_vec(),
+        };
+        let directory = esp.path().join("EFI/cps").join(id);
+        fs::create_dir_all(&directory)?;
+        let run = |uki: &[u8], registered: Option<&str>| {
+            fs::write(directory.join(NAME), uki)?;
+            prepare(
+                esp.path(),
+                id,
+                CMDLINE,
+                (&mut file(b"kernel image")?, &linux),
+                (&mut file(b"initramfs image")?, &initrd),
+                registered,
+                Some(&signer),
+            )
+        };
+        let unsigned = run(&valid(), None).unwrap_err().to_string();
+        assert!(unsigned.contains("lacks a PCR 11 policy"), "{unsigned}");
+        // A registered UKI keeps the policy it was built with.
+        run(&valid(), Some(&digest(&valid())))?;
+        run(&signed(), None)?;
+        let other_key = pe(&[
+            (".linux", b"kernel image"),
+            (".initrd", b"initramfs image"),
+            (".cmdline", CMDLINE.as_bytes()),
+            (
+                ".pcrpkey",
+                b"-----BEGIN PUBLIC KEY-----\nother\n-----END PUBLIC KEY-----\n",
+            ),
+            (".pcrsig", b"{}"),
+        ]);
+        assert!(run(&other_key, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pcr_private_keys_stay_private_and_outside_the_root() -> Result<()> {
+        let keys = tempfile::tempdir()?;
+        let key = PcrKey {
+            private: keys.path().join("private.pem"),
+            public: keys.path().join("public.pem"),
+        };
+        fs::write(&key.private, "private")?;
+        fs::write(&key.public, PUBLIC_KEY)?;
+        let elsewhere = Root::open(Path::new("/proc"))?;
+        fs::set_permissions(&key.private, fs::Permissions::from_mode(0o640))?;
+        let message = key.signer(&elsewhere).err().unwrap().to_string();
+        assert!(message.contains("readable only by its owner"), "{message}");
+        fs::set_permissions(&key.private, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(key.signer(&elsewhere)?.public, PUBLIC_KEY.as_bytes());
+        let message = key
+            .signer(&Root::open(keys.path())?)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("outside boot environments"), "{message}");
+        fs::write(&key.public, "not a key")?;
+        assert!(key.signer(&elsewhere).is_err());
         Ok(())
     }
 }

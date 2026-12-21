@@ -18,6 +18,7 @@ environments.
 - [Configure live system commands](#configure-live-system-commands)
 - [Activating Btrfs roots](#activating-btrfs-roots)
   - [Signed UKIs for Btrfs roots](#signed-ukis-for-btrfs-roots)
+  - [Measured boot and TPM-bound unlock](#measured-boot-and-tpm-bound-unlock)
   - [Direct UEFI boot for Btrfs roots](#direct-uefi-boot-for-btrfs-roots)
 - [Share /var between boot environments](#share-var-between-boot-environments)
 - [Health checks and shared state](#health-checks-and-shared-state)
@@ -62,6 +63,7 @@ listed in `stage-package` always stages into a new snapshot instead of changing
 | `options` | Empty | Extra kernel arguments. Signed UKIs add `lockdown=integrity` unless `options` names a `lockdown=` mode. |
 | `kernel`, `initrd` | `boot/vmlinuz`, none | Manual boot paths (only when not using a manifest-managed kernel). |
 | `uki` / `uefi` | `#false` | Boot signed UKIs via systemd-boot (`uki`) or directly from firmware (`uefi`). |
+| `pcr-private-key`, `pcr-public-key` | None | PEM key pair that signs a PCR 11 policy into every UKI (see [Measured boot](#measured-boot-and-tpm-bound-unlock)). Set both, with `uki` or `uefi`. |
 | `tries` | `2` (`1` with `uefi`) | Trial boot attempts (1–99; direct UEFI always uses 1). |
 | `keep-environments` | `3` | Unnamed known-good environments retained by pruning (1–99). |
 | `auto-prune` / `live-backup` | `#true` | Automatic retention pruning and pre-live-change backup snapshots. |
@@ -129,6 +131,57 @@ debugging, or unsigned self-built modules, or `lockdown=confidentiality` for a
 stricter mode. Split boots (`uki=#false`) keep the command line you give them.
 Under lockdown, a [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
 can only load a PE-signed `vmlinuz` through `kexec_file_load`.
+
+### Measured boot and TPM-bound unlock
+
+To unlock LUKS2 storage with the TPM across upgrades, trials, and fallbacks,
+give CPS a host PCR key. CPS then signs a PCR 11 policy into every UKI it
+builds (`ukify --pcr-private-key`), covering the kernel, initramfs, and the
+command line that selects the root and its Btrfs subvolume. A UKI with any
+other root selection carries no valid signature, so the TPM does not unseal.
+
+Keep the key with the `sbctl` keys on the persistent `/var` mount, never in a
+boot environment, readable only by root:
+
+```sh
+install -d -m 700 /var/lib/sbctl/keys/pcr
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+    -out /var/lib/sbctl/keys/pcr/private.pem
+openssl pkey -in /var/lib/sbctl/keys/pcr/private.pem -pubout \
+    -out /var/lib/sbctl/keys/pcr/public.pem
+```
+
+```kdl
+boot-btrfs volume="/cps" environments="/cps/@environments" esp="/efi" uki=#true options="rd.luks.name=$luks_uuid=root rw" pcr-private-key="/var/lib/sbctl/keys/pcr/private.pem" pcr-public-key="/var/lib/sbctl/keys/pcr/public.pem"
+```
+
+Pass the same keys to `cps boot activate --known-good --uki` with
+`--pcr-private-key` and `--pcr-public-key`. Once the signed environment has
+booted with Secure Boot enforcing, enroll a recovery key and the TPM once, binding
+PCR 7 (the Secure Boot policy) literally:
+
+```sh
+systemd-cryptenroll --recovery-key /dev/disk/by-uuid/$luks_uuid
+systemd-cryptenroll --tpm2-device=auto \
+    --tpm2-public-key=/var/lib/sbctl/keys/pcr/public.pem \
+    --tpm2-public-key-pcrs=11 --tpm2-pcrs=7 /dev/disk/by-uuid/$luks_uuid
+```
+
+The policy covers the boot phases `enter-initrd` through `ready`, so the
+initramfs unseals and the booted system cannot. Environments registered before
+the key was configured keep their unsigned UKIs and need the recovery key.
+
+`cps boot measurements --json` prints, for each UKI environment, the command
+line, subvolume, kernel, initramfs, and UKI digests, the embedded PCR public
+key, and the PCR 11 value of each phase, for a verifier to compare with a TPM
+quote (see [JSON output](../reference/json.md#boot-measurements)). If the TPM
+refuses to unseal, follow
+[Recovery when measurements change](../developer/boot-measurements.md#recovery-when-measurements-change).
+
+> **Warning:** A [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
+> is not measured: `kexec` keeps the running boot's PCR 11, so TPM-bound
+> storage would not unlock. With a PCR key configured, `cps boot handover`
+> refuses and `unattended-upgrade` cannot use `reboot "handover"`.
 
 ### Direct UEFI boot for Btrfs roots
 

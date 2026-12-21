@@ -63,6 +63,10 @@ fn activate_as(
     );
     let sign_uki = mode != BootMode::Split;
     let direct = mode == BootMode::Uefi;
+    ensure!(
+        sign_uki || activation.pcr_key.is_none(),
+        "signed PCR 11 policies need UKIs; use --uki or --uefi"
+    );
     let boot_root = volume.boot_root(activation.root_partuuid.as_deref())?;
     activation.check()?;
     ensure!(
@@ -91,6 +95,11 @@ fn activate_as(
     } else {
         check_image_integrity(&image)?;
     }
+    let signer = activation
+        .pcr_key
+        .as_ref()
+        .map(|key| key.signer(&image.root))
+        .transpose()?;
     let state = image.state()?;
     let settings = &state.settings;
     let image_id = canonical_partuuid(&settings.id).context("invalid image identity")?;
@@ -166,6 +175,7 @@ fn activate_as(
         files,
         sign_uki,
         existing_entry,
+        signer.as_ref(),
     )?;
 
     let mut description = Entry {
@@ -389,6 +399,7 @@ impl PreparedArtifacts {
         mut files: BootFiles,
         sign_uki: bool,
         existing: Option<&BootEntry>,
+        signer: Option<&uki::PcrSigner>,
     ) -> Result<Self> {
         let uki = if sign_uki {
             cmdline = cmdline
@@ -411,6 +422,7 @@ impl PreparedArtifacts {
                         .context("missing initramfs digest")?,
                 ),
                 registered_digest,
+                signer,
             )?)
         } else {
             None

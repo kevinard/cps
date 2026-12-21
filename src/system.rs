@@ -1453,11 +1453,16 @@ impl System {
             rustix::process::geteuid().is_root(),
             "staged kernel handover requires root"
         );
+        let boot = self.boot();
+        ensure!(
+            boot.activation.pcr_key.is_none(),
+            "a staged kernel handover is not measured: PCR 11 keeps the running boot's values, \
+             so TPM-bound storage would not unlock. Reboot into the trial instead"
+        );
         crate::kernel::handover::check_staged_support()?;
         fs::create_dir_all("/run/cps")?;
         fs::write(FINALIZE_FLAG, b"")?;
         crate::systemd::arm_staged_handover()?;
-        let boot = self.boot();
         let mut request = tempfile::NamedTempFile::new_in("/run/cps")?;
         let id = crate::boot::prepare_handover(&boot.esp, &boot.volume)?;
         let requested = (|| {

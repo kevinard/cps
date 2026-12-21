@@ -496,13 +496,10 @@ impl Activation {
             BootMode::Split
         };
         let activation = Activation {
-            root_partuuid: self.root_partuuid.clone(),
-            kernel: self.kernel.clone(),
-            initrd: self.initrd.clone(),
-            options: self.options.clone(),
             tries: 1,
             known_good: true,
             auto_staged: false,
+            ..self.clone()
         };
         systemd_boot::register_backup(root, esp, &activation, &volume, mode, name)
     }

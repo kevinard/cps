@@ -1304,6 +1304,8 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                         "keep-environments",
                         "auto-prune",
                         "live-backup",
+                        "pcr-private-key",
+                        "pcr-public-key",
                     ],
                     true,
                 )?;
@@ -1342,16 +1344,34 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                     !uefi || tries == 1,
                     "direct UEFI trials allow exactly one boot attempt"
                 );
+                let uki = fields
+                    .properties
+                    .get("uki")
+                    .map(|value| value.as_bool().context("uki must be #true or #false"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let pcr_key = match (
+                    fields.string("pcr-private-key")?,
+                    fields.string("pcr-public-key")?,
+                ) {
+                    (None, None) => None,
+                    (Some(private), Some(public)) => {
+                        ensure!(
+                            uki || uefi,
+                            "pcr-private-key needs signed UKIs: set uki=#true or uefi=#true"
+                        );
+                        Some(crate::boot::PcrKey {
+                            private: parent.join(private),
+                            public: parent.join(public),
+                        })
+                    }
+                    _ => bail!("set pcr-private-key and pcr-public-key together"),
+                };
                 config.boot_btrfs = Some(BtrfsConfig {
                     volume: parent.join(fields.required_string("volume")?),
                     environments: parent.join(fields.required_string("environments")?),
                     esp: parent.join(fields.required_string("esp")?),
-                    uki: fields
-                        .properties
-                        .get("uki")
-                        .map(|value| value.as_bool().context("uki must be #true or #false"))
-                        .transpose()?
-                        .unwrap_or(false),
+                    uki,
                     uefi,
                     keep_environments,
                     auto_prune: fields
@@ -1387,6 +1407,7 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                             .context("boot tries must be between 1 and 99")?,
                         known_good: false,
                         auto_staged: false,
+                        pcr_key,
                     },
                 });
             }
@@ -1510,6 +1531,15 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
         }
     }
     ensure!(!config.publishers.is_empty(), "missing publisher node");
+    ensure!(
+        config.unattended_upgrade.reboot != UnattendedReboot::Handover
+            || config
+                .boot_btrfs
+                .as_ref()
+                .is_none_or(|boot| boot.activation.pcr_key.is_none()),
+        "a staged kernel handover is not measured and cannot unlock TPM-bound storage; \
+         use unattended-upgrade reboot=\"reboot\" with pcr-private-key"
+    );
     for publisher in config.mirrors.keys() {
         ensure!(
             names.contains(publisher),
@@ -1680,6 +1710,42 @@ mod tests {
         ] {
             assert!(parse(&invalid).is_err(), "{invalid}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn boot_btrfs_pcr_keys_sign_ukis_and_rule_out_handover() -> Result<()> {
+        let base = r#"
+            schema-version 1 kind="image-config"
+            publisher "canopa" {
+                repository "../repo"
+                trust-root "/etc/keys/canopa.trust.json"
+            }
+        "#;
+        let node = r#"boot-btrfs volume="/cps" environments="/cps/@environments" esp="/efi""#;
+        let keys = r#"pcr-private-key="/var/lib/sbctl/keys/pcr/private.pem" pcr-public-key="/var/lib/sbctl/keys/pcr/public.pem""#;
+        let parse =
+            |text: String| parse_image_config(&format!("{base}{text}\n"), Path::new("/tmp"));
+        let key = parse(format!("{node} uki=#true {keys}"))?
+            .boot_btrfs
+            .and_then(|boot| boot.activation.pcr_key)
+            .context("missing PCR key")?;
+        assert_eq!(
+            key.private,
+            Path::new("/var/lib/sbctl/keys/pcr/private.pem")
+        );
+        assert_eq!(key.public, Path::new("/var/lib/sbctl/keys/pcr/public.pem"));
+        assert!(parse(format!("{node} uefi=#true {keys}")).is_ok());
+        let handover = "\nunattended-upgrade {\n    mode \"stage\"\n    reboot \"handover\"\n}";
+        for invalid in [
+            format!("{node} {keys}"),
+            format!(r#"{node} uki=#true pcr-private-key="/k.pem""#),
+            format!(r#"{node} uki=#true pcr-public-key="/k.pem""#),
+            format!("{node} uki=#true {keys}{handover}"),
+        ] {
+            assert!(parse(invalid.clone()).is_err(), "{invalid}");
+        }
+        assert!(parse(format!("{node} uki=#true{handover}")).is_ok());
         Ok(())
     }
 

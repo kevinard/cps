@@ -46,13 +46,14 @@ pub(crate) use etc_merge::{EtcMergeReport, saved_versions as saved_etc_versions}
 pub(crate) use offline::{BootImage, ExtraSubvolume, create_boot_image};
 pub(crate) use systemd_boot::{
     Activation, BootEnvironment, BootPruneReport, BootRemoval, TrialDiscard, TrialPolicy,
-    destroy_btrfs_boot_environment, list_boot_environments, mount_boot_environment,
-    rename_boot_environment, unmount_boot_environment,
+    boot_measurements, destroy_btrfs_boot_environment, list_boot_environments,
+    mount_boot_environment, rename_boot_environment, unmount_boot_environment,
 };
 pub(crate) use systemd_boot::{
     cancel_prepared_trial, discard_auto_staged_btrfs_trial, discard_btrfs_trial,
     prune_btrfs_boot_environments, validate_environment_name,
 };
+pub(crate) use uki::PcrKey;
 
 fn check_staging_plan(base: &Image, plan: &Plan) -> Result<()> {
     ensure!(

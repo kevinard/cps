@@ -150,6 +150,75 @@ pub(crate) fn list_boot_environments(esp: &Path) -> Result<Vec<BootEnvironment>>
         .collect())
 }
 
+/// A UKI boot environment as a TPM verifier sees it: the command line that
+/// selects its root and subvolume, its artifacts, and the PCR 11 value each
+/// boot phase reaches.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct BootMeasurement {
+    pub id: String,
+    pub name: Option<String>,
+    pub revision: u64,
+    pub tries_left: Option<u32>,
+    pub is_default: bool,
+    pub cmdline: String,
+    pub subvolid: u64,
+    pub uki_sha256: String,
+    pub linux_sha256: String,
+    pub initrd_sha256: String,
+    /// The PEM public key of the signed PCR 11 policy, embedded as `.pcrpkey`.
+    pub pcr_public_key: Option<String>,
+    /// Whether the UKI carries a PCR 11 policy signature (`.pcrsig`).
+    pub pcr_signed: bool,
+    pub pcr11: Vec<uki::PhaseValue>,
+}
+
+/// Measure every registered UKI environment, newest first. Split
+/// environments are not measured by systemd-stub and have no record.
+pub(crate) fn boot_measurements(esp: &Path) -> Result<Vec<BootMeasurement>> {
+    let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
+    let session = EspSession::lock(&esp, FlockOperation::LockShared)?;
+    let Inventory {
+        policy, entries, ..
+    } = session.inventory(false)?;
+    let selected = policy
+        .as_ref()
+        .and_then(|policy| policy.selected(&entries))
+        .map(|entry| entry.id.clone());
+    let artifacts = Root::open(&esp)?;
+    let mut measurements = entries
+        .into_iter()
+        .filter_map(|mut entry| Some((entry.uki.take()?, entry)))
+        .map(|(uki, entry)| {
+            let path = format!("EFI/cps/{}/{}", entry.id, uki::NAME);
+            let mut file = artifacts.file(&path)?;
+            ensure!(
+                digest_reader(&mut file)? == uki.sha256,
+                "boot artifact digest mismatch at {path}"
+            );
+            uki::verify_contents(&mut file, &uki.cmdline, None)?;
+            let measurement =
+                uki::measure(&mut file).with_context(|| format!("measuring {path}"))?;
+            Ok(BootMeasurement {
+                is_default: selected.as_deref() == Some(&entry.id),
+                id: entry.id,
+                name: entry.name,
+                revision: entry.revision,
+                tries_left: entry.tries,
+                cmdline: uki.cmdline,
+                subvolid: entry.btrfs.subvolid,
+                uki_sha256: uki.sha256,
+                linux_sha256: measurement.linux_sha256,
+                initrd_sha256: measurement.initrd_sha256,
+                pcr_public_key: measurement.pcr_public_key,
+                pcr_signed: measurement.pcr_signed,
+                pcr11: measurement.pcr11,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    measurements.sort_by(|a, b| (b.revision, &b.id).cmp(&(a.revision, &a.id)));
+    Ok(measurements)
+}
+
 pub(super) fn rollback(esp: &Path, id: Option<&str>, volume: &BtrfsVolume) -> Result<String> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
     let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
@@ -568,6 +637,8 @@ pub(crate) struct Activation {
     pub known_good: bool,
     /// Mark a trial as auto-staged so subsequent live changes or newer upgrades may replace it.
     pub auto_staged: bool,
+    /// Sign a PCR 11 policy into each UKI with this key.
+    pub pcr_key: Option<uki::PcrKey>,
 }
 
 impl Activation {
@@ -1397,6 +1468,73 @@ mod tests {
         assert_eq!(by_id(trial_id).tries_left, Some(2));
         assert!(!by_id(base_id).auto_staged);
         assert!(!by_id(blessed_id).auto_staged);
+        Ok(())
+    }
+
+    #[test]
+    fn boot_measurements_cover_uki_environments_only() -> anyhow::Result<()> {
+        use std::fs;
+        let esp = tempfile::tempdir()?;
+        let entries = esp.path().join("loader/entries");
+        fs::create_dir_all(&entries)?;
+        let uki_id = "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-2";
+        let split_id = "cps-5713ac62-4310-4ad4-8272-4825bb09a546-1";
+        let cmdline = "root=UUID=11111111-1111-4111-8111-111111111111 rootfstype=btrfs rootflags=subvolid=277 rw";
+        let uki = super::uki::tests::pe(&[
+            (".linux", b"kernel image"),
+            (".initrd", b"initramfs image"),
+            (".cmdline", cmdline.as_bytes()),
+        ]);
+        fs::create_dir_all(esp.path().join("EFI/cps").join(uki_id))?;
+        fs::write(
+            esp.path().join("EFI/cps").join(uki_id).join("uki.efi"),
+            &uki,
+        )?;
+        let record = record(277);
+        let render = |id, revision, uki_sha256| {
+            Entry {
+                id,
+                revision,
+                cmdline,
+                btrfs: &record,
+                parent: None,
+                auto_staged: false,
+                linux_sha256: &"a".repeat(64),
+                initrd_sha256: None,
+                uki_sha256,
+                kernel_release: None,
+                backup: false,
+            }
+            .render()
+        };
+        let uki_sha256 = digest(&uki);
+        fs::write(
+            entries.join(format!("{uki_id}.conf")),
+            render(uki_id, 2, Some(&uki_sha256)),
+        )?;
+        fs::write(
+            entries.join(format!("{split_id}.conf")),
+            render(split_id, 1, None),
+        )?;
+        LoaderPolicy::pinned(uki_id).write(&esp.path().join("loader/loader.conf"))?;
+        let [measurement] = super::boot_measurements(esp.path())?
+            .try_into()
+            .expect("one UKI environment");
+        assert_eq!(measurement.id, uki_id);
+        assert!(measurement.is_default && !measurement.pcr_signed);
+        assert_eq!(measurement.subvolid, 277);
+        assert_eq!(measurement.cmdline, cmdline);
+        assert_eq!(measurement.linux_sha256, digest(b"kernel image"));
+        assert_eq!(measurement.pcr11.len(), 4);
+
+        fs::write(
+            esp.path().join("EFI/cps").join(uki_id).join("uki.efi"),
+            b"changed",
+        )?;
+        let error = super::boot_measurements(esp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("digest mismatch"), "{error}");
         Ok(())
     }
 }
