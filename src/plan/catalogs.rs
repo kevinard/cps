@@ -373,10 +373,33 @@ pub(super) fn build_dependencies(
     Ok(dependencies.into_iter().collect())
 }
 
+/// The primary catalog of the signed profile the image applied, which every
+/// request but an upgrade keeps, as a freeze keeps a build: the signed
+/// publishers stay at their applied checkpoints, so the archived profile
+/// stays the applied one. `None` before a profile is applied.
+fn applied_profile_catalog(state: &State, updating: bool) -> Result<Option<&str>> {
+    if updating || state.settings.profile_packages.is_empty() {
+        return Ok(None);
+    }
+    let primary = &state.publishers.as_slice()[0];
+    let Some(point) = state.settings.catalog_checkpoints.get(&primary.name) else {
+        return Ok(None);
+    };
+    ensure!(
+        point.track == primary.track,
+        "{} now follows track {}; apply its signed profile with cps upgrade first",
+        primary.name,
+        primary.track
+    );
+    Ok(Some(&point.catalog))
+}
+
 /// Load the catalogs a request selects from: as of the saved plan when one
 /// is being applied, else each publisher's newest verified catalog, and
-/// with the image lock's pins when provisioning from a lock. Release
-/// advisories that match go to `advisories`.
+/// with the image lock's pins when provisioning from a lock. On a profile
+/// image, a request other than an upgrade reads the applied profile's
+/// catalogs for the signed publishers. Release advisories that match go to
+/// `advisories`.
 pub(super) fn load(
     planner: &super::Planner<'_>,
     state: &State,
@@ -433,11 +456,11 @@ pub(super) fn load(
         );
         Ok(Some(pin))
     };
-    let profile = image.select_profile(
-        &state.publishers,
-        &state.settings,
-        selected_pin(&publishers[0].name)?,
-    )?;
+    let primary_pin = match selected_pin(&publishers[0].name)? {
+        Some(pin) => Some(pin),
+        None => applied_profile_catalog(state, updating)?,
+    };
+    let profile = image.select_profile(&state.publishers, &state.settings, primary_pin)?;
     if updating && let Some(profile) = &profile {
         if let Some(advisories) = advisories {
             *advisories = super::update::matching_advisories(state, &profile.record)?;

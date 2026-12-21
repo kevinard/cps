@@ -44,6 +44,12 @@ that base going forward: local `install`, `install --exact`, `remove`, and
 your local additions), signed publishers keep their membership and order, and
 only a signed profile update replaces the protected package set.
 
+Until that update, every request but `cps upgrade` reads the signed
+publishers' catalogs from the release the image applied, even after the
+primary publisher signs a newer one, as a freeze keeps a build. Other
+publishers still offer their newest packages, and `cps image lock` keeps
+describing the applied release.
+
 ## Install a particular release
 
 By default, a new profile image installs the primary publisher's current
