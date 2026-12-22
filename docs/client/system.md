@@ -57,7 +57,7 @@ last hour and skips URL-added publishers (`--no-refresh` plans strictly from
 cached catalogs). On a
 [profile image](profiles.md#images-that-follow-a-signed-release-profile),
 `cps install` keeps the signed publishers at the release the image applied,
-and only `cps upgrade` moves them to a newer one. A mirror refresh failure
+and only `cps upgrade` moves them to a newer release. A mirror refresh failure
 stops the upgrade unless an optional
 publisher's [refresh policy](publishers.md#refresh-policy-for-mirror-publishers)
 allows deferral; pass `--base-only` to upgrade only distribution publishers

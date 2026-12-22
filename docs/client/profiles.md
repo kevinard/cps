@@ -44,11 +44,14 @@ that base going forward: local `install`, `install --exact`, `remove`, and
 your local additions), signed publishers keep their membership and order, and
 only a signed profile update replaces the protected package set.
 
-Until that update, every request but `cps upgrade` reads the signed
-publishers' catalogs from the release the image applied, even after the
-primary publisher signs a newer one, as a freeze keeps a build. Other
-publishers still offer their newest packages, and `cps image lock` keeps
-describing the applied release.
+Every request but `cps upgrade` follows the primary publisher's newer
+publications while they keep the applied release, such as one that only adds
+or withdraws other packages. Once a publication changes the release, those
+requests read the signed publishers' catalogs that the image archived when it
+applied the release, as a freeze keeps a build, until `cps upgrade` applies
+the newer one. Withdrawals in the newer catalogs still apply. Other publishers
+still offer their newest packages, and `cps image lock` keeps describing the
+applied release.
 
 ## Install a particular release
 
