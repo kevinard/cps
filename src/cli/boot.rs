@@ -323,10 +323,20 @@ pub(super) enum BootCommand {
         #[arg(long, requires = "root", conflicts_with = "known_good")]
         auto_staged: bool,
         /// Sign a PCR 11 policy into the UKI with this PEM private key, kept outside boot environments
-        #[arg(long, value_name = "PATH", requires = "root", requires = "pcr_public_key")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "root",
+            requires = "pcr_public_key"
+        )]
         pcr_private_key: Option<PathBuf>,
         /// PEM public key of --pcr-private-key, as enrolled in the TPM; each new UKI must embed it
-        #[arg(long, value_name = "PATH", requires = "root", requires = "pcr_private_key")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "root",
+            requires = "pcr_private_key"
+        )]
         pcr_public_key: Option<PathBuf>,
     },
     /// Capture a running CPS Btrfs root as a directory with a read-only root/

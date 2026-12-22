@@ -777,7 +777,9 @@ pub(super) mod tests {
         // ukify would embed a whole --pcr-public-key file in the UKI.
         fs::write(
             &key.public,
-            format!("{PUBLIC_KEY}-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n"),
+            format!(
+                "{PUBLIC_KEY}-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n"
+            ),
         )?;
         let message = format!("{:#}", key.signer(&elsewhere).err().unwrap());
         assert!(message.contains("exactly one public key"), "{message}");
