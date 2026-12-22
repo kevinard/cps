@@ -2,13 +2,14 @@
 
 mod catalog;
 pub(crate) use catalog::{
-    Candidate, CandidateSnapshot, PackageInfo, archived_catalog_hash, candidates, catalog_bytes,
-    catalog_index, catalog_objects, catalog_shards, current_end_of_life, current_trust_root,
-    decode_archived_catalog, export_locked_repository, list_obsoletions, load_catalog_packages,
-    read_catalog, read_current_catalog, read_fresh_catalog, read_package, read_selected_catalog,
-    read_verified_catalog, release_profile, snapshot, take_profile,
+    Candidate, CandidateSnapshot, CatalogIndex, PackageInfo, archived_catalog_hash,
+    candidate_snapshot, candidates, catalog_bytes, catalog_index, catalog_objects, catalog_shards,
+    current_end_of_life, current_trust_root, decode_archived_catalog, export_locked_repository,
+    list_obsoletions, load_catalog_packages, read_catalog, read_current_catalog,
+    read_fresh_catalog, read_package, read_selected_catalog, read_verified_catalog,
+    release_profile, snapshot, take_profile,
 };
-use catalog::{candidate_snapshot, catalog_snapshot, read_catalog_with_freshness, read_root};
+use catalog::{catalog_snapshot, read_catalog_with_freshness, read_root};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -937,6 +938,23 @@ impl Catalog {
 
     pub(crate) fn is_withdrawn(&self, id: &str) -> bool {
         self.withdrawals.contains_key(id) || self.retired.contains_key(id)
+    }
+
+    /// Withdraw the active packages that `newer`, a later catalog of the
+    /// same publisher, withdraws or retires: a request that keeps reading
+    /// this catalog still honors newer withdrawals. Their build evidence
+    /// stays, so installed copies still verify against this catalog.
+    pub(crate) fn apply_withdrawals(&mut self, newer: &Self) {
+        for (id, withdrawal) in &newer.withdrawals {
+            if self.entries.remove(id).is_some() {
+                self.withdrawals.insert(id.clone(), withdrawal.clone());
+            }
+        }
+        for (id, retired) in &newer.retired {
+            if self.entries.remove(id).is_some() {
+                self.retired.insert(id.clone(), retired.clone());
+            }
+        }
     }
 
     fn check_source_archives(&self) -> Result<()> {

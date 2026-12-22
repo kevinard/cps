@@ -461,6 +461,18 @@ fn a_profile_image_moves_to_the_profile_of_its_new_track() -> Result<()> {
 
     let rolling = Track::default();
     crate::set_publisher_track(&f.root, &switch("canopa", &rolling, &f.repo))?;
+    // Local requests keep the applied profile, which the new track does not
+    // sign, so they wait for the upgrade.
+    let install = Request::Install {
+        packages: vec![COMPOSITOR_NAME.to_owned()],
+    };
+    let error = plan(&f.root, install).unwrap_err();
+    assert!(
+        format!("{error:#}").contains(
+            "canopa now follows track rolling; apply its signed profile with cps upgrade first"
+        ),
+        "{error:#}"
+    );
     upgrade(&f.root)?;
     assert_eq!(
         installed_version(&f.root, COMPOSITOR_NAME)?.as_deref(),

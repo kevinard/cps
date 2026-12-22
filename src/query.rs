@@ -10,10 +10,13 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{
-    image::{Image, Installed, ProfileIntent, Publisher, Publishers, Settings, State},
+    image::{
+        Image, Installed, ProfileIntent, Publisher, Publishers, Settings, State,
+        publishers::{KeptCatalogs, SelectedProfile},
+    },
     kdl_format::manifest_text,
     model::{Dependency, DependencyTarget, Manifest, PackageSpec, Version, validate_path},
-    repo::{CatalogEntry, CatalogPin, catalog_index, read_package},
+    repo::{CatalogEntry, CatalogIndex, CatalogPin, catalog_index, read_package},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,11 +67,13 @@ pub(crate) fn select_install_sources(
 ) -> Result<()> {
     let image = Image::open_query(root)?;
     image.require_clean()?;
-    let publishers = image.publishers()?;
+    let state = image.state()?;
+    let publishers = &state.publishers;
     if publishers.as_slice().len() < 2 {
         return Ok(());
     }
-    let installed = installed(&image, &publishers)?;
+    verify_installed(&state.installed, publishers)?;
+    let installed = &state.installed;
     let specs = packages
         .iter()
         .map(|input| Ok((input.as_str(), PackageSpec::parse(input)?)))
@@ -81,19 +86,19 @@ pub(crate) fn select_install_sources(
     if choices.is_empty() {
         return Ok(());
     }
-    let settings = image.settings()?;
-    let pins = image.release_pins(&publishers, &settings)?;
+    let (profile, kept) = image.local_profile(&state, None)?;
     for publisher in publishers.as_slice() {
         let AvailableCatalog {
             packages: catalog,
             obsoletions: obsolete,
             ..
-        } = available(
+        } = locally_available(
             &image,
-            &publishers,
-            &settings,
+            publishers,
+            &state.settings,
             publisher,
-            pins.get(&publisher.name),
+            profile.as_ref(),
+            kept.as_ref(),
         )?;
         for (spec, sources) in choices.values_mut() {
             let matching = catalog.iter().find(|entry| {
@@ -539,6 +544,38 @@ fn available(
 ) -> Result<AvailableCatalog> {
     let index = catalog_index(&publisher.repo, &publisher.name, &publisher.key, pin)?;
     image.check_catalog(publishers, settings, publisher, &index.checkpoint)?;
+    index_entries(settings, publisher, index)
+}
+
+/// What a request other than an upgrade selects from `publisher`, read as
+/// the planner reads it from the [`Image::local_profile`] selection.
+fn locally_available(
+    image: &Image,
+    publishers: &Publishers,
+    settings: &Settings,
+    publisher: &Publisher,
+    profile: Option<&SelectedProfile>,
+    kept: Option<&KeptCatalogs>,
+) -> Result<AvailableCatalog> {
+    let pin = profile.and_then(|profile| profile.pin(&publisher.name));
+    if let Some(kept) = kept
+        && pin.is_some()
+    {
+        let (catalog, hash) = kept.read(image, settings, publisher)?;
+        return index_entries(
+            settings,
+            publisher,
+            CatalogIndex::new(catalog, hash.to_owned()),
+        );
+    }
+    available(image, publishers, settings, publisher, pin)
+}
+
+fn index_entries(
+    settings: &Settings,
+    publisher: &Publisher,
+    index: CatalogIndex,
+) -> Result<AvailableCatalog> {
     let mut entries = Vec::new();
     for (id, entry) in index.entries {
         if !entry.supports_architecture(&settings.arch) {
@@ -609,7 +646,7 @@ pub(crate) fn package_policy(root: &Path, spec: &str, probe: bool) -> Result<Pac
     let selector = PackageSpec::parse(spec)?;
     let image = Image::open_query(root)?;
     let (state, _) = verified_intent(&image)?;
-    let profile = image.select_profile(&state.publishers, &state.settings, None)?;
+    let (profile, kept) = image.local_profile(&state, None)?;
     let installed = state.installed.get(selector.name);
     let mut preferred = installed
         .map(|package| package.published.manifest.publisher.clone())
@@ -619,7 +656,14 @@ pub(crate) fn package_policy(root: &Path, spec: &str, probe: bool) -> Result<Pac
         let pin = profile
             .as_ref()
             .and_then(|profile| profile.pin(&publisher.name));
-        let available = available(&image, &state.publishers, &state.settings, publisher, pin)?;
+        let available = locally_available(
+            &image,
+            &state.publishers,
+            &state.settings,
+            publisher,
+            profile.as_ref(),
+            kept.as_ref(),
+        )?;
         let obsoleted_through = available.obsoletions.get(selector.name).cloned();
         let candidates: Vec<_> = available
             .packages

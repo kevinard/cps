@@ -632,6 +632,164 @@ fn independent_packages_and_profile_upgrades_change_only_what_the_plan_lists() -
     Ok(())
 }
 
+/// Local requests follow the profile publisher's publications that keep the
+/// applied release and every installed package. Otherwise they keep the
+/// applied profile, read from the image's archived catalogs, so a targeted
+/// install from another publisher leaves the image lockable; the target's
+/// withdrawals still apply, pinned in the plan, and `cps policy` reads what
+/// the planner reads. The next upgrade applies the newer publication.
+#[test]
+fn local_installs_keep_the_applied_profile_publication() -> Result<()> {
+    use crate::{add_publisher, query::package_policy};
+
+    let f = Fixture::new()?;
+    let fleet = Fixture::new()?;
+    for version in ["1.0.0-0", "2.0.0-0"] {
+        f.package("desktop/base", version, String::new())?;
+    }
+    for name in [
+        "desktop/extra",
+        "desktop/gone",
+        "desktop/late",
+        "desktop/more",
+        "desktop/old",
+        "desktop/unused",
+    ] {
+        f.package(name, "1.0.0-0", String::new())?;
+    }
+    let agent = |version: &str| {
+        fleet.package_as(
+            "fleet",
+            "fleet/agent",
+            version,
+            "    require \"desktop/base\"\n".into(),
+        )
+    };
+    agent("1.0.0-0")?;
+    let release = f.dir.path().join("refresh.kdl");
+    let publish_profile = |version: &str, withdraw: &str| -> Result<String> {
+        fs::write(
+            f.repo.join("publish-policy.kdl"),
+            format!(
+                "schema-version 1 kind=\"publish-policy\"\npublisher \"canopa\" {{\n    builder-key \"unused.der\"\n    profile \"desktop\" architecture=\"x86_64\" {{ package \"desktop/base@{version}\"; }}\n}}\n"
+            ),
+        )?;
+        let base = fs::read_to_string(f.repo.join("current"))?;
+        let withdrawals = if withdraw.is_empty() {
+            String::new()
+        } else {
+            format!(" {{ withdraw {withdraw:?}; }}")
+        };
+        fs::write(
+            &release,
+            format!(
+                "schema-version 1 kind=\"publish-release\"\nrelease \"canopa\" base-sha256={:?} refresh-profiles=#true{withdrawals}\n",
+                base.trim()
+            ),
+        )?;
+        publish_release(&f.repo, &f.private, &release)?;
+        Ok(fs::read_to_string(f.repo.join("current"))?
+            .trim()
+            .to_owned())
+    };
+    publish_profile("1.0.0-0", "")?;
+    let config = f.dir.path().join("image.kdl");
+    fs::write(
+        &config,
+        format!(
+            "schema-version 1 kind=\"image-config\"\narchitecture \"x86_64\"\nrelease-profile \"desktop\"\npublisher \"canopa\" {{ repository {:?}; trust-root {:?}; }}\n",
+            f.repo, f.trust
+        ),
+    )?;
+    create_configured_image(&f.root, &config)?;
+    apply(&f.root, &plan(&f.root, Request::InstallProfile)?)?;
+    add_publisher(&f.root, "fleet", &fleet.repo, &fleet.trust)?;
+    let install = |package: &str| Request::Install {
+        packages: vec![package.into()],
+    };
+    apply(&f.root, &plan(&f.root, install("cps://fleet/fleet/agent"))?)?;
+    let changed = |plan: &Plan| -> Vec<String> {
+        plan.package_changes()
+            .iter()
+            .map(|change| change.name.clone())
+            .collect()
+    };
+    let locked_catalog = || -> Result<String> {
+        let lock = crate::capture_image_lock(&f.root)?;
+        Ok(lock.publishers[0].catalog.clone())
+    };
+    let withdrawn = |name: &str| -> Result<bool> {
+        let selector = format!("cps://canopa/{name}@1.0.0-0");
+        let error = plan(&f.root, install(&selector)).unwrap_err();
+        let policy = package_policy(&f.root, name, false)?;
+        Ok(format!("{error:#}").contains("was withdrawn")
+            && policy.publishers[0].candidates.is_empty())
+    };
+    let target = || -> Result<Option<String>> {
+        let policy = package_policy(&f.root, "desktop/base", false)?;
+        Ok(policy.target_manifest)
+    };
+
+    // Plan an install that changes only the requested package.
+    let local = |package: &str| -> Result<Plan> {
+        let plan = plan(&f.root, install(package))?;
+        assert_eq!(
+            changed(&plan),
+            [crate::model::PackageSpec::parse(package)?.name]
+        );
+        Ok(plan)
+    };
+    apply(&f.root, &local("desktop/old")?)?;
+
+    // A publication that keeps the release and the installed packages applies
+    // at once, with its withdrawal, and the next change records its catalog.
+    let applied = publish_profile("1.0.0-0", "cps://canopa/desktop/unused@1.0.0-0")?;
+    assert!(withdrawn("desktop/unused")?);
+    apply(&f.root, &local("desktop/extra")?)?;
+    assert_eq!(locked_catalog()?, applied);
+    let applied_base = target()?;
+
+    // One that withdraws an installed package leaves the checkpoint where the
+    // composition is valid, and the plan pins the withdrawal's catalog.
+    let pruned = publish_profile("1.0.0-0", "cps://canopa/desktop/old@1.0.0-0")?;
+    let more = local("desktop/more")?;
+    assert_eq!(more.catalogs["canopa"], pruned);
+    apply(&f.root, &more)?;
+    assert_eq!(locked_catalog()?, applied);
+
+    // One that changes the release waits for the upgrade, though its
+    // withdrawal applies now, and `cps policy` reads the kept profile. A
+    // saved plan applies the withdrawals it pinned, and local requests no
+    // longer need the applied catalog cached.
+    let newer = publish_profile("2.0.0-0", "cps://canopa/desktop/gone@1.0.0-0")?;
+    let late = local("desktop/late")?;
+    let newest = publish_profile("2.0.0-0", "cps://canopa/desktop/late@1.0.0-0")?;
+    agent("2.0.0-0")?;
+    fs::remove_file(f.repo.join("catalogs").join(&applied))?;
+    assert_eq!(late.catalogs["canopa"], newer);
+    apply(&f.root, &late)?;
+    let targeted = local("cps://fleet/fleet/agent@2.0.0-0")?;
+    assert_eq!(targeted.catalogs["canopa"], newest);
+    apply(&f.root, &targeted)?;
+    assert_eq!(locked_catalog()?, applied);
+    assert!(withdrawn("desktop/gone")? && withdrawn("desktop/late")?);
+    assert_eq!(target()?, applied_base);
+
+    // The newest catalog withdraws two installed packages, which a lock of
+    // the upgraded image would refuse.
+    let remove = Request::Remove {
+        packages: vec!["desktop/late".into(), "desktop/old".into()],
+    };
+    apply(&f.root, &plan(&f.root, remove)?)?;
+    let upgrade = plan(&f.root, Request::Update)?;
+    assert_eq!(upgrade.request, Request::UpdateProfile);
+    assert_eq!(changed(&upgrade), ["desktop/base"]);
+    apply(&f.root, &upgrade)?;
+    assert_eq!(locked_catalog()?, newest);
+    assert_ne!(target()?, applied_base);
+    Ok(())
+}
+
 #[test]
 fn release_identity_survives_a_wider_rollout_and_follows_the_composition() -> Result<()> {
     use crate::{
@@ -865,10 +1023,11 @@ fn local_transactions_preserve_the_applied_signed_composition() -> Result<()> {
         "2.0.0-0",
         f.file(COMPOSITOR, "next", "0755", "")?,
     )?;
+    f.package("library/extra", "1.0.0-0", String::new())?;
     f.package(
         "desktop/addon",
         "1.0.0-0",
-        "    require \"library/a\"\n".into(),
+        "    require \"library/extra\"\n".into(),
     )?;
     let publish_profile = |version: &str, pin: &str| -> Result<()> {
         fs::write(
@@ -932,16 +1091,17 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     assert!(verify(&f.root)?.iter().all(|finding| !finding.is_error));
     fs::rename(&offline, &f.repo)?;
 
-    // The available signed profile can move ahead before the image applies it.
+    // The available signed profile can move ahead before the image applies
+    // it. Local requests keep reading the applied one, so the companion's
+    // newer library/a stays out of reach until the profile update.
     publish_profile("2.0.0-0", &next)?;
-    let error = plan(
-        &f.root,
-        Request::Install {
-            packages: vec!["desktop/tool@2.0.0-0".into()],
-        },
-    )
-    .unwrap_err();
+    let install = |package: &str| Request::Install {
+        packages: vec![package.into()],
+    };
+    let error = plan(&f.root, install("desktop/tool@2.0.0-0")).unwrap_err();
     assert!(format!("{error:#}").contains("protected by the installed signed profile"));
+    let error = plan(&f.root, install("library/a")).unwrap_err();
+    assert!(format!("{error:#}").contains("No candidates were found for library/a"));
     let exact = plan(
         &f.root,
         Request::ExactInstall {
@@ -968,7 +1128,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     }
     apply(&f.root, &plan(&f.root, remove("desktop/addon"))?)?;
     apply(&f.root, &plan(&f.root, Request::Autoremove)?)?;
-    assert!(package_manifest(&f.root, "library/a", false).is_err());
+    assert!(package_manifest(&f.root, "library/extra", false).is_err());
     package_manifest(&f.root, "library/z", false)?;
 
     fs::rename(&offline, &f.repo)?;

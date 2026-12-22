@@ -403,7 +403,9 @@ pub(crate) fn candidates(
     candidate_snapshot(repo, catalog, hash)
 }
 
-pub(super) fn candidate_snapshot(
+/// Prepare `catalog`, whose SHA-256 is `hash`, for planning; manifests load
+/// lazily from `repo`.
+pub(crate) fn candidate_snapshot(
     repo: &Path,
     mut catalog: Catalog,
     hash: String,
@@ -625,14 +627,21 @@ pub(crate) fn catalog_index(
     pin: Option<&CatalogPin>,
 ) -> Result<CatalogIndex> {
     let (catalog, hash) = read_selected_catalog(repo, publisher, key, pin)?;
-    let file_index = catalog.file_index.then(|| catalog.file_indexes());
-    let checkpoint = catalog.checkpoint(hash);
-    Ok(CatalogIndex {
-        entries: catalog.entries,
-        obsoletions: catalog.obsoletions,
-        file_index,
-        checkpoint,
-    })
+    Ok(CatalogIndex::new(catalog, hash))
+}
+
+impl CatalogIndex {
+    /// The index of `catalog`, whose SHA-256 is `hash`.
+    pub(crate) fn new(catalog: Catalog, hash: String) -> Self {
+        let file_index = catalog.file_index.then(|| catalog.file_indexes());
+        let checkpoint = catalog.checkpoint(hash);
+        Self {
+            entries: catalog.entries,
+            obsoletions: catalog.obsoletions,
+            file_index,
+            checkpoint,
+        }
+    }
 }
 
 pub(crate) fn read_selected_catalog(

@@ -54,7 +54,11 @@ instead; `cps mark automatic` it first to let it go. (To build from Git, see
 `cps upgrade` and `upgrade --check` refresh all configured mirrors before
 planning, whereas `cps install` reuses `image.kdl` mirrors refreshed within the
 last hour and skips URL-added publishers (`--no-refresh` plans strictly from
-cached catalogs). A mirror refresh failure stops the upgrade unless an optional
+cached catalogs). On a
+[profile image](profiles.md#images-that-follow-a-signed-release-profile),
+`cps install` keeps the signed publishers at the release the image applied,
+and only `cps upgrade` moves them to a newer release. A mirror refresh failure
+stops the upgrade unless an optional
 publisher's [refresh policy](publishers.md#refresh-policy-for-mirror-publishers)
 allows deferral; pass `--base-only` to upgrade only distribution publishers
 (see [cps-upgrade(1)](../reference/man/cps-upgrade.1)).

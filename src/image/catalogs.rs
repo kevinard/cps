@@ -72,12 +72,18 @@ fn read_primary<'a>(db: &Connection, state: &'a State) -> Result<Option<(Catalog
         .transpose()
 }
 
-fn profile(catalog: &mut Catalog, hash: &str, name: &str, state: &State) -> Result<ReleaseProfile> {
+pub(super) fn profile(
+    catalog: &mut Catalog,
+    hash: &str,
+    name: &str,
+    publishers: &Publishers,
+    settings: &Settings,
+) -> Result<ReleaseProfile> {
     let profile = take_profile(catalog, hash, name)?;
     profile.check_image(
         name,
-        state.settings.selection(),
-        state.publishers.signed_publishers()[1..]
+        settings.selection(),
+        publishers.signed_publishers()[1..]
             .iter()
             .map(|publisher| publisher.name.as_str()),
     )?;
@@ -116,7 +122,9 @@ pub(super) fn read_profile(db: &Connection, state: &State) -> Result<Option<Rele
         return Ok(None);
     };
     read_primary(db, state)?
-        .map(|(mut catalog, hash)| profile(&mut catalog, hash, name, state))
+        .map(|(mut catalog, hash)| {
+            profile(&mut catalog, hash, name, &state.publishers, &state.settings)
+        })
         .transpose()
 }
 
@@ -168,7 +176,13 @@ pub(super) fn verify(db: &Connection, state: &State) -> Result<()> {
     {
         check_installed(&catalog, &publishers[0], state)?;
         publishers = &publishers[1..];
-        Some(profile(&mut catalog, hash, name, state)?)
+        Some(profile(
+            &mut catalog,
+            hash,
+            name,
+            &state.publishers,
+            &state.settings,
+        )?)
     } else {
         None
     };
