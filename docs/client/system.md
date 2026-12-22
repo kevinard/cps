@@ -344,8 +344,8 @@ livepatch, use livepatching instead to keep workloads running in place.
 
 Handover is not measured: `kexec` does not reset the TPM, so the new kernel
 runs with the old boot's PCR 11 and cannot unseal TPM-bound storage. CPS
-refuses handover on hosts with
-[signed PCR policies](../setups/btrfs.md#measured-boot-and-tpm-bound-unlock).
+refuses handover on hosts with a PCR key and to a trial whose UKI carries a
+[signed PCR policy](../setups/btrfs.md#measured-boot-and-tpm-bound-unlock).
 
 ### Apply a livepatch
 

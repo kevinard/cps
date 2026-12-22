@@ -34,7 +34,7 @@ for command in "$qemu" "$formatter" swtpm ukify sbctl cryptsetup python3 openssl
 done
 for file in "$cps" "$kernel" "$busybox" "$systemd_boot" "$code" "$vars" \
     "$systemd/systemd-pcrextend" "$systemd/systemd-cryptsetup" "$systemd/systemd-measure" \
-    "$systemd/boot/efi/linuxx64.efi.stub"; do
+    "$systemd/systemd-keyutil" "$systemd/boot/efi/linuxx64.efi.stub"; do
     test -r "$file" || { echo "Missing input: $file" >&2; exit 1; }
 done
 
@@ -186,12 +186,12 @@ ln -s busybox "$root/bin/sh"
 ln -s ../../bin/busybox "$root/usr/bin/env"
 strip --strip-debug -o "$root/usr/bin/cps" "$cps"
 copy_runtime_deps "$root" "$cps"
-# ukify, systemd-measure, sbctl, and the TPM enrollment tools build and sign
-# UKIs in the guest as on a real host.
+# ukify, systemd-measure, systemd-keyutil, sbctl, and the TPM enrollment tools
+# build and sign UKIs in the guest as on a real host.
 python=$(python3 -c 'import sys; print(f"python{sys.version_info[0]}.{sys.version_info[1]}")')
 ship "$root" "${tools[@]}" "$(command -v python3)" "$(command -v ukify)" "$(command -v sbctl)" \
     "$(command -v openssl)" "$(command -v blkid)" "$(command -v systemd-cryptenroll)" \
-    "$systemd/systemd-pcrextend" "$systemd/systemd-measure" \
+    "$systemd/systemd-pcrextend" "$systemd/systemd-measure" "$systemd/systemd-keyutil" \
     /usr/lib/libcryptsetup.so.12 /usr/lib/libtss2-{esys,mu,rc,tcti-device}.so.0
 mkdir -p "$root/usr/lib/systemd/boot/efi"
 cp "$systemd/boot/efi/linuxx64.efi.stub" "$root/usr/lib/systemd/boot/efi/"
@@ -335,7 +335,7 @@ ENV
     cat boot.log.clean
     log=boot.log.clean
     grep -Fx 'CPS_VM_MEASURE: Secure Boot enforcing' "$log"
-    grep -Fx 'CPS_VM_MEASURE: enrolled the TPM with the PCR public key and PCR 7' "$log"
+    grep -Fx 'CPS_VM_MEASURE: enrolled the TPM with the PCR public key, PCR 7 and PCR 12' "$log"
     grep -Fx 'CPS_VM_MEASURE: trial blessed' "$log"
     grep -Fx 'CPS_VM_MEASURE: blessed trial is the default' "$log"
     test "$(grep -Fxc 'CPS_VM_MEASURE: failed trial left unblessed' "$log")" = 2

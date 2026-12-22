@@ -108,9 +108,10 @@ case $step in
         test "$secure_boot" = 1
         echo 'CPS_VM_MEASURE: Secure Boot enforcing'
         systemd-cryptenroll --unlock-key-file=/run/recovery --tpm2-device=auto \
-            --tpm2-public-key="$key/public.pem" --tpm2-public-key-pcrs=11 --tpm2-pcrs=7 \
+            --tpm2-public-key="$key/public.pem" --tpm2-public-key-pcrs=11 \
+            --tpm2-pcrs=7+12:sha256=0000000000000000000000000000000000000000000000000000000000000000 \
             "$luks_device"
-        echo 'CPS_VM_MEASURE: enrolled the TPM with the PCR public key and PCR 7'
+        echo 'CPS_VM_MEASURE: enrolled the TPM with the PCR public key, PCR 7 and PCR 12'
         cps upgrade --stage --yes
         # cps-finalize-trial.service merges /etc into the trial at shutdown.
         cps boot finalize-trial

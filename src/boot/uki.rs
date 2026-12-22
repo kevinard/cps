@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
 use object::{Object, ObjectSection, ReadCache, ReadRef};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,8 @@ const PUBLIC_KEY_LIMIT: u64 = 16 * 1024;
 /// A per-host key pair that signs a PCR 11 policy into every UKI CPS builds,
 /// as `ukify --pcr-private-key` does. Keep it with the `sbctl` keys on a
 /// persistent mount: a key inside a boot environment would be copied into
-/// every snapshot.
+/// every snapshot. The public key is only compared: ukify derives `.pcrpkey`
+/// from the private key, so a UKI signed by another key never matches.
 #[derive(Clone, Debug)]
 pub(crate) struct PcrKey {
     pub private: PathBuf,
@@ -48,13 +50,15 @@ pub(crate) struct PcrKey {
 
 impl PcrKey {
     /// Check the key for signing UKIs of `root` and read its public half.
-    pub(super) fn signer(&self, root: &Root) -> Result<PcrSigner<'_>> {
+    pub(super) fn signer(&self, root: &Root) -> Result<PcrSigner> {
         let private = File::open(&self.private)
             .with_context(|| format!("opening the PCR private key {}", self.private.display()))?
             .metadata()?;
         ensure!(
-            private.is_file() && private.mode() & 0o077 == 0,
-            "the PCR private key {} must be a regular file readable only by its owner",
+            private.is_file()
+                && private.uid() == rustix::process::geteuid().as_raw()
+                && private.mode() & 0o077 == 0,
+            "the PCR private key {} must be a regular file owned by root and readable only by it",
             self.private.display()
         );
         let running = Root::open(Path::new("/"))?;
@@ -69,19 +73,39 @@ impl PcrKey {
         let public = File::open(&self.public)
             .map_err(anyhow::Error::from)
             .and_then(|file| crate::repo::read_limited(file, PUBLIC_KEY_LIMIT))
+            .and_then(|pem| public_key_der(&pem))
             .with_context(|| format!("reading the PCR public key {}", self.public.display()))?;
-        ensure!(
-            public.starts_with(b"-----BEGIN PUBLIC KEY-----"),
-            "the PCR public key {} must be a PEM public key",
-            self.public.display()
-        );
-        Ok(PcrSigner { key: self, public })
+        Ok(PcrSigner {
+            // ukify runs in a scratch directory.
+            private: std::path::absolute(&self.private)?,
+            public,
+        })
     }
 }
 
+/// Decode a PEM file that holds exactly one public key, and nothing else, to DER.
+fn public_key_der(pem: &[u8]) -> Result<Vec<u8>> {
+    let body = std::str::from_utf8(pem)
+        .ok()
+        .and_then(|pem| {
+            pem.trim()
+                .strip_prefix("-----BEGIN PUBLIC KEY-----")?
+                .strip_suffix("-----END PUBLIC KEY-----")
+        })
+        // Base64 has no `-`, so this rules out a second PEM block.
+        .filter(|body| !body.contains('-'))
+        .context("expected a PEM file with exactly one public key")?;
+    let body: String = body.split_ascii_whitespace().collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .context("decoding the PEM public key")
+}
+
 /// A PCR key checked for one activation.
-pub(super) struct PcrSigner<'a> {
-    key: &'a PcrKey,
+pub(super) struct PcrSigner {
+    /// The absolute path of the private key.
+    private: PathBuf,
+    /// The public key, in DER.
     public: Vec<u8>,
 }
 
@@ -135,19 +159,22 @@ pub(super) fn prepare(
                     "--linux=linux",
                     "--initrd=initrd",
                     "--no-sign-kernel",
+                    // ukify would add a `.hwids` section from
+                    // /usr/lib/systemd/boot/hwids/<arch>, which PCR 11 predictions refuse.
+                    "--hwids=",
                     "--os-release=ID=canopa\nNAME=Canopa\n",
                     "--output=uki.efi",
                 ])
                 .arg(format!("--cmdline={cmdline}"));
-            if let Some(PcrSigner { key, .. }) = signer {
+            if let Some(signer) = signer {
                 let phases: Vec<_> = (1..=PHASE_WORDS.len())
                     .map(|words| PHASE_WORDS[..words].join(":"))
                     .collect();
+                // Without --pcr-public-key, ukify embeds the public half of the
+                // private key, never the configured file.
                 ukify
                     .arg("--pcr-private-key")
-                    .arg(&key.private)
-                    .arg("--pcr-public-key")
-                    .arg(&key.public)
+                    .arg(&signer.private)
                     .arg(format!("--phases={}", phases.join(" ")))
                     .arg("--pcr-banks=sha256");
             }
@@ -189,12 +216,14 @@ pub(super) fn prepare(
     // A registered UKI keeps the policy it was built with.
     if let Some(signer) = signer.filter(|_| registered_digest.is_none()) {
         let measurement = measure(&mut file)?;
+        let embedded = measurement
+            .pcr_public_key
+            .and_then(|key| public_key_der(key.as_bytes()).ok());
         ensure!(
-            measurement.pcr_signed
-                && measurement.pcr_public_key.as_deref().map(str::as_bytes)
-                    == Some(signer.public.as_slice()),
-            "the UKI at {path} lacks a PCR 11 policy signed by the configured PCR key; \
-             remove it and activate again"
+            measurement.pcr_signed && embedded.as_ref() == Some(&signer.public),
+            "the UKI at {path} lacks a PCR 11 policy signed by the configured PCR key. Check \
+             that pcr-private-key and pcr-public-key are one key pair, or remove a stale UKI \
+             there, and activate again"
         );
     }
     file.rewind()?;
@@ -218,6 +247,10 @@ pub(super) fn measure(file: &mut File) -> Result<Measurement> {
                 !UNPREDICTED.contains(&name),
                 "CPS cannot predict PCR 11 for a UKI with a {name} section"
             );
+            // systemd-stub and systemd-measure skip empty sections.
+            if section.size() == 0 {
+                continue;
+            }
             if let Some(order) = MEASURED.iter().position(|measured| *measured == name) {
                 let (offset, size) = section.file_range().unwrap_or_default();
                 // systemd-stub measures the virtual size, zero-filled past the file data.
@@ -392,6 +425,12 @@ fn component_ranges(file: &mut File, cmdline: &str, for_handover: bool) -> Resul
                 "staged handover cannot load a separate UKI {name} section"
             );
         }
+        ensure!(
+            image.section_by_name(".pcrsig").is_none()
+                && image.section_by_name(".pcrpkey").is_none(),
+            "the staged trial's UKI carries a PCR 11 policy, and a staged kernel handover is \
+             not measured: TPM-bound storage would not unlock. Reboot into the trial instead"
+        );
     }
     let section = |name| -> Result<(u64, u64)> {
         let mut sections = image
@@ -531,6 +570,11 @@ pub(super) mod tests {
         ]);
         assert!(error(&oversized, &long, None).contains("exceeds 64 KiB"));
         assert!(verify_contents(&mut file(b"\x7fELF not a PE")?, CMDLINE, None).is_err());
+        let message = format!(
+            "{:#}",
+            handover_payloads(&mut file(&signed())?, CMDLINE).unwrap_err()
+        );
+        assert!(message.contains("carries a PCR 11 policy"), "{message}");
         Ok(())
     }
 
@@ -622,6 +666,25 @@ pub(super) mod tests {
 
         let unsigned = measure(&mut file(&valid())?)?;
         assert!(unsigned.pcr_public_key.is_none() && !unsigned.pcr_signed);
+
+        // systemd-stub and systemd-measure skip empty sections.
+        let empty_splash = pe(&[
+            (".splash", b""),
+            (".linux", b"kernel image"),
+            (".initrd", b"initramfs image"),
+            (".cmdline", CMDLINE.as_bytes()),
+        ]);
+        let unsplashed = pe(&[
+            (".linux", b"kernel image"),
+            (".initrd", b"initramfs image"),
+            (".cmdline", CMDLINE.as_bytes()),
+        ]);
+        let [empty_splash, unsplashed] =
+            [empty_splash, unsplashed].map(|uki| measure(&mut file(&uki).unwrap()).unwrap());
+        assert_eq!(
+            empty_splash.pcr11.last().map(|value| &value.sha256),
+            unsplashed.pcr11.last().map(|value| &value.sha256)
+        );
         Ok(())
     }
 
@@ -649,13 +712,9 @@ pub(super) mod tests {
         let esp = tempfile::tempdir()?;
         let id = "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-2";
         let (linux, initrd) = components();
-        let key = PcrKey {
-            private: "/nonexistent/pcr-private.pem".into(),
-            public: "/nonexistent/pcr-public.pem".into(),
-        };
         let signer = PcrSigner {
-            key: &key,
-            public: PUBLIC_KEY.as_bytes().to_vec(),
+            private: "/nonexistent/pcr-private.pem".into(),
+            public: public_key_der(PUBLIC_KEY.as_bytes())?,
         };
         let directory = esp.path().join("EFI/cps").join(id);
         fs::create_dir_all(&directory)?;
@@ -682,7 +741,7 @@ pub(super) mod tests {
             (".cmdline", CMDLINE.as_bytes()),
             (
                 ".pcrpkey",
-                b"-----BEGIN PUBLIC KEY-----\nother\n-----END PUBLIC KEY-----\n",
+                b"-----BEGIN PUBLIC KEY-----\nb3RoZXI=\n-----END PUBLIC KEY-----\n",
             ),
             (".pcrsig", b"{}"),
         ]);
@@ -702,9 +761,11 @@ pub(super) mod tests {
         let elsewhere = Root::open(Path::new("/proc"))?;
         fs::set_permissions(&key.private, fs::Permissions::from_mode(0o640))?;
         let message = key.signer(&elsewhere).err().unwrap().to_string();
-        assert!(message.contains("readable only by its owner"), "{message}");
+        assert!(message.contains("readable only by it"), "{message}");
         fs::set_permissions(&key.private, fs::Permissions::from_mode(0o600))?;
-        assert_eq!(key.signer(&elsewhere)?.public, PUBLIC_KEY.as_bytes());
+        let signer = key.signer(&elsewhere)?;
+        assert_eq!(signer.public, b"\xb5\xeb\x2d");
+        assert!(signer.private.is_absolute());
         let message = key
             .signer(&Root::open(keys.path())?)
             .err()
@@ -713,6 +774,13 @@ pub(super) mod tests {
         assert!(message.contains("outside boot environments"), "{message}");
         fs::write(&key.public, "not a key")?;
         assert!(key.signer(&elsewhere).is_err());
+        // ukify would embed a whole --pcr-public-key file in the UKI.
+        fs::write(
+            &key.public,
+            format!("{PUBLIC_KEY}-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n"),
+        )?;
+        let message = format!("{:#}", key.signer(&elsewhere).err().unwrap());
+        assert!(message.contains("exactly one public key"), "{message}");
         Ok(())
     }
 }

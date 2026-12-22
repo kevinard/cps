@@ -141,7 +141,8 @@ command line that selects the root and its Btrfs subvolume. A UKI with any
 other root selection carries no valid signature, so the TPM does not unseal.
 
 Keep the key with the `sbctl` keys on the persistent `/var` mount, never in a
-boot environment, readable only by root:
+boot environment, owned and readable only by root. The public key file must
+hold only that key:
 
 ```sh
 install -d -m 700 /var/lib/sbctl/keys/pcr
@@ -157,19 +158,28 @@ boot-btrfs volume="/cps" environments="/cps/@environments" esp="/efi" uki=#true 
 
 Pass the same keys to `cps boot activate --known-good --uki` with
 `--pcr-private-key` and `--pcr-public-key`. Once the signed environment has
-booted with Secure Boot enforcing, enroll a recovery key and the TPM once, binding
-PCR 7 (the Secure Boot policy) literally:
+booted with Secure Boot enforcing, enroll a recovery key and the TPM once,
+binding PCR 7 (the Secure Boot policy) literally and PCR 12 to zero:
 
 ```sh
 systemd-cryptenroll --recovery-key /dev/disk/by-uuid/$luks_uuid
 systemd-cryptenroll --tpm2-device=auto \
-    --tpm2-public-key=/var/lib/sbctl/keys/pcr/public.pem \
-    --tpm2-public-key-pcrs=11 --tpm2-pcrs=7 /dev/disk/by-uuid/$luks_uuid
+    --tpm2-public-key=/var/lib/sbctl/keys/pcr/public.pem --tpm2-public-key-pcrs=11 \
+    --tpm2-pcrs=7+12:sha256=0000000000000000000000000000000000000000000000000000000000000000 \
+    /dev/disk/by-uuid/$luks_uuid
 ```
 
-The policy covers the boot phases `enter-initrd` through `ready`, so the
-initramfs unseals and the booted system cannot. Environments registered before
-the key was configured keep their unsigned UKIs and need the recovery key.
+PCR 11 does not cover what systemd-stub loads from beside the UKI: `db`-signed
+command-line addons, credentials, and configuration extensions on the ESP are
+measured into PCR 12. An addon could append another `rootflags=` while PCR 11
+and PCR 7 still match. CPS boots none of these, so PCR 12 stays zero, and
+binding it refuses any boot that loads one.
+
+The policy covers the boot phases `enter-initrd` through `ready`, so both the
+initramfs and the booted system can unseal, until shutdown extends PCR 11
+further. Root on a running environment can therefore unseal the volume key,
+as it can already read the unlocked volume. Environments registered before the
+key was configured keep their unsigned UKIs and need the recovery key.
 
 `cps boot measurements --json` prints, for each UKI environment, the command
 line, subvolume, kernel, initramfs, and UKI digests, the embedded PCR public
@@ -181,7 +191,8 @@ refuses to unseal, follow
 > **Warning:** A [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
 > is not measured: `kexec` keeps the running boot's PCR 11, so TPM-bound
 > storage would not unlock. With a PCR key configured, `cps boot handover`
-> refuses and `unattended-upgrade` cannot use `reboot "handover"`.
+> refuses and `unattended-upgrade` cannot use `reboot "handover"`. A trial
+> whose UKI carries a PCR 11 policy is refused too.
 
 ### Direct UEFI boot for Btrfs roots
 

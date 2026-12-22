@@ -205,7 +205,7 @@ under OVMF Secure Boot with a `swtpm` TPM, on two hosts:
 A setup boot formats LUKS2, enrolls the guest's own `sbctl` keys in firmware
 setup mode, and registers the first UKI with `cps boot activate --known-good
 --uki --pcr-private-key`. With Secure Boot enforcing, the guest enrolls the
-TPM (`--tpm2-public-key`, `--tpm2-pcrs=7`), stages a trial with
+TPM (`--tpm2-public-key`, `--tpm2-pcrs=7+12` with PCR 12 bound to zero), stages a trial with
 `cps upgrade --stage` from `pcr-private-key` in `image.kdl`, blesses it, stages
 a trial that is never blessed, and falls back after its two attempts. Every
 boot compares PCR 11 with `cps boot measurements` and unlocks with the TPM.
@@ -214,7 +214,7 @@ without the host PCR key: the TPM refuses to unseal and PCR 11 matches no
 record.
 
 The guest is BusyBox with host tools copied in: `ukify` and Python,
-`sbctl`, `openssl`, `systemd-cryptenroll`, and `systemd-measure`. A small
+`sbctl`, `openssl`, `systemd-cryptenroll`, `systemd-measure`, and `systemd-keyutil`. A small
 initramfs runs `systemd-pcrextend` and `systemd-cryptsetup` as the systemd
 units would, and the guest blesses a trial by renaming its entry, as
 `systemd-bless-boot` does. Every reboot is a cold start of QEMU with the

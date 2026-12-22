@@ -104,7 +104,8 @@ verifiable. Two TPM policies fit:
 
 - **Signed PCR 11 policy with a host key.** CPS passes a host PCR key to
   `ukify --pcr-private-key` when it builds each UKI. LUKS2 is enrolled once
-  with `--tpm2-public-key=host.pem --tpm2-public-key-pcrs=11 --tpm2-pcrs=7`.
+  with `--tpm2-public-key=host.pem --tpm2-public-key-pcrs=11 --tpm2-pcrs=7+12`,
+  PCR 12 bound to zero.
   Every new environment unlocks without re-enrollment, and a UKI with
   another root or subvolume gets no signature without the host key. Old
   signatures cannot be revoked, so every UKI that still verifies under
@@ -171,12 +172,22 @@ link from the initramfs to the release where hosts can use one.
 
 `pcr-private-key` and `pcr-public-key` in `boot-btrfs` (or
 `--pcr-private-key` and `--pcr-public-key` on `cps boot activate`) name a PEM
-key pair. CPS passes them to `ukify --pcr-private-key` for every UKI it
-builds, trial, backup, or bootstrap, signing PCR 11 for the phases
-`enter-initrd`, `enter-initrd:leave-initrd`, `…:sysinit`, and `…:ready`. It
-refuses a private key readable by group or others, or stored on the
-subvolume of the activated root or of a registered running root. A UKI built
-for a new entry must carry a `.pcrsig` and the configured `.pcrpkey`.
+key pair. CPS passes the private key to `ukify --pcr-private-key` for every
+UKI it builds, trial, backup, or bootstrap, signing PCR 11 for the phases
+`enter-initrd`, `enter-initrd:leave-initrd`, `…:sysinit`, and `…:ready`.
+ukify derives `.pcrpkey` from the private key, and CPS disables the automatic
+`.hwids` section, whose PCR 11 measurement it does not predict. CPS refuses a
+private key not owned by root or readable by group or others, or stored on
+the subvolume of the activated root or of a registered running root, and a
+public key file holding anything but one PEM public key. A UKI built for a
+new entry must carry a `.pcrsig` and a `.pcrpkey` equal to the configured
+public key, so a mismatched key pair fails activation.
+
+Signing through `ready` lets the booted system unseal as well as the
+initramfs. PCR 11 does not cover systemd-stub's companion files: addons,
+credentials, and configuration extensions on the ESP are measured into PCR 12,
+and a `db`-signed command-line addon could select another subvolume. CPS UKIs
+load none, so enrollment binds PCR 12 to zero.
 Blessing and fallback select existing UKIs, which keep their signatures. See
 [Measured boot and TPM-bound unlock](../setups/btrfs.md#measured-boot-and-tpm-bound-unlock).
 
@@ -191,8 +202,9 @@ and catalog pins come from `cps status --json` in each environment.
 A [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
 is unmeasured: `kexec` keeps the running boot's PCRs, so the new initramfs
 sees the old PCR 11 plus repeated phase measurements and cannot unseal. With
-a PCR key, `cps boot handover` refuses and `unattended-upgrade` rejects
-`reboot "handover"`. The record's `running_handover` flags a kernel that came
+a PCR key configured, `cps boot handover` refuses and `unattended-upgrade`
+rejects `reboot "handover"`; a trial whose UKI carries a PCR 11 policy is
+refused for handover however it was activated. The record's `running_handover` flags a kernel that came
 from a handover.
 
 [`tests/boot-measurements-vm.sh`](../../tests/boot-measurements-vm.sh)
