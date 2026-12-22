@@ -204,6 +204,14 @@ pub(super) enum BootCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print the PCR 11 values each UKI environment reaches, for a TPM verifier
+    Measurements {
+        #[command(flatten)]
+        location: EspLocation,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Snapshot the running system as a named environment without selecting it
     Create {
         #[arg(long, default_value = system::CONFIG)]
@@ -314,6 +322,22 @@ pub(super) enum BootCommand {
         /// Tag the trial as auto-staged so subsequent live changes or newer upgrades may replace it
         #[arg(long, requires = "root", conflicts_with = "known_good")]
         auto_staged: bool,
+        /// Sign a PCR 11 policy into the UKI with this PEM private key, kept outside boot environments
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "root",
+            requires = "pcr_public_key"
+        )]
+        pcr_private_key: Option<PathBuf>,
+        /// PEM public key of --pcr-private-key, as enrolled in the TPM; each new UKI must embed it
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "root",
+            requires = "pcr_private_key"
+        )]
+        pcr_public_key: Option<PathBuf>,
     },
     /// Capture a running CPS Btrfs root as a directory with a read-only root/
     Capture {
@@ -769,6 +793,40 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
                 }
             }
         }
+        BootCommand::Measurements { location, json } => {
+            let esp = location.resolve()?;
+            let environments = crate::boot::boot_measurements(&esp)?;
+            // kexec keeps the PCRs of the boot that loaded the running kernel.
+            let running_handover = std::fs::read_to_string("/proc/cmdline")
+                .map_err(anyhow::Error::from)
+                .and_then(|cmdline| Ok(crate::boot::handover_trial(&cmdline)?.is_some()))
+                .context("reading the running kernel command line")?;
+            if json {
+                print_json(&serde_json::json!({
+                    "running_handover": running_handover,
+                    "environments": environments,
+                }))?;
+            } else {
+                let mut out = io::stdout().lock();
+                if running_handover {
+                    writeln!(
+                        out,
+                        "The running kernel came from a staged handover; PCR 11 matches no environment"
+                    )?;
+                }
+                writeln!(out, "ID\tSIGNED\tPHASE\tPCR 11")?;
+                for environment in &environments {
+                    let signed = if environment.pcr_signed { "yes" } else { "no" };
+                    for value in &environment.pcr11 {
+                        writeln!(
+                            out,
+                            "{}\t{signed}\t{}\t{}",
+                            environment.id, value.phase, value.sha256
+                        )?;
+                    }
+                }
+            }
+        }
         BootCommand::Create { config, name } => {
             let system = System::load(&config)?;
             let id = system.create_boot_environment(&system.lock()?, &name)?;
@@ -852,6 +910,8 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
             tries,
             known_good,
             auto_staged,
+            pcr_private_key,
+            pcr_public_key,
             ..
         } => {
             let (esp, btrfs_volume) = location.resolve()?;
@@ -864,6 +924,9 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
                 tries: tries.unwrap_or(if uefi { 1 } else { 2 }),
                 known_good,
                 auto_staged,
+                pcr_key: pcr_private_key
+                    .zip(pcr_public_key)
+                    .map(|(private, public)| crate::boot::PcrKey { private, public }),
             };
             let id = if uefi {
                 activation.activate_btrfs_uefi(&root, &btrfs_volume, &esp)?

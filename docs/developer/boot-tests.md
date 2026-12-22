@@ -21,6 +21,7 @@ root.
   - [Signed fixtures and release profiles](#signed-fixtures-and-release-profiles)
 - [Kernel livepatch and handover](#kernel-livepatch-and-handover)
 - [Btrfs snapshot and boot tests](#btrfs-snapshot-and-boot-tests)
+- [Measured boot and TPM-bound unlock](#measured-boot-and-tpm-bound-unlock)
 - [File modes and boot unit tests](#file-modes-and-boot-unit-tests)
 - [Rebuild the VM fixtures after packaging changes](#rebuild-the-vm-fixtures-after-packaging-changes)
 
@@ -189,6 +190,45 @@ QEMU, OVMF, `CPS_VM_MKFS_BTRFS`, and the full fixture set:
 [Building GNU tools for boot preparation](build-fixtures.md#building-gnu-tools-for-boot-preparation)).
 It installs and boots an entirely signed profile, stages an unfreeze and kernel
 upgrade with packaged `kernel-install` and GNU tools, blesses, and rolls back.
+
+## Measured boot and TPM-bound unlock
+
+[`tests/boot-measurements-vm.sh [partuuid|luks|both]`](../../tests/boot-measurements-vm.sh)
+demonstrates [signed PCR 11 policies](../setups/btrfs.md#measured-boot-and-tpm-bound-unlock)
+under OVMF Secure Boot with a `swtpm` TPM, on two hosts:
+
+| Layout | Root | TPM-bound LUKS2 volume |
+| --- | --- | --- |
+| `partuuid` | Btrfs on a GPT partition, selected by `PARTUUID` | A separate data partition |
+| `luks` | Btrfs inside LUKS2, selected by filesystem UUID | The root |
+
+A setup boot formats LUKS2, enrolls the guest's own `sbctl` keys in firmware
+setup mode, and registers the first UKI with `cps boot activate --known-good
+--uki --pcr-private-key`. With Secure Boot enforcing, the guest enrolls the
+TPM (`--tpm2-public-key`, `--tpm2-pcrs=7+12` with PCR 12 bound to zero), stages a trial with
+`cps upgrade --stage` from `pcr-private-key` in `image.kdl`, blesses it, stages
+a trial that is never blessed, and falls back after its two attempts. Every
+boot compares PCR 11 with `cps boot measurements` and unlocks with the TPM.
+Finally it boots a `db`-signed UKI that selects the failed trial's subvolume
+without the host PCR key: the TPM refuses to unseal and PCR 11 matches no
+record.
+
+The guest is BusyBox with host tools copied in: `ukify` and Python,
+`sbctl`, `openssl`, `systemd-cryptenroll`, `systemd-measure`, and `systemd-keyutil`. A small
+initramfs runs `systemd-pcrextend` and `systemd-cryptsetup` as the systemd
+units would, and the guest blesses a trial by renaming its entry, as
+`systemd-bless-boot` does. Every reboot is a cold start of QEMU with the
+same `swtpm` state, and a start where OVMF stalls before the boot loader, as
+it sometimes does with SMM under KVM, is retried. Besides the common settings,
+it needs `swtpm`, `cryptsetup`, `cpio`, `modprobe`, a kernel with built-in TPM
+TIS, Btrfs, and virtio block drivers and `dm_crypt` modules
+(`CPS_VM_KERNEL_MODULES_ROOT`), and Secure Boot OVMF:
+
+| Variable | Default |
+| --- | --- |
+| `CPS_VM_OVMF_SECBOOT_CODE` | `/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd` (needs SMM) |
+| `CPS_VM_OVMF_VARS` | `/usr/share/edk2/x64/OVMF_VARS.4m.fd`, an empty store in setup mode |
+| `CPS_VM_QEMU_ACCEL` | `tcg`; `kvm` is much faster |
 
 ## File modes and boot unit tests
 

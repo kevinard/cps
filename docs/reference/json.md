@@ -24,6 +24,7 @@ nothing matches.
 | `publisher set-track --json` | An array of the installed packages the new track would downgrade: `name`, `installed`, and `available` (`null` when the track does not offer the package) |
 | `publisher mirror list`, `publisher mirror rank` | Mirror candidates per publisher with source, status, timestamp, and latency |
 | `boot list` | An array of boot environments (`auto_staged` is `true` for unblessed auto-staged trials). `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |
+| `boot measurements` | `running_handover` and an array of UKI `environments`. See [Boot measurements](#boot-measurements) |
 | `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff. With `--prepared PLAN_ID`, `target` is the prepared trial's boot entry ID and `diff` compares the running system with it |
 | `kernel livepatch status` | The running kernel's `release`, `build_id` when available, `supported` flag, and `patches` with their `enabled` and `transition` flags |
 | `kernel livepatch candidates` | The `status` fields plus `signature_enforced`, `candidates`, `status`, `order`, and optional `reason`. See [Livepatch candidates](#livepatch-candidates) |
@@ -68,6 +69,49 @@ and in a plan the current one. `rollout_percentage` is 100 without a phased
 rollout. `upgrade --check` adds `eligibility`: `installed`, `eligible`, or
 `deferred`. A saved plan has `release` only when it changes the image's
 identity. `format` changes only if the meaning of `identity` does.
+
+## Boot measurements
+
+`boot measurements` describes each registered UKI boot environment as a TPM
+verifier needs it, newest first. Split environments are not measured and
+have no record:
+
+```json
+{
+  "running_handover": false,
+  "environments": [
+    {
+      "id": "cps-a47593c2-e985-42d2-92b6-44c7057e1e96-3",
+      "name": null,
+      "revision": 3,
+      "tries_left": null,
+      "is_default": true,
+      "cmdline": "root=PARTUUID=… rootwait rootfstype=btrfs rootflags=subvolid=277 rw lockdown=integrity",
+      "subvolid": 277,
+      "uki_sha256": "UKI-SHA256",
+      "linux_sha256": "KERNEL-SHA256",
+      "initrd_sha256": "INITRAMFS-SHA256",
+      "pcr_public_key": "-----BEGIN PUBLIC KEY-----\n…",
+      "pcr_signed": true,
+      "pcr11": [
+        {"phase": "enter-initrd", "sha256": "PCR11"},
+        {"phase": "enter-initrd:leave-initrd", "sha256": "PCR11"},
+        {"phase": "enter-initrd:leave-initrd:sysinit", "sha256": "PCR11"},
+        {"phase": "enter-initrd:leave-initrd:sysinit:ready", "sha256": "PCR11"}
+      ]
+    }
+  ]
+}
+```
+
+`pcr11` holds the SHA-256 bank value of PCR 11 at the end of each boot phase,
+computed from the UKI on the ESP as `systemd-measure calculate` does. A running
+system that finished booting reports the last phase. `pcr_public_key` is the
+embedded `.pcrpkey` and is `null` without one; `pcr_signed` is `true` when the
+UKI carries a signed PCR policy (`.pcrsig`). `tries_left` is `null` for a
+known-good environment. `linux_sha256` matches the kernel package's manifest
+digest. `running_handover` is `true` when the running kernel came from a
+staged kernel handover, whose PCR 11 matches no environment.
 
 ## Stability
 

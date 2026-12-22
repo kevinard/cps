@@ -5,8 +5,9 @@
 An investigation for
 [issue #123](https://github.com/kevinard/cps/issues/123): how a TPM or a
 remote verifier could tell that a host booted an approved release with an
-authorized root, and which of two designs fits CPS. Nothing here is
-implemented yet.
+authorized root, and which of two designs fits CPS. CPS implements the first
+step of the [recommendation](#recommendation): signed PCR 11 policies from a
+host key, and a host record for verifiers.
 
 ## On this page
 
@@ -16,6 +17,7 @@ implemented yet.
 - [Per-host measurement policies](#per-host-measurement-policies)
 - [Comparison](#comparison)
 - [Recommendation](#recommendation)
+- [What CPS implements](#what-cps-implements)
 - [Recovery when measurements change](#recovery-when-measurements-change)
 - [Open work](#open-work)
 
@@ -38,9 +40,11 @@ the host ([`src/boot/uki.rs`](../../src/boot/uki.rs)). `ukify` combines:
 `sbctl` signs the UKI with the host's own `db` key. The ESP entry records the
 UKI digest and command line (`# cps-uki-sha256`, `# cps-uki-cmdline`), and
 `cps boot activate` and `bless` check both before selecting an environment.
-CPS does not embed PCR signatures (`.pcrsig`, `.pcrpkey`) and does not enroll
-TPM tokens. The subvolume ID differs for every environment, so every staged
-trial has a different command line and a different UKI.
+With a host PCR key configured, `ukify` also embeds the public key
+(`.pcrpkey`) and a signed PCR 11 policy (`.pcrsig`); see
+[What CPS implements](#what-cps-implements). CPS does not enroll TPM tokens.
+The subvolume ID differs for every environment, so every staged trial has a
+different command line and a different UKI.
 
 ## What firmware and systemd measure
 
@@ -100,7 +104,8 @@ verifiable. Two TPM policies fit:
 
 - **Signed PCR 11 policy with a host key.** CPS passes a host PCR key to
   `ukify --pcr-private-key` when it builds each UKI. LUKS2 is enrolled once
-  with `--tpm2-public-key=host.pem --tpm2-public-key-pcrs=11 --tpm2-pcrs=7`.
+  with `--tpm2-public-key=host.pem --tpm2-public-key-pcrs=11 --tpm2-pcrs=7+12`,
+  PCR 12 bound to zero.
   Every new environment unlocks without re-enrollment, and a UKI with
   another root or subvolume gets no signature without the host key. Old
   signatures cannot be revoked, so every UKI that still verifies under
@@ -163,6 +168,49 @@ mount, and bind PCR 7 literally. Add `systemd-pcrlock` once it is stable to
 revoke pruned environments. Shipping a prebuilt initramfs strengthens the
 link from the initramfs to the release where hosts can use one.
 
+## What CPS implements
+
+`pcr-private-key` and `pcr-public-key` in `boot-btrfs` (or
+`--pcr-private-key` and `--pcr-public-key` on `cps boot activate`) name a PEM
+key pair. CPS passes the private key to `ukify --pcr-private-key` for every
+UKI it builds, trial, backup, or bootstrap, signing PCR 11 for the phases
+`enter-initrd`, `enter-initrd:leave-initrd`, `…:sysinit`, and `…:ready`.
+ukify derives `.pcrpkey` from the private key, and CPS disables the automatic
+`.hwids` section, whose PCR 11 measurement it does not predict. CPS refuses a
+private key not owned by root or readable by group or others, or stored on
+the subvolume of the activated root or of a registered running root, and a
+public key file holding anything but one PEM public key. A UKI built for a
+new entry must carry a `.pcrsig` and a `.pcrpkey` equal to the configured
+public key, so a mismatched key pair fails activation.
+
+Signing through `ready` lets the booted system unseal as well as the
+initramfs. PCR 11 does not cover systemd-stub's companion files: addons,
+credentials, and configuration extensions on the ESP are measured into PCR 12,
+and a `db`-signed command-line addon could select another subvolume. CPS UKIs
+load none, so enrollment binds PCR 12 to zero.
+Blessing and fallback select existing UKIs, which keep their signatures. See
+[Measured boot and TPM-bound unlock](../setups/btrfs.md#measured-boot-and-tpm-bound-unlock).
+
+`cps boot measurements --json` is the host record. For each UKI environment
+it reports the ID, name, revision, trial status, command line, subvolume ID,
+UKI, kernel, and initramfs digests, the embedded PCR public key, whether the
+UKI is signed, and the PCR 11 value of each phase, which CPS computes from
+the UKI on the ESP as `systemd-measure calculate` does (see
+[JSON output](../reference/json.md#boot-measurements)). The image revision
+and catalog pins come from `cps status --json` in each environment.
+
+A [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
+is unmeasured: `kexec` keeps the running boot's PCRs, so the new initramfs
+sees the old PCR 11 plus repeated phase measurements and cannot unseal. With
+a PCR key configured, `cps boot handover` refuses and `unattended-upgrade`
+rejects `reboot "handover"`; a trial whose UKI carries a PCR 11 policy is
+refused for handover however it was activated. The record's `running_handover` flags a kernel that came
+from a handover.
+
+[`tests/boot-measurements-vm.sh`](../../tests/boot-measurements-vm.sh)
+demonstrates the design under OVMF Secure Boot and `swtpm` on two layouts
+(see [the VM suite](boot-tests.md#measured-boot-and-tpm-bound-unlock)).
+
 ## Recovery when measurements change
 
 When the TPM refuses to unseal, `systemd-cryptsetup` falls back to another
@@ -183,14 +231,16 @@ LUKS2 keyslot, so every host needs a recovery key enrolled beforehand
 
 ## Open work
 
-- No CPS code produces PCR signatures, pcrlock policies, or host records
-  for a verifier.
-- The demonstration the issue asks for, trial boot, blessing, failed-trial
-  fallback, and TPM-bound LUKS2 unlock on two hosts with different layouts,
-  plus rejection of an unauthorized root selection, needs a VM scenario with
-  OVMF Secure Boot keys and `swtpm`. The
-  [VM suite](boot-tests.md) has neither yet.
-- A [staged kernel handover](../client/system.md#switch-to-a-staged-kernel-with-handover)
-  boots the new kernel through `kexec`, which does not reset PCRs. A TPM
-  unlock in the new initramfs sees the old boot's PCR 11 plus its phase
-  measurements and would fail under either policy.
+- **Revocation.** Every UKI signed with the host PCR key unlocks for as long
+  as it verifies under Secure Boot, including pruned environments. Revoking
+  them needs `systemd-pcrlock`, once it is no longer experimental, or a
+  rotated PCR key and re-enrollment.
+- **Enrollment.** CPS signs policies but does not enroll TPM tokens; the
+  administrator runs `systemd-cryptenroll` once per volume.
+- **Verifier.** The host record covers the boot artifacts. A verifier also
+  joins `cps status --json` from each environment for the image revision and
+  catalog pins, and checks quotes against the record; neither lives in CPS.
+- **VM coverage.** The scenario boots UKIs through systemd-boot only; direct
+  UEFI (`uefi=#true`) is covered by unit tests, not by a measured boot. Its
+  BusyBox PID 1 stands in for the systemd units that extend the `sysinit`
+  and `ready` phases and bless a trial, and it does not run in CI.

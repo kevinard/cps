@@ -10,6 +10,9 @@
 .B \&list
 \&List registered boot environments and the configured default
 .TP
+.B \&measurements
+\&Print the PCR 11 values each UKI environment reaches, for a TPM verifier
+.TP
 .B \&create
 \&Snapshot the running system as a named environment without selecting it
 .TP
@@ -63,6 +66,24 @@
 \&List registered boot environments and the configured default
 .PP
 .B \&cps boot list [OPTIONS]
+.PP
+.B Options
+.TP
+.B \&\-\-config <CONFIG>
+\&Distribution configuration that names the ESP [default: /etc/cps/image.kdl]
+.TP
+.B \&\-\-esp <ESP>
+\&Mount point of the EFI System Partition (default: from \-\-config)
+.TP
+.B \&\-\-json
+\&Print JSON instead of text
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps boot measurements"
+\&Print the PCR 11 values each UKI environment reaches, for a TPM verifier
+.PP
+.B \&cps boot measurements [OPTIONS]
 .PP
 .B Options
 .TP
@@ -274,6 +295,12 @@
 .TP
 .B \&\-\-auto\-staged
 \&Tag the trial as auto\-staged so subsequent live changes or newer upgrades may replace it
+.TP
+.B \&\-\-pcr\-private\-key <PATH>
+\&Sign a PCR 11 policy into the UKI with this PEM private key, kept outside boot environments
+.TP
+.B \&\-\-pcr\-public\-key <PATH>
+\&PEM public key of \-\-pcr\-private\-key, as enrolled in the TPM; each new UKI must embed it
 .TP
 .B \&\-h, \-\-help
 \&Print help

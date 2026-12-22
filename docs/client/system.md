@@ -342,6 +342,11 @@ a `memfd` via systemd's FD store). Both kernels need `kho=on` and
 [cps-boot(1)](../reference/man/cps-boot.1)). When a fix is available as a
 livepatch, use livepatching instead to keep workloads running in place.
 
+Handover is not measured: `kexec` does not reset the TPM, so the new kernel
+runs with the old boot's PCR 11 and cannot unseal TPM-bound storage. CPS
+refuses handover on hosts with a PCR key and to a trial whose UKI carries a
+[signed PCR policy](../setups/btrfs.md#measured-boot-and-tpm-bound-unlock).
+
 ### Apply a livepatch
 
 When a kernel fix ships as a livepatch package, you can patch the running
