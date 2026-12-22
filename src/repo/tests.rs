@@ -340,6 +340,31 @@ fn signed_dependency_summaries_must_match_their_manifests() -> Result<()> {
     Ok(())
 }
 
+/// A kept catalog withdraws what a newer one retires, but keeps the build
+/// evidence that verifies installed copies.
+#[test]
+fn applied_withdrawals_keep_build_evidence() -> Result<()> {
+    let id = "cps://canopa/apps/old@1.0.0-0";
+    let mut kept = Catalog::empty("canopa");
+    kept.entries.insert(
+        id.to_owned(),
+        CatalogEntry::digest_only(digest(id.as_bytes())),
+    );
+    kept.attestations
+        .insert(id.to_owned(), digest(b"build evidence"));
+    kept.sequence = 1;
+    let mut newer = kept.clone();
+    newer.withdraw(id)?;
+    newer.sequence = 3;
+    newer.prune_withdrawals(2)?;
+    assert!(newer.retired.contains_key(id));
+
+    kept.apply_withdrawals(&newer);
+    assert!(kept.is_withdrawn(id) && !kept.is_active(id));
+    assert_eq!(kept.attestations[id], digest(b"build evidence"));
+    Ok(())
+}
+
 #[test]
 fn successors_drop_withdrawals_only_through_the_signed_pruning_cutoff() -> Result<()> {
     let id = "cps://canopa/apps/old@1.0.0-0";

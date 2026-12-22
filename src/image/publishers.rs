@@ -168,14 +168,15 @@ impl Image {
     }
 }
 
-/// The newest catalogs of the signed publishers, by name, while a local
-/// request keeps the applied profile. The request reads each signed
-/// publisher's archived checkpoint, less what its newest catalog withdraws.
-pub(crate) struct KeptCatalogs(BTreeMap<String, Catalog>);
+/// The catalogs a local request reads while it keeps the applied profile:
+/// each signed publisher's archived checkpoint, less what the target
+/// publication's catalog withdraws. By publisher, the target catalogs that
+/// differ from the checkpoint, with their SHA-256.
+pub(crate) struct KeptCatalogs(BTreeMap<String, (String, Catalog)>);
 
 impl KeptCatalogs {
     /// The catalog the kept profile offers for the signed `publisher`, with
-    /// its SHA-256.
+    /// the SHA-256 of its checkpoint.
     pub(crate) fn read<'a>(
         &self,
         image: &Image,
@@ -187,27 +188,34 @@ impl KeptCatalogs {
             .get(&publisher.name)
             .with_context(|| format!("missing catalog checkpoint for {}", publisher.name))?;
         let mut catalog = catalogs::read_checkpoint(&image.db, publisher, point)?;
-        if let Some(newest) = self.0.get(&publisher.name) {
-            catalog.apply_withdrawals(newest);
+        if let Some((_, target)) = self.0.get(&publisher.name) {
+            catalog.apply_withdrawals(target);
         }
         Ok((catalog, &point.catalog))
+    }
+
+    /// The target catalog whose withdrawals apply to `publisher`, which a
+    /// plan pins so that applying it reads the same withdrawals.
+    pub(crate) fn pin(&self, publisher: &str) -> Option<&str> {
+        self.0.get(publisher).map(|(hash, _)| hash.as_str())
     }
 }
 
 impl Image {
-    /// The signed profile a request other than an upgrade selects from, given
-    /// `saved`, the primary catalog of a saved plan. While the newest
-    /// publication would change the applied release, that is the applied
-    /// profile, read from the image's archived catalogs, so the archived
-    /// profile stays the applied one, as a freeze keeps a build. Its
-    /// [`KeptCatalogs`] carry the newest withdrawals. Otherwise it is the
-    /// newest or saved publication, as for an upgrade.
+    /// The signed profile a request other than an upgrade selects from. Its
+    /// target is the primary catalog `saved` that a saved plan pins, else the
+    /// newest. The request reads the target only if it keeps the applied
+    /// release and every installed package of the primary stays active in it,
+    /// so the catalog checkpoint moves only to a catalog in which the image's
+    /// composition is valid. Otherwise the request keeps the applied profile,
+    /// read from the image's archived catalogs, as a freeze keeps a build,
+    /// and only the target's withdrawals apply ([`KeptCatalogs`]).
     pub(crate) fn local_profile(
         &self,
-        publishers: &Publishers,
-        settings: &Settings,
+        state: &State,
         saved: Option<&str>,
     ) -> Result<(Option<SelectedProfile>, Option<KeptCatalogs>)> {
+        let (publishers, settings) = (&state.publishers, &state.settings);
         let primary = &publishers.as_slice()[0];
         let applied = settings
             .catalog_checkpoints
@@ -216,45 +224,60 @@ impl Image {
         let (Some(name), Some(applied)) = (publishers.release_profile(), applied) else {
             return Ok((self.select_profile(publishers, settings, saved)?, None));
         };
-        if saved.is_some_and(|pin| pin != applied.catalog) {
-            return Ok((self.select_profile(publishers, settings, saved)?, None));
+        let mut kept = BTreeMap::new();
+        if saved != Some(applied.catalog.as_str()) {
+            let target = self
+                .select_profile(publishers, settings, saved)?
+                .context("missing signed release profile")?;
+            if target.checkpoint.catalog != applied.catalog {
+                let pin = target.pin(&primary.name);
+                let (catalog, hash) =
+                    read_selected_catalog(&primary.repo, &primary.name, &primary.key, pin)?;
+                // Images that applied their profile before CPS recorded the
+                // release keep it.
+                let keeps_release = match &settings.release {
+                    Some(release) => target.release(name)?.identity == release.identity,
+                    None => false,
+                };
+                if keeps_release
+                    && state
+                        .installed
+                        .values()
+                        .map(|package| &package.published.manifest)
+                        .filter(|manifest| manifest.publisher == primary.name)
+                        .all(|manifest| catalog.is_active(&manifest.id()))
+                {
+                    return Ok((Some(target), None));
+                }
+                ensure!(
+                    applied.track == primary.track,
+                    "{} now follows track {}; apply its signed profile with cps upgrade first",
+                    primary.name,
+                    primary.track
+                );
+                kept.insert(primary.name.clone(), (hash, catalog));
+                for companion in &publishers.signed_publishers()[1..] {
+                    let pin = target
+                        .pin(&companion.name)
+                        .context("missing signed profile pin")?;
+                    if settings
+                        .catalog_checkpoints
+                        .get(&companion.name)
+                        .is_none_or(|point| point.catalog != pin.sha256)
+                    {
+                        let (catalog, hash) = read_selected_catalog(
+                            &companion.repo,
+                            &companion.name,
+                            &companion.key,
+                            Some(pin),
+                        )?;
+                        kept.insert(companion.name.clone(), (hash, catalog));
+                    }
+                }
+            }
         }
-        let newest = self
-            .select_profile(publishers, settings, None)?
-            .context("missing signed release profile")?;
-        // A saved plan that names the applied catalog reads it as kept, as
-        // does an image that applied its profile before CPS recorded the
-        // release.
-        if saved.is_none()
-            && let Some(release) = &settings.release
-            && newest.release(name)?.identity == release.identity
-        {
-            return Ok((Some(newest), None));
-        }
-        ensure!(
-            applied.track == primary.track,
-            "{} now follows track {}; apply its signed profile with cps upgrade first",
-            primary.name,
-            primary.track
-        );
         let mut catalog = catalogs::read_checkpoint(&self.db, primary, applied)?;
         let record = catalogs::profile(&mut catalog, &applied.catalog, name, publishers, settings)?;
-        let mut kept = BTreeMap::new();
-        for publisher in publishers.signed_publishers() {
-            let pin = newest
-                .pin(&publisher.name)
-                .context("missing signed profile pin")?;
-            if settings
-                .catalog_checkpoints
-                .get(&publisher.name)
-                .is_some_and(|point| point.catalog == pin.sha256)
-            {
-                continue;
-            }
-            let (catalog, _) =
-                read_selected_catalog(&publisher.repo, &publisher.name, &publisher.key, Some(pin))?;
-            kept.insert(publisher.name.clone(), catalog);
-        }
         let selected = SelectedProfile {
             primary: CatalogPin::primary(primary.name.clone(), applied.catalog.clone()),
             record,

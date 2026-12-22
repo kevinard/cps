@@ -67,11 +67,13 @@ pub(crate) fn select_install_sources(
 ) -> Result<()> {
     let image = Image::open_query(root)?;
     image.require_clean()?;
-    let publishers = image.publishers()?;
+    let state = image.state()?;
+    let publishers = &state.publishers;
     if publishers.as_slice().len() < 2 {
         return Ok(());
     }
-    let installed = installed(&image, &publishers)?;
+    verify_installed(&state.installed, publishers)?;
+    let installed = &state.installed;
     let specs = packages
         .iter()
         .map(|input| Ok((input.as_str(), PackageSpec::parse(input)?)))
@@ -84,8 +86,7 @@ pub(crate) fn select_install_sources(
     if choices.is_empty() {
         return Ok(());
     }
-    let settings = image.settings()?;
-    let (profile, kept) = image.local_profile(&publishers, &settings, None)?;
+    let (profile, kept) = image.local_profile(&state, None)?;
     for publisher in publishers.as_slice() {
         let AvailableCatalog {
             packages: catalog,
@@ -93,8 +94,8 @@ pub(crate) fn select_install_sources(
             ..
         } = locally_available(
             &image,
-            &publishers,
-            &settings,
+            publishers,
+            &state.settings,
             publisher,
             profile.as_ref(),
             kept.as_ref(),
@@ -645,7 +646,7 @@ pub(crate) fn package_policy(root: &Path, spec: &str, probe: bool) -> Result<Pac
     let selector = PackageSpec::parse(spec)?;
     let image = Image::open_query(root)?;
     let (state, _) = verified_intent(&image)?;
-    let (profile, kept) = image.local_profile(&state.publishers, &state.settings, None)?;
+    let (profile, kept) = image.local_profile(&state, None)?;
     let installed = state.installed.get(selector.name);
     let mut preferred = installed
         .map(|package| package.published.manifest.publisher.clone())

@@ -942,17 +942,16 @@ impl Catalog {
 
     /// Withdraw the active packages that `newer`, a later catalog of the
     /// same publisher, withdraws or retires: a request that keeps reading
-    /// this catalog still honors newer withdrawals.
+    /// this catalog still honors newer withdrawals. Their build evidence
+    /// stays, so installed copies still verify against this catalog.
     pub(crate) fn apply_withdrawals(&mut self, newer: &Self) {
         for (id, withdrawal) in &newer.withdrawals {
             if self.entries.remove(id).is_some() {
-                self.attestations.remove(id);
                 self.withdrawals.insert(id.clone(), withdrawal.clone());
             }
         }
         for (id, retired) in &newer.retired {
             if self.entries.remove(id).is_some() {
-                self.attestations.remove(id);
                 self.retired.insert(id.clone(), retired.clone());
             }
         }

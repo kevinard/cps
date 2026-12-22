@@ -633,11 +633,11 @@ fn independent_packages_and_profile_upgrades_change_only_what_the_plan_lists() -
 }
 
 /// Local requests follow the profile publisher's publications that keep the
-/// applied release. Once a publication changes it, they keep the applied
-/// profile, read from the image's archived catalogs, so a targeted install
-/// from another publisher leaves the image lockable; newer withdrawals still
-/// apply, and `cps policy` reads what the planner reads. The next upgrade
-/// applies the newer publication.
+/// applied release and every installed package. Otherwise they keep the
+/// applied profile, read from the image's archived catalogs, so a targeted
+/// install from another publisher leaves the image lockable; the target's
+/// withdrawals still apply, pinned in the plan, and `cps policy` reads what
+/// the planner reads. The next upgrade applies the newer publication.
 #[test]
 fn local_installs_keep_the_applied_profile_publication() -> Result<()> {
     use crate::{add_publisher, query::package_policy};
@@ -647,7 +647,14 @@ fn local_installs_keep_the_applied_profile_publication() -> Result<()> {
     for version in ["1.0.0-0", "2.0.0-0"] {
         f.package("desktop/base", version, String::new())?;
     }
-    for name in ["desktop/extra", "desktop/old", "desktop/gone"] {
+    for name in [
+        "desktop/extra",
+        "desktop/gone",
+        "desktop/late",
+        "desktop/more",
+        "desktop/old",
+        "desktop/unused",
+    ] {
         f.package(name, "1.0.0-0", String::new())?;
     }
     let agent = |version: &str| {
@@ -723,34 +730,62 @@ fn local_installs_keep_the_applied_profile_publication() -> Result<()> {
         Ok(policy.target_manifest)
     };
 
-    // A publication that keeps the release applies at once, with its
-    // withdrawal, and the next change records its catalog.
-    let applied = publish_profile("1.0.0-0", "cps://canopa/desktop/old@1.0.0-0")?;
-    assert!(withdrawn("desktop/old")?);
-    let extra = plan(&f.root, install("desktop/extra"))?;
-    assert_eq!(changed(&extra), ["desktop/extra"]);
-    apply(&f.root, &extra)?;
+    // Plan an install that changes only the requested package.
+    let local = |package: &str| -> Result<Plan> {
+        let plan = plan(&f.root, install(package))?;
+        assert_eq!(
+            changed(&plan),
+            [crate::model::PackageSpec::parse(package)?.name]
+        );
+        Ok(plan)
+    };
+    apply(&f.root, &local("desktop/old")?)?;
+
+    // A publication that keeps the release and the installed packages applies
+    // at once, with its withdrawal, and the next change records its catalog.
+    let applied = publish_profile("1.0.0-0", "cps://canopa/desktop/unused@1.0.0-0")?;
+    assert!(withdrawn("desktop/unused")?);
+    apply(&f.root, &local("desktop/extra")?)?;
     assert_eq!(locked_catalog()?, applied);
     let applied_base = target()?;
 
+    // One that withdraws an installed package leaves the checkpoint where the
+    // composition is valid, and the plan pins the withdrawal's catalog.
+    let pruned = publish_profile("1.0.0-0", "cps://canopa/desktop/old@1.0.0-0")?;
+    let more = local("desktop/more")?;
+    assert_eq!(more.catalogs["canopa"], pruned);
+    apply(&f.root, &more)?;
+    assert_eq!(locked_catalog()?, applied);
+
     // One that changes the release waits for the upgrade, though its
-    // withdrawal applies now, and `cps policy` reads the kept profile.
-    // Local requests no longer need the applied catalog cached.
+    // withdrawal applies now, and `cps policy` reads the kept profile. A
+    // saved plan applies the withdrawals it pinned, and local requests no
+    // longer need the applied catalog cached.
     let newer = publish_profile("2.0.0-0", "cps://canopa/desktop/gone@1.0.0-0")?;
+    let late = local("desktop/late")?;
+    let newest = publish_profile("2.0.0-0", "cps://canopa/desktop/late@1.0.0-0")?;
     agent("2.0.0-0")?;
     fs::remove_file(f.repo.join("catalogs").join(&applied))?;
-    let targeted = plan(&f.root, install("cps://fleet/fleet/agent@2.0.0-0"))?;
-    assert_eq!(changed(&targeted), ["fleet/agent"]);
+    assert_eq!(late.catalogs["canopa"], newer);
+    apply(&f.root, &late)?;
+    let targeted = local("cps://fleet/fleet/agent@2.0.0-0")?;
+    assert_eq!(targeted.catalogs["canopa"], newest);
     apply(&f.root, &targeted)?;
     assert_eq!(locked_catalog()?, applied);
-    assert!(withdrawn("desktop/gone")?);
+    assert!(withdrawn("desktop/gone")? && withdrawn("desktop/late")?);
     assert_eq!(target()?, applied_base);
 
+    // The newest catalog withdraws two installed packages, which a lock of
+    // the upgraded image would refuse.
+    let remove = Request::Remove {
+        packages: vec!["desktop/late".into(), "desktop/old".into()],
+    };
+    apply(&f.root, &plan(&f.root, remove)?)?;
     let upgrade = plan(&f.root, Request::Update)?;
     assert_eq!(upgrade.request, Request::UpdateProfile);
     assert_eq!(changed(&upgrade), ["desktop/base"]);
     apply(&f.root, &upgrade)?;
-    assert_eq!(locked_catalog()?, newer);
+    assert_eq!(locked_catalog()?, newest);
     assert_ne!(target()?, applied_base);
     Ok(())
 }

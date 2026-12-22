@@ -440,7 +440,7 @@ pub(super) fn load(
         let profile = image.select_profile(&state.publishers, &state.settings, primary_pin)?;
         (profile, None)
     } else {
-        image.local_profile(&state.publishers, &state.settings, primary_pin)?
+        image.local_profile(state, primary_pin)?
     };
     if updating && let Some(profile) = &profile {
         if let Some(advisories) = advisories {
@@ -468,9 +468,11 @@ pub(super) fn load(
         let signed = profile
             .as_ref()
             .and_then(|profile| profile.pin(&publisher.name));
+        // A kept profile pins the catalog whose withdrawals it applies.
+        let kept_pin = kept.as_ref().and_then(|kept| kept.pin(&publisher.name));
         let snapshot = if let Some(required) = signed {
             ensure!(
-                pin.is_none_or(|pin| pin == required.sha256),
+                pin.is_none_or(|pin| pin == kept_pin.unwrap_or(&required.sha256)),
                 "{} catalog for {} differs from the signed release profile",
                 if lock.is_some() {
                     "image lock"
@@ -503,17 +505,16 @@ pub(super) fn load(
                 &snapshot.obsoletions,
             );
         }
-        snapshots.push((publisher, signed, snapshot));
+        let pin = kept_pin.unwrap_or(&snapshot.sha256).to_owned();
+        snapshots.push((publisher, signed, snapshot, pin));
     }
     catalogs.renames.check_request(updating)?;
     catalogs.renames.reserve_sources(&mut sources)?;
-    for (publisher, signed, snapshot) in snapshots {
+    for (publisher, signed, snapshot, pin) in snapshots {
         catalogs
             .checkpoints
             .insert(publisher.name.clone(), snapshot.builds.history.clone());
-        catalogs
-            .pins
-            .insert(publisher.name.clone(), snapshot.sha256.clone());
+        catalogs.pins.insert(publisher.name.clone(), pin);
         if deferred_publishers.contains(&publisher.name) {
             continue;
         }
