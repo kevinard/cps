@@ -327,18 +327,15 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
         ctx.config.publisher
     );
 
-    let work_recipes = ctx.work_dir().join("recipes");
-    if work_recipes.exists() {
-        fs::remove_dir_all(&work_recipes)?;
-    }
-    copy_dir_all(&recipes_root, &work_recipes)?;
+    let run_work = stage_recipe_tree(&ctx.work_dir(), &recipes_root)?;
+    let work_recipes = run_work.path().join("recipes");
     write_published_tsv(&ctx.state_dir)?;
 
     let plan = plan_recipes(&work_recipes, &opts.targets, &ctx.config.exclusive_recipes)?;
     ensure!(!plan.is_empty(), "no recipes to build");
 
     let worker_budget =
-        resolve_worker_budget(ctx, &ctx.work_dir(), max_concurrent, explicit_build_jobs)?;
+        resolve_worker_budget(ctx, run_work.path(), max_concurrent, explicit_build_jobs)?;
 
     let mut report = run_dag_schedule(
         &plan,
@@ -365,6 +362,20 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
 
     report.catalog = read_current_opt(&repo)?;
     Ok(report)
+}
+
+/// Copy the recipe tree into a new directory under `work_dir` for one tree
+/// build, removed when the returned guard drops. Each build plans, pins and
+/// writes its worker configuration there, so builds of different checkouts
+/// that share a cache cannot replace each other's recipes mid-run; the
+/// publish lock still serializes their publications.
+fn stage_recipe_tree(work_dir: &Path, recipes_root: &Path) -> Result<tempfile::TempDir> {
+    let run_work = tempfile::Builder::new()
+        .prefix("build-")
+        .tempdir_in(work_dir)
+        .with_context(|| format!("creating a build directory in {}", work_dir.display()))?;
+    copy_dir_all(recipes_root, &run_work.path().join("recipes"))?;
+    Ok(run_work)
 }
 
 #[derive(Clone, Debug)]
@@ -1959,6 +1970,30 @@ mod tests {
              }}\n"
         );
         fs::write(dir.join("build.kdl"), recipe)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage_recipe_tree_gives_each_build_its_own_copy() -> Result<()> {
+        let dir = TempDir::new()?;
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work)?;
+        let checkout_a = dir.path().join("a");
+        let checkout_b = dir.path().join("b");
+        write_test_recipe(&checkout_a, "lib/a", "lib/a", None, None)?;
+        write_test_recipe(&checkout_b, "lib/b", "lib/b", None, None)?;
+
+        let run_a = stage_recipe_tree(&work, &checkout_a)?;
+        let run_b = stage_recipe_tree(&work, &checkout_b)?;
+        assert_ne!(run_a.path(), run_b.path());
+        assert!(run_a.path().join("recipes/lib/a/build.kdl").is_file());
+        assert!(!run_a.path().join("recipes/lib/b").exists());
+
+        let kept = run_a.path().to_path_buf();
+        drop(run_b);
+        assert!(kept.join("recipes/lib/a/build.kdl").is_file());
+        drop(run_a);
+        assert_eq!(fs::read_dir(&work)?.count(), 0);
         Ok(())
     }
 
