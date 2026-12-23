@@ -10,6 +10,7 @@ pub mod cli;
 mod clock;
 mod csaf;
 mod debug;
+mod debuginfod;
 mod file_caps;
 #[cfg(fuzzing)]
 #[doc(hidden)]
@@ -53,6 +54,7 @@ pub(crate) use build::{
 };
 pub(crate) use csaf::{CompanionRepo, export_profile_csaf};
 pub(crate) use debug::restore_debug;
+pub(crate) use debuginfod::export_debuginfod;
 pub(crate) use generate::{
     check_manifest_dependencies, generate_manifest_for_architecture, generated_dependencies,
     suggest_dependencies,

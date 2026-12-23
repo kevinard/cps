@@ -55,6 +55,7 @@ man -M "$man_dir" cps
 | Publish packages and manage the publisher trust root | [publish](man/cps-publish.1) (`publish manifests`, `publish bundle`, `publish release`), [repo](man/cps-repo.1) (`repo trust`, `repo resign`, `repo withdraw`) | [Publish and retire packages](../publisher/publishing.md) |
 | Archive build evidence, verify rebuilds, and track reproducibility | [repo](man/cps-repo.1) (`repo attestation`, `repo rebuild-inputs`, `repo verify-rebuild`, `repo reproducibility`, `repo archive-sources`), [source](man/cps-source.1) (`source fetch-archived`) | [Archive and verify build evidence](../publisher/rebuilds.md) |
 | Set up and serve a repository, its replicas, and LAN caches | [repo](man/cps-repo.1) (`repo init`, `repo deploy`, `repo refresh`, `repo replicate`, `repo nginx-config`) | [Quick setup](../publisher/mirrors.md#quick-setup) |
+| Serve debug symbols to debuggers by build ID | [repo](man/cps-repo.1) (`repo debuginfod`) | [Serve debug symbols over debuginfod](../publisher/debuginfod.md) |
 | Export, sign, sync, or refresh a mirror by hand | [repo](man/cps-repo.1) (`repo export`, `repo sign-export`, `repo refresh-metadata`, `repo sync`) | [Serve a mirror](../publisher/mirrors.md) · [Mirror clients](../client/mirrors.md) |
 | Choose and rank the mirrors a client uses | [publisher](man/cps-publisher.1) (`publisher mirror list`, `publisher mirror rank`) | [Mirror lists](../client/publishers.md#mirror-lists) |
 | Create, name, inspect, or switch boot environments | [boot](man/cps-boot.1) | [Boot operations](../setups/boot-operations.md) |
