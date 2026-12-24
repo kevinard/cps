@@ -1,4 +1,5 @@
 pub(crate) mod expand;
+mod kept;
 pub(crate) mod pattern;
 pub(crate) mod sandbox;
 pub(crate) mod snapshot;
@@ -7,6 +8,7 @@ mod staged;
 mod strip;
 pub(crate) use snapshot::{GitSnapshotRef, prepare_git_snapshot_ref};
 
+use kept::{KeptTree, SignedTree};
 use staged::StagedTree;
 
 use std::{
@@ -14,7 +16,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::ExitStatus,
 };
@@ -40,7 +42,7 @@ use crate::{
     model::{FileDigest, Manifest, Node, digest, digest_reader},
     plan::{CandidateSet, Candidates, resolve_packages, select_paths},
     repo::{
-        MANIFEST_LIMIT, SigningKey, read_limited, read_trust_root,
+        MANIFEST_LIMIT, SigningKey, read_key, read_limited, read_trust_root,
         release::{compressed_payload_name, copy_compressed_payload, fetch_repository_payloads},
         snapshot, stage_blob,
     },
@@ -55,7 +57,8 @@ pub(crate) struct BuildSettings<'a> {
     pub output: &'a Path,
     pub check_reproducible: bool,
     pub builder_signing_key: Option<&'a Path>,
-    /// Keep the build tree in this new directory for later [`develop`] sessions.
+    /// Keep the build tree in this new directory for later [`develop`]
+    /// sessions, signed with the builder key.
     pub keep_tree: Option<&'a Path>,
 }
 
@@ -63,58 +66,11 @@ pub(crate) struct BuildSettings<'a> {
 pub(crate) struct DevelopSession<'a> {
     /// A host directory mounted at `/build/workspace`.
     pub workspace: Option<&'a Path>,
-    /// A tree that a build of this exact recipe kept.
-    pub restore_tree: Option<&'a Path>,
+    /// A tree that a build of this exact recipe kept, and the public key of
+    /// the builder that signed it.
+    pub restore_tree: Option<(&'a Path, &'a Path)>,
     /// The command to run, or an interactive shell when empty.
     pub command: &'a [OsString],
-}
-
-/// The build tree of a running build, moved into place once its bundle is
-/// published and removed if the build fails. In it, `build` is the sandbox's
-/// `/build` as the recipe script left it, and `build.kdl` is the effective
-/// recipe, whose toolchain and source pins say what the tree was built from.
-struct KeptTree<'a> {
-    stage: sandbox::WorkTree,
-    destination: &'a Path,
-}
-
-const TREE_BUILD: &str = "build";
-const TREE_RECIPE: &str = "build.kdl";
-
-impl<'a> KeptTree<'a> {
-    /// Check DESTINATION before the build, so that a long one does not fail
-    /// at its end.
-    fn new(destination: &'a Path, work: &Path) -> Result<Self> {
-        match destination.symlink_metadata() {
-            Ok(_) => bail!("build tree {} already exists", destination.display()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-        let stage = sandbox::WorkTree::new_in(parent(destination), ".cps-tree-")
-            .with_context(|| format!("opening the parent of {}", destination.display()))?;
-        ensure!(
-            fs::metadata(stage.path())?.dev() == fs::metadata(work)?.dev(),
-            "the build tree {} must be on the filesystem of TMPDIR",
-            destination.display()
-        );
-        Ok(Self { stage, destination })
-    }
-
-    fn build(&self) -> PathBuf {
-        self.stage.path().join(TREE_BUILD)
-    }
-
-    fn finish(self, recipe_bytes: &[u8]) -> Result<()> {
-        fs::write(self.stage.path().join(TREE_RECIPE), recipe_bytes)?;
-        renameat_with(
-            CWD,
-            self.stage.path(),
-            CWD,
-            self.destination,
-            RenameFlags::NOREPLACE,
-        )
-        .with_context(|| format!("creating {}", self.destination.display()))
-    }
 }
 
 pub(crate) enum BuildToolchain<'a> {
@@ -181,6 +137,10 @@ pub(crate) fn build(
         builder_signing_key,
         keep_tree,
     } = settings;
+    ensure!(
+        keep_tree.is_none() || builder_signing_key.is_some(),
+        "keeping a build tree requires a builder signing key"
+    );
     let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker, overrides)?;
 
     let destination = fs::canonicalize(parent(output))
@@ -256,14 +216,15 @@ pub(crate) fn build(
         );
         write(&expanded_manifest_path(&manifest.name), text.as_bytes())?;
     }
-    if let Some(key) = builder_signing_key {
+    let key = builder_signing_key.map(SigningKey::open).transpose()?;
+    if let Some(key) = &key {
         let runs = if check_reproducible {
             BuildRuns::Reproducible
         } else {
             BuildRuns::Single
         };
         let bytes = attestation::sign(
-            &SigningKey::open(key)?,
+            key,
             attestation::BuildStatement {
                 manifests: &built.manifests,
                 recipe: &recipe,
@@ -278,8 +239,8 @@ pub(crate) fn build(
     }
     tree.finish()?;
     publish_bundle(&stage, &destination, name)?;
-    if let Some(kept) = kept {
-        kept.finish(&recipe_bytes)?;
+    if let (Some(kept), Some(key)) = (kept, &key) {
+        kept.finish(&recipe_bytes, key)?;
     }
     Ok(built.manifests.iter().map(Manifest::id).collect())
 }
@@ -358,16 +319,10 @@ pub(crate) fn develop(
     overrides: &BTreeMap<String, String>,
 ) -> Result<ExitStatus> {
     let (recipe_bytes, recipe, _) = checked_recipe(recipe_path, worker, overrides)?;
-    if let Some(tree) = session.restore_tree {
-        let kept = fs::read(tree.join(TREE_RECIPE))
-            .with_context(|| format!("reading the recipe of the build tree {}", tree.display()))?;
-        ensure!(
-            kept == recipe_bytes,
-            "the build tree {} was kept from a different recipe, toolchain or set of options",
-            tree.display()
-        );
-    }
-    let restore = session.restore_tree.map(|tree| tree.join(TREE_BUILD));
+    let restore = session
+        .restore_tree
+        .map(|(tree, key)| SignedTree::open(tree, &read_key(key)?, &recipe_bytes))
+        .transpose()?;
     let workspace = session.workspace.map(fs::canonicalize).transpose()?;
     let work = sandbox::WorkTree::new()?;
     if let Some(workspace) = &workspace {
@@ -390,7 +345,7 @@ pub(crate) fn develop(
         worker.jobs(),
         sandbox::Mode::Develop {
             workspace: workspace.as_deref(),
-            restore: restore.as_deref(),
+            restore: restore.as_ref(),
             command: session.command,
         },
     )

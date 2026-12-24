@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall, scmp_cmp};
 use rustix::io::{FdFlags, fcntl_setfd};
 
-use super::BuildRecipe;
+use super::{BuildRecipe, kept::SignedTree};
 
 /// Socket families that a recipe can allow by name. UNIX sockets are always
 /// allowed. The build's network namespace has only a loopback interface, so
@@ -265,8 +265,8 @@ pub(super) enum Mode<'a> {
     },
     Develop {
         workspace: Option<&'a Path>,
-        /// Start with a copy of this `/build` instead of an empty one.
-        restore: Option<&'a Path>,
+        /// Start with a verified copy of this `/build` instead of an empty one.
+        restore: Option<&'a SignedTree>,
         command: &'a [OsString],
     },
 }
@@ -313,24 +313,6 @@ fn scratch(work: &Path) -> Result<WorkTree> {
     Ok(scratch)
 }
 
-/// Copy the kept build tree SOURCE into the empty directory DESTINATION with
-/// its timestamps, so that make sees it as built. Reflinks make this cheap
-/// where the filesystem has them, and the session never changes SOURCE.
-fn restore_tree(source: &Path, destination: &Path) -> Result<()> {
-    let status = Command::new("cp")
-        .args(["-a", "--reflink=auto", "--"])
-        .arg(source.join("."))
-        .arg(destination)
-        .status()
-        .context("starting cp")?;
-    ensure!(
-        status.success(),
-        "copying the build tree {} failed with {status}",
-        source.display()
-    );
-    Ok(())
-}
-
 /// Remove a tree that a sandboxed program wrote, including directories it
 /// left without write or search permission, as Go's module cache and overlay
 /// work directories do.
@@ -374,7 +356,7 @@ pub(super) fn run(
         Mode::Develop {
             restore: Some(tree),
             ..
-        } => restore_tree(tree, &scratch.path().join("build"))?,
+        } => tree.copy_to(&scratch.path().join("build"))?,
         Mode::Build { keep: tree, .. } => keep = tree,
         Mode::Develop { .. } => {}
     }

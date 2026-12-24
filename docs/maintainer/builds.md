@@ -237,11 +237,13 @@ Without `--workspace DIR` (which bind-mounts `DIR` read-write at `/build/workspa
 Some work needs the tree a build left behind, such as a kernel livepatch built against its configured tree. Keep the tree of a successful build, then start sessions from it instead of rebuilding:
 
 ```sh
-cps build --toolchain-config toolchain.kdl --source-cache source-cache --keep-tree hello.tree --output hello.bundle hello.build.kdl
-cps develop --toolchain-config toolchain.kdl --source-cache source-cache --restore-tree hello.tree hello.build.kdl
+cps build --toolchain-config toolchain.kdl --source-cache source-cache --key builder.der --keep-tree hello.tree --output hello.bundle hello.build.kdl
+cps develop --toolchain-config toolchain.kdl --source-cache source-cache --restore-tree hello.tree --builder-key builder-public.der hello.build.kdl
 ```
 
-Each session gets its own copy at `/build` with the original timestamps (a reflink copy where the filesystem supports it), so the kept tree never changes. CPS refuses a tree from another recipe, toolchain, or set of options, and only keeps trees on the same filesystem as `TMPDIR`.
+Each session gets its own copy at `/build` with the original timestamps (a reflink copy where the filesystem supports it), so the kept tree never changes. CPS only keeps trees on the same filesystem as `TMPDIR`.
+
+The build signs the tree with its `--key`: every path, file content, symlink target, permission, and modification time, together with the effective recipe. Before anything runs, `cps develop` checks the session's copy against that signature and refuses a tree that changed since the build, that another key signed, or that came from another recipe, toolchain, or set of options. This reads the whole tree, once when keeping it and once per session.
 
 In a recipe repository, name the recipe in `repo.kdl` instead:
 

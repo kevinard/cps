@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,9 @@ pub(crate) const ATTESTATION_LIMIT: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_BUILDERS: usize = 16;
 const STATEMENT: &str = "https://in-toto.io/Statement/v1";
 const PUBLISHED_PREDICATE: &str = "urn:canopa:cps:published-build-provenance:v1";
+
+const TREE_PREDICATE: &str = "urn:canopa:cps:kept-build-tree:v1";
+const TREE_SUBJECT: &str = "build";
 
 /// The subject that names an output's exact published manifest.
 fn manifest_subject(name: &str) -> String {
@@ -191,12 +194,19 @@ struct Signature {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Statement {
+struct Statement<P> {
     #[serde(rename = "_type")]
     statement_type: String,
     subject: Vec<Subject>,
     predicate_type: String,
-    predicate: Predicate,
+    predicate: P,
+}
+
+/// The predicate of a kept build tree. See `build::kept`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreePredicate {
+    recipe_sha256: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -417,6 +427,44 @@ pub(crate) fn sign(key: &SigningKey, build: BuildStatement<'_>) -> Result<Vec<u8
     let payload = serde_json::to_vec(&statement)?;
     let signature = key.sign(Purpose::Attestation, &pae(&payload))?;
     envelope(&payload, [(key.key_id().as_str(), signature.as_slice())])
+}
+
+/// Sign the digest of a kept build tree with the effective RECIPE it was
+/// built from. Its predicate type keeps it from passing for a build's
+/// provenance, or a build's for it.
+pub(crate) fn sign_tree(key: &SigningKey, recipe: &[u8], tree: &FileDigest) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(&Statement {
+        statement_type: STATEMENT.to_owned(),
+        subject: vec![Subject::new(TREE_SUBJECT.to_owned(), tree)],
+        predicate_type: TREE_PREDICATE.to_owned(),
+        predicate: TreePredicate {
+            recipe_sha256: digest(recipe),
+        },
+    })?;
+    let signature = key.sign(Purpose::Attestation, &pae(&payload))?;
+    envelope(&payload, [(key.key_id().as_str(), signature.as_slice())])
+}
+
+/// Verify a kept build tree's signature by BUILDER_KEY for RECIPE, and return
+/// the digest that the tree must have.
+pub(crate) fn verify_tree(
+    bytes: &[u8],
+    builder_key: &PublicKey,
+    recipe: &[u8],
+) -> Result<FileDigest> {
+    let (payload, _) = verify_envelope(bytes, builder_key)?;
+    let statement: Statement<TreePredicate> =
+        serde_json::from_slice(&payload).context("invalid build tree statement")?;
+    ensure!(
+        statement.statement_type == STATEMENT
+            && statement.predicate_type == TREE_PREDICATE
+            && statement.predicate.recipe_sha256 == digest(recipe),
+        "the signature is not for a build tree of this recipe"
+    );
+    match statement.subject.as_slice() {
+        [tree] if tree.name == TREE_SUBJECT => Ok(tree.file()),
+        _ => bail!("invalid build tree statement"),
+    }
 }
 
 fn envelope<'a>(
@@ -785,8 +833,8 @@ pub(crate) fn attested_packages(envelope: &[u8]) -> Result<Vec<String>> {
     Ok(statement.predicate.packages)
 }
 
-fn parse_statement(payload: &[u8]) -> Result<Statement> {
-    let statement: Statement = serde_json::from_slice(payload)?;
+fn parse_statement(payload: &[u8]) -> Result<Statement<Predicate>> {
+    let statement: Statement<Predicate> = serde_json::from_slice(payload)?;
     // CPS producers use one serialization. Reject ambiguous fields in externally signed statements.
     ensure!(
         serde_json::to_vec(&statement)? == payload,

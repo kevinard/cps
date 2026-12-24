@@ -276,31 +276,40 @@ if command -v script >/dev/null; then
 fi
 
 # A kept build tree starts a later session of the same recipe where the build
-# ended. Sessions change only their own copy.
+# ended. Sessions change only their own copy, and refuse a tree that no longer
+# matches the builder's signature.
 recipe '    printf "built\n" > stamp
     printf "hello\n" > "$DESTDIR/hello"' > tree.build.kdl
-build_package --source-cache cache --check-reproducible --keep-tree tree --output tree-bundle tree.build.kdl
+build_package --source-cache cache --key builder.der --check-reproducible --keep-tree tree --output tree-bundle tree.build.kdl
 cmp tree/build.kdl tree-bundle/build.kdl
-touch -d @1600000000 tree/build/stamp
-develop --workspace workspace --restore-tree tree tree.build.kdl -- /bin/sh -eu -c '
+develop --workspace workspace --restore-tree tree --builder-key builder-public.der \
+    tree.build.kdl -- /bin/sh -eu -c '
     read -r stamp < /build/stamp
     test "$stamp" = built
-    test /build/stamp -ot /recipe/build.sh
     printf "changed\n" > /build/stamp
 '
 test "$(cat tree/build/stamp)" = built
-if develop --restore-tree tree build.kdl -- /bin/sh -c 'exit 0' 2> tree.log; then
-    echo 'A build tree was restored for a different recipe' >&2
-    exit 1
-fi
-grep -F 'was kept from a different recipe' tree.log
-if build_package --source-cache cache --keep-tree tree --output tree-again tree.build.kdl 2> tree.log; then
+refuse_tree() {
+    if develop --restore-tree tree --builder-key "$1" "$2" -- /bin/sh -c 'echo ran' > tree.log 2>&1; then
+        echo "A build tree was restored although $3" >&2
+        exit 1
+    fi
+    grep -F "$3" tree.log
+    ! grep -Fx ran tree.log
+}
+refuse_tree builder-public.der build.kdl 'was kept from a different recipe'
+refuse_tree other-public.der tree.build.kdl 'none is by builder key'
+touch -r tree/build/stamp stamp-times
+printf 'evil!\n' > tree/build/stamp
+touch -r stamp-times tree/build/stamp
+refuse_tree builder-public.der tree.build.kdl 'changed since the build that kept it'
+if build_package --source-cache cache --key builder.der --keep-tree tree --output tree-again tree.build.kdl 2> tree.log; then
     echo 'A build replaced an existing build tree' >&2
     exit 1
 fi
 grep -F 'build tree tree already exists' tree.log
 recipe '    exit 1' > failing-tree.build.kdl
-if build_package --source-cache cache --keep-tree failed-tree --output failed failing-tree.build.kdl; then
+if build_package --source-cache cache --key builder.der --keep-tree failed-tree --output failed failing-tree.build.kdl; then
     echo 'A failing build succeeded' >&2
     exit 1
 fi

@@ -45,9 +45,9 @@ pub(super) enum BuildCommand {
         /// Sign a build attestation with this key: PATH, file:PATH, or command:DESCRIPTOR
         #[arg(long, value_name = "KEY")]
         key: Option<PathBuf>,
-        /// Keep the build tree in this new directory, on the filesystem of
-        /// TMPDIR, for cps develop --restore-tree
-        #[arg(long, value_name = "DIR")]
+        /// Keep the build tree, signed with --key, in this new directory on the
+        /// filesystem of TMPDIR, for cps develop --restore-tree
+        #[arg(long, value_name = "DIR", requires = "key")]
         keep_tree: Option<PathBuf>,
         /// Build recipe to run
         recipe: PathBuf,
@@ -65,8 +65,11 @@ pub(super) enum BuildCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Start with a copy of a tree that cps build --keep-tree kept from this recipe
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", requires = "builder_key")]
         restore_tree: Option<PathBuf>,
+        /// Public key of the build worker that signed the --restore-tree tree
+        #[arg(long, value_name = "KEY", requires = "restore_tree")]
+        builder_key: Option<PathBuf>,
         recipe: PathBuf,
         /// Run this command instead of starting an interactive shell
         #[arg(last = true, value_name = "COMMAND")]
@@ -121,6 +124,7 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
             mut inputs,
             workspace,
             restore_tree,
+            builder_key,
             recipe,
             command,
         } => {
@@ -131,7 +135,7 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
                 inputs.sources,
                 DevelopSession {
                     workspace: workspace.as_deref(),
-                    restore_tree: restore_tree.as_deref(),
+                    restore_tree: restore_tree.as_deref().zip(builder_key.as_deref()),
                     command: &command,
                 },
                 &inputs.worker,
