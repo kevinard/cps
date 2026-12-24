@@ -131,6 +131,7 @@ impl Build {
             kernel_identity(&tree.join("vmlinux"))? == (build_id.clone(), arch),
             "the build tree's vmlinux differs from the deployed kernel build ID or architecture"
         );
+        let digest = module_signature_digest(&tree)?;
         let release = fs::read_to_string(tree.join("include/config/kernel.release"))
             .context("reading the kernel build release")?;
         let patches = self
@@ -177,7 +178,7 @@ impl Build {
             module_name(&mut File::open(&module)?, release.trim())? == self.module,
             "klp-build produced a module with a different name"
         );
-        sign_module(&tree, &signer, &cert, &module, stage.path())?;
+        sign_module(&tree, &signer, &digest, &cert, &module, stage.path())?;
         let mut signed = File::open(&module)?;
         const SIGNATURE_MARKER: &[u8] = b"~Module signature appended~\n";
         let mut marker = [0; SIGNATURE_MARKER.len()];
@@ -206,12 +207,34 @@ impl Build {
     }
 }
 
+/// The digest the kernel tree is configured to sign its modules with
+/// (`CONFIG_MODULE_SIG_HASH`), as `scripts/sign-file` names it.
+fn module_signature_digest(tree: &Path) -> Result<String> {
+    let config = tree.join(".config");
+    fs::read_to_string(&config)
+        .with_context(|| format!("reading {}", config.display()))?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("CONFIG_MODULE_SIG_HASH=\"")?
+                .strip_suffix('"')
+        })
+        .filter(|digest| !digest.is_empty())
+        .map(ToOwned::to_owned)
+        .with_context(|| {
+            format!(
+                "{} sets no CONFIG_MODULE_SIG_HASH: the kernel does not check module signatures",
+                config.display()
+            )
+        })
+}
+
 /// Sign the compiled `.ko` module using `scripts/sign-file`, either directly
 /// with a key file / PKCS#11 URI or by obtaining a detached PKCS#7 signature
 /// from an external signer program and attaching it via `scripts/sign-file -s`.
 fn sign_module(
     tree: &Path,
     signer: &ModuleSigner,
+    digest: &str,
     cert: &Path,
     module: &Path,
     stage: &Path,
@@ -221,7 +244,7 @@ fn sign_module(
         ModuleSigner::KeyFile(key) => run(
             Command::new(&sign_file)
                 .current_dir(tree)
-                .arg("sha256")
+                .arg(digest)
                 .arg(key)
                 .arg(cert)
                 .arg(module),
@@ -230,14 +253,14 @@ fn sign_module(
         ModuleSigner::Pkcs11Uri(uri) => run(
             Command::new(&sign_file)
                 .current_dir(tree)
-                .arg("sha256")
+                .arg(digest)
                 .arg(uri)
                 .arg(cert)
                 .arg(module),
             "signing the livepatch module with scripts/sign-file",
         ),
         ModuleSigner::External(program) => {
-            let signature = run_external_signer(program, cert, module)?;
+            let signature = run_external_signer(program, digest, cert, module)?;
             let mut sig_file = tempfile::NamedTempFile::new_in(stage)
                 .context("creating temporary file for detached module signature")?;
             sig_file
@@ -249,7 +272,7 @@ fn sign_module(
                     .current_dir(tree)
                     .arg("-s")
                     .arg(sig_file.path())
-                    .arg("sha256")
+                    .arg(digest)
                     .arg(cert)
                     .arg(module),
                 "attaching detached livepatch signature with scripts/sign-file -s",
@@ -259,13 +282,18 @@ fn sign_module(
     }
 }
 
-fn run_external_signer(program: &Path, cert: &Path, module: &Path) -> Result<Vec<u8>> {
+fn run_external_signer(
+    program: &Path,
+    digest: &str,
+    cert: &Path,
+    module: &Path,
+) -> Result<Vec<u8>> {
     let payload = fs::read(module)
         .with_context(|| format!("reading unsigned module {}", module.display()))?;
     let mut child = Command::new(program)
         .env("CPS_SIGNER_PROTOCOL", SIGNER_PROTOCOL_VERSION)
         .env("CPS_SIGNER_CONTEXT", "kernel-module")
-        .env("CPS_SIGNER_ALGORITHM", "sha256")
+        .env("CPS_SIGNER_ALGORITHM", digest)
         .env("CPS_SIGNER_CERT", cert)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -401,6 +429,21 @@ mod tests {
     }
 
     #[test]
+    fn module_signature_digest_comes_from_the_kernel_config() -> Result<()> {
+        let tree = tempfile::tempdir()?;
+        let config = tree.path().join(".config");
+        fs::write(
+            &config,
+            "CONFIG_MODULE_SIG=y\nCONFIG_MODULE_SIG_SHA512=y\nCONFIG_MODULE_SIG_HASH=\"sha512\"\n",
+        )?;
+        assert_eq!(module_signature_digest(tree.path())?, "sha512");
+
+        fs::write(&config, "# CONFIG_MODULE_SIG is not set\n")?;
+        assert!(module_signature_digest(tree.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn sign_module_passes_pkcs11_uri_directly_to_sign_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let tree = dir.path().join("linux");
@@ -422,7 +465,7 @@ mod tests {
 
         let uri = "pkcs11:token=canopa;object=kernel;type=private";
         let signer = ModuleSigner::resolve(Some(uri), None, &tree.canonicalize()?)?;
-        sign_module(&tree, &signer, &cert, &module, &stage)?;
+        sign_module(&tree, &signer, "sha512", &cert, &module, &stage)?;
 
         let recorded: Vec<String> = fs::read_to_string(&args_log)?
             .lines()
@@ -431,7 +474,7 @@ mod tests {
         assert_eq!(
             recorded,
             vec![
-                "sha256".to_owned(),
+                "sha512".to_owned(),
                 uri.to_owned(),
                 cert.display().to_string(),
                 module.display().to_string(),
@@ -459,7 +502,7 @@ mod tests {
         write_script(
             &tree.join("scripts/sign-file"),
             &format!(
-                "#!/bin/sh\n[ \"$1\" = '-s' ] || exit 2\ncp \"$2\" '{}'\n[ \"$3\" = 'sha256' ] || exit 3\nprintf '~Module signature appended~\\n' >> \"$5\"\n",
+                "#!/bin/sh\n[ \"$1\" = '-s' ] || exit 2\ncp \"$2\" '{}'\n[ \"$3\" = 'sha512' ] || exit 3\nprintf '~Module signature appended~\\n' >> \"$5\"\n",
                 attached_sig.display()
             ),
         )?;
@@ -471,11 +514,11 @@ mod tests {
         fs::create_dir(&stage)?;
 
         let signer = ModuleSigner::resolve(None, Some(&signer_bin), &tree.canonicalize()?)?;
-        sign_module(&tree, &signer, &cert, &module, &stage)?;
+        sign_module(&tree, &signer, "sha512", &cert, &module, &stage)?;
 
         assert_eq!(
             fs::read_to_string(&seen_env)?,
-            format!("1|kernel-module|sha256|{}", cert.display())
+            format!("1|kernel-module|sha512|{}", cert.display())
         );
         assert_eq!(fs::read(&attached_sig)?, b"FAKE-PKCS7-SIG");
         assert!(fs::read(&module)?.ends_with(b"~Module signature appended~\n"));
@@ -494,7 +537,7 @@ mod tests {
 
         let empty_signer = dir.path().join("empty.sh");
         write_script(&empty_signer, "#!/bin/sh\ncat >/dev/null\n")?;
-        assert!(run_external_signer(&empty_signer, &cert, &module).is_err());
+        assert!(run_external_signer(&empty_signer, "sha512", &cert, &module).is_err());
 
         // Write 512 KiB (far exceeding the 64 KiB Linux pipe buffer) to verify
         // we neither accept oversized signatures nor deadlock waiting on the child.
@@ -503,7 +546,7 @@ mod tests {
             &big_signer,
             "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=1024 count=512 2>/dev/null\n",
         )?;
-        let err = run_external_signer(&big_signer, &cert, &module).unwrap_err();
+        let err = run_external_signer(&big_signer, "sha512", &cert, &module).unwrap_err();
         assert!(format!("{err:#}").contains("more than"));
         Ok(())
     }
