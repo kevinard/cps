@@ -232,6 +232,27 @@ cps develop --toolchain-config toolchain.kdl --source-cache source-cache --works
 
 Without `--workspace DIR` (which bind-mounts `DIR` read-write at `/build/workspace`), you start in fresh scratch space. The recipe's script is at `/recipe/build.sh`, writes to `$DESTDIR` are temporary, and interactive sessions block TTY injection (`TIOCSTI`/`TIOCLINUX`).
 
+### Continuing from a finished build
+
+Some work needs the tree a build left behind, such as a kernel livepatch built against its configured tree. Keep the tree of a successful build, then start sessions from it instead of rebuilding:
+
+```sh
+cps build --toolchain-config toolchain.kdl --source-cache source-cache --keep-tree hello.tree --output hello.bundle hello.build.kdl
+cps develop --toolchain-config toolchain.kdl --source-cache source-cache --restore-tree hello.tree hello.build.kdl
+```
+
+Each session gets its own copy at `/build` with the original timestamps (a reflink copy where the filesystem supports it), so the kept tree never changes. CPS refuses a tree from another recipe, toolchain, or set of options, and only keeps trees on the same filesystem as `TMPDIR`.
+
+In a recipe repository, name the recipe in `repo.kdl` instead:
+
+```kdl
+tree publisher="canopa" {
+    keep-tree "system/kernel" versions=2
+}
+```
+
+`cps tree build` then keeps the tree of each version it publishes in `.cache/rolling/trees/system-kernel/VERSION` (`.cache/tracks/TRACK/trees/` on a release track) and removes all but the newest `versions` (default 1). Trees kept before you remove the node stay until you delete them.
+
 ## Building with several publishers
 
 When your compiler and base dependencies live in separate signed catalogs, pin each publisher in `toolchain` (unqualified `package` requests resolve from the first pinned publisher offering that name; publisher-qualified requests pick one publisher) and map them in a worker `toolchain.kdl` (relative paths resolve against the config file):

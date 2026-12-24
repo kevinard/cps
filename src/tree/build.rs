@@ -18,7 +18,9 @@ use kdl::KdlDocument;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    build::sandbox::remove_tree,
     kdl_format::{document, worker::read_worker_config},
+    model::Version,
     orchestrate::{RepinRequest, build_order, repin_recipes},
     repo::{PackageInput, PublishRequest, publish_packages},
     transport::https_client,
@@ -189,7 +191,7 @@ pub(crate) fn try_build(ctx: &TreeContext, target: &str) -> Result<PathBuf> {
     let publishers = snapshot_toolchain_publishers(ctx)?;
     let work = ctx.try_dir.join(&slug);
     if work.exists() {
-        fs::remove_dir_all(&work)?;
+        remove_tree(&work)?;
     }
     fs::create_dir_all(work.join("sources"))?;
     copy_dir_all(recipe_dir, &work.join("recipe"))?;
@@ -216,6 +218,8 @@ pub(crate) fn try_build(ctx: &TreeContext, target: &str) -> Result<PathBuf> {
     let (builder_key, _) = ensure_keypair(&ctx.keys_dir(), "builder")?;
     let scratch = ScratchGuard::new(ctx.scratch_dir.join(format!("try-{slug}")));
     let bundle_out = work.join("bundle");
+    let tree = work.join("tree");
+    let keep_tree = ctx.config.keep_trees.contains_key(&rel_dir);
     run_cps_build(
         scratch.path(),
         &tc_config,
@@ -223,6 +227,7 @@ pub(crate) fn try_build(ctx: &TreeContext, target: &str) -> Result<PathBuf> {
         &source_cache,
         &builder_key,
         &bundle_out,
+        keep_tree.then_some(&*tree),
         &staged_recipe,
         &log_path,
         false,
@@ -822,10 +827,23 @@ fn build_and_publish_inner(
     let publishers = snapshot_toolchain_publishers(ctx)?;
     pin_toolchain(recipe, &publishers)?;
 
+    let keep_versions = ctx.config.keep_trees.get(dir_str);
+    let trees = ctx.trees_dir().join(slug);
+    let next_tree = ctx.trees_dir().join(format!("{slug}.next"));
+    if next_tree.exists() {
+        remove_tree(&next_tree)?;
+    }
+    if keep_versions.is_some() {
+        fs::create_dir_all(&trees)?;
+    }
+
     let try_dir = ctx.try_dir.join(slug);
+    let try_tree = try_dir.join("tree");
     let try_key_path = try_dir.join("bundle.key");
     let adopted = if !check_reproducible
         && try_key_path.is_file()
+        // A try build from before the recipe's keep-tree node has no tree.
+        && (keep_versions.is_none() || try_tree.exists())
         && fs::read_to_string(&try_key_path)?.trim()
             == compute_build_key(recipe, &worker_budget.base_config)?
     {
@@ -837,6 +855,9 @@ fn build_and_publish_inner(
             fs::remove_dir_all(&next)?;
         }
         fs::rename(try_dir.join("bundle"), &next)?;
+        if keep_versions.is_some() {
+            fs::rename(&try_tree, &next_tree)?;
+        }
         let _ = fs::remove_file(&try_key_path);
         true
     } else {
@@ -881,6 +902,7 @@ fn build_and_publish_inner(
             &ctx.source_cache_dir(),
             builder_key,
             &next,
+            keep_versions.map(|_| &*next_tree),
             recipe,
             log_path,
             check_reproducible,
@@ -952,6 +974,36 @@ fn build_and_publish_inner(
     fs::write(&published_stamp, format!("{built_recipe_sha}\n"))?;
     fs::write(&recipe_stamp, format!("{recipe_sha}\n"))?;
     write_published_tsv(&ctx.state_dir)?;
+    if let Some(versions) = keep_versions {
+        // The outputs of one recipe normally share its version.
+        let (_, version) = &built_packages[0];
+        store_tree(&next_tree, &trees, version, versions.get())
+            .with_context(|| format!("keeping the build tree of {dir_str}"))?;
+    }
+    Ok(())
+}
+
+/// Move the build tree NEXT to `TREES/VERSION`, and remove all but the
+/// newest VERSIONS trees there.
+fn store_tree(next: &Path, trees: &Path, version: &str, versions: usize) -> Result<()> {
+    let destination = trees.join(version);
+    if destination.exists() {
+        remove_tree(&destination)?;
+    }
+    fs::rename(next, &destination)?;
+    let mut kept = Vec::new();
+    for entry in fs::read_dir(trees)? {
+        let entry = entry?;
+        if let Some(version) = entry.file_name().to_str()
+            && let Ok(version) = version.parse::<Version>()
+        {
+            kept.push((version, entry.path()));
+        }
+    }
+    kept.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+    for (_, old) in kept.iter().skip(versions) {
+        remove_tree(old).with_context(|| format!("removing {}", old.display()))?;
+    }
     Ok(())
 }
 
@@ -1389,6 +1441,7 @@ fn run_cps_build(
     source_cache: &Path,
     builder_key: &Path,
     output: &Path,
+    keep_tree: Option<&Path>,
     recipe: &Path,
     log_path: &Path,
     check_reproducible: bool,
@@ -1418,6 +1471,9 @@ fn run_cps_build(
         .arg(output);
     if check_reproducible {
         cmd.arg("--check-reproducible");
+    }
+    if let Some(tree) = keep_tree {
+        cmd.arg("--keep-tree").arg(tree);
     }
     cmd.arg(recipe)
         .env("TMPDIR", scratch)
@@ -2182,6 +2238,32 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn store_tree_keeps_the_newest_versions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trees = dir.path().join("trees");
+        fs::create_dir(&trees)?;
+        let store = |version: &str| {
+            let next = dir.path().join("next");
+            fs::create_dir(&next)?;
+            // Build trees may hold directories without write permission.
+            fs::create_dir(next.join("sealed"))?;
+            fs::write(next.join("sealed/file"), version)?;
+            fs::set_permissions(next.join("sealed"), fs::Permissions::from_mode(0o555))?;
+            store_tree(&next, &trees, version, 2)
+        };
+        for version in ["7.3.9-1", "7.3.10-1", "7.3.10-1", "7.3.11-1"] {
+            store(version)?;
+        }
+        let mut kept: Vec<_> = fs::read_dir(&trees)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<Result<_>>()?;
+        kept.sort_unstable();
+        assert_eq!(kept, ["7.3.10-1", "7.3.11-1"]);
+        remove_tree(&trees)?;
         Ok(())
     }
 

@@ -14,7 +14,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::ExitStatus,
 };
@@ -55,6 +55,66 @@ pub(crate) struct BuildSettings<'a> {
     pub output: &'a Path,
     pub check_reproducible: bool,
     pub builder_signing_key: Option<&'a Path>,
+    /// Keep the build tree in this new directory for later [`develop`] sessions.
+    pub keep_tree: Option<&'a Path>,
+}
+
+/// What a [`develop`] session runs, and the directories it starts from.
+pub(crate) struct DevelopSession<'a> {
+    /// A host directory mounted at `/build/workspace`.
+    pub workspace: Option<&'a Path>,
+    /// A tree that a build of this exact recipe kept.
+    pub restore_tree: Option<&'a Path>,
+    /// The command to run, or an interactive shell when empty.
+    pub command: &'a [OsString],
+}
+
+/// The build tree of a running build, moved into place once its bundle is
+/// published and removed if the build fails. In it, `build` is the sandbox's
+/// `/build` as the recipe script left it, and `build.kdl` is the effective
+/// recipe, whose toolchain and source pins say what the tree was built from.
+struct KeptTree<'a> {
+    stage: sandbox::WorkTree,
+    destination: &'a Path,
+}
+
+const TREE_BUILD: &str = "build";
+const TREE_RECIPE: &str = "build.kdl";
+
+impl<'a> KeptTree<'a> {
+    /// Check DESTINATION before the build, so that a long one does not fail
+    /// at its end.
+    fn new(destination: &'a Path, work: &Path) -> Result<Self> {
+        match destination.symlink_metadata() {
+            Ok(_) => bail!("build tree {} already exists", destination.display()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let stage = sandbox::WorkTree::new_in(parent(destination), ".cps-tree-")
+            .with_context(|| format!("opening the parent of {}", destination.display()))?;
+        ensure!(
+            fs::metadata(stage.path())?.dev() == fs::metadata(work)?.dev(),
+            "the build tree {} must be on the filesystem of TMPDIR",
+            destination.display()
+        );
+        Ok(Self { stage, destination })
+    }
+
+    fn build(&self) -> PathBuf {
+        self.stage.path().join(TREE_BUILD)
+    }
+
+    fn finish(self, recipe_bytes: &[u8]) -> Result<()> {
+        fs::write(self.stage.path().join(TREE_RECIPE), recipe_bytes)?;
+        renameat_with(
+            CWD,
+            self.stage.path(),
+            CWD,
+            self.destination,
+            RenameFlags::NOREPLACE,
+        )
+        .with_context(|| format!("creating {}", self.destination.display()))
+    }
 }
 
 pub(crate) enum BuildToolchain<'a> {
@@ -119,6 +179,7 @@ pub(crate) fn build(
         output,
         check_reproducible,
         builder_signing_key,
+        keep_tree,
     } = settings;
     let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker, overrides)?;
 
@@ -133,6 +194,9 @@ pub(crate) fn build(
     // The work directory holds the toolchain, the outputs and each run's
     // scratch space.
     let work = sandbox::WorkTree::new()?;
+    let kept = keep_tree
+        .map(|tree| KeptTree::new(tree, work.path()))
+        .transpose()?;
     let resolved_toolchain = prepare_workspace(work.path(), sources, location, &recipe, layout)?;
     let parsed: Vec<_> = templates
         .iter()
@@ -143,9 +207,17 @@ pub(crate) fn build(
     let proto = stage.path().join("proto");
     fs::create_dir(&proto).with_context(|| format!("creating {}", proto.display()))?;
     let jobs = worker.jobs();
-    let built = run(work.path(), &recipe, &parsed, jobs, Some(&proto))?;
+    let kept_build = kept.as_ref().map(KeptTree::build);
+    let built = run(
+        work.path(),
+        &recipe,
+        &parsed,
+        jobs,
+        Some(&proto),
+        kept_build.as_deref(),
+    )?;
     if check_reproducible {
-        let repeated = run(work.path(), &recipe, &parsed, check_jobs(jobs), None)?;
+        let repeated = run(work.path(), &recipe, &parsed, check_jobs(jobs), None, None)?;
         for (path, hash) in &built.artifacts {
             ensure!(
                 repeated.artifacts.get(path) == Some(hash),
@@ -206,6 +278,9 @@ pub(crate) fn build(
     }
     tree.finish()?;
     publish_bundle(&stage, &destination, name)?;
+    if let Some(kept) = kept {
+        kept.finish(&recipe_bytes)?;
+    }
     Ok(built.manifests.iter().map(Manifest::id).collect())
 }
 
@@ -278,13 +353,22 @@ pub(crate) fn develop(
     recipe_path: &Path,
     location: BuildToolchain<'_>,
     sources: (&Path, SourceLayout),
-    workspace: Option<&Path>,
-    command: &[OsString],
+    session: DevelopSession<'_>,
     worker: &BuildWorker,
     overrides: &BTreeMap<String, String>,
 ) -> Result<ExitStatus> {
-    let (_, recipe, _) = checked_recipe(recipe_path, worker, overrides)?;
-    let workspace = workspace.map(fs::canonicalize).transpose()?;
+    let (recipe_bytes, recipe, _) = checked_recipe(recipe_path, worker, overrides)?;
+    if let Some(tree) = session.restore_tree {
+        let kept = fs::read(tree.join(TREE_RECIPE))
+            .with_context(|| format!("reading the recipe of the build tree {}", tree.display()))?;
+        ensure!(
+            kept == recipe_bytes,
+            "the build tree {} was kept from a different recipe, toolchain or set of options",
+            tree.display()
+        );
+    }
+    let restore = session.restore_tree.map(|tree| tree.join(TREE_BUILD));
+    let workspace = session.workspace.map(fs::canonicalize).transpose()?;
     let work = sandbox::WorkTree::new()?;
     if let Some(workspace) = &workspace {
         ensure!(
@@ -306,7 +390,8 @@ pub(crate) fn develop(
         worker.jobs(),
         sandbox::Mode::Develop {
             workspace: workspace.as_deref(),
-            command,
+            restore: restore.as_deref(),
+            command: session.command,
         },
     )
 }
@@ -818,6 +903,7 @@ fn run(
     templates: &[Template],
     jobs: u32,
     proto: Option<&Path>,
+    keep: Option<&Path>,
 ) -> Result<Built> {
     let output = TempDir::new_in(work)?;
     let status = sandbox::run(
@@ -828,6 +914,7 @@ fn run(
         jobs,
         sandbox::Mode::Build {
             script: &work.join("build.sh"),
+            keep,
         },
     )?;
     ensure!(status.success(), "isolated build failed with {status}");
@@ -853,7 +940,10 @@ fn run(
                 // Stripping runs only the toolchain's objcopy.
                 &BTreeSet::new(),
                 jobs,
-                sandbox::Mode::Build { script: &script },
+                sandbox::Mode::Build {
+                    script: &script,
+                    keep: None,
+                },
             )?;
             ensure!(
                 status.success(),

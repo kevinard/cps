@@ -1,6 +1,7 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
 
@@ -39,6 +40,9 @@ pub(crate) struct TreeConfig {
     /// Recipes that must build exclusively (never concurrently with another
     /// recipe, receiving the full worker CPU budget), named as `CATEGORY/NAME`.
     pub(crate) exclusive_recipes: BTreeSet<String>,
+    /// Recipes whose build trees are kept, named as `CATEGORY/NAME`, with the
+    /// number of published versions to keep them for.
+    pub(crate) keep_trees: BTreeMap<String, NonZeroUsize>,
 }
 
 /// Read and validate a recipe tree configuration (`repo.kdl`).
@@ -69,6 +73,7 @@ fn parse(text: &str) -> Result<TreeConfig> {
     let mut seen_upstreams = BTreeSet::new();
     let mut forbid_prefixes = Vec::new();
     let mut exclusive_recipes = BTreeSet::new();
+    let mut keep_trees = BTreeMap::new();
 
     for child in node.children().into_iter().flat_map(KdlDocument::nodes) {
         match child.name().value() {
@@ -114,13 +119,21 @@ fn parse(text: &str) -> Result<TreeConfig> {
                 forbid_prefixes.push(trimmed.to_owned());
             }
             "exclusive" => {
-                let recipe = Fields::read(child, 1, &[], false)?.string_arg(0)?;
-                let trimmed = recipe.trim_matches('/');
-                ensure!(!trimmed.is_empty(), "exclusive recipe must not be empty");
-                validate_path(trimmed).context("invalid exclusive recipe")?;
+                let recipe = recipe_arg(&Fields::read(child, 1, &[], false)?)
+                    .context("invalid exclusive recipe")?;
                 ensure!(
-                    exclusive_recipes.insert(trimmed.to_owned()),
-                    "duplicate exclusive recipe {trimmed}"
+                    exclusive_recipes.insert(recipe.clone()),
+                    "duplicate exclusive recipe {recipe}"
+                );
+            }
+            "keep-tree" => {
+                let f = Fields::read(child, 1, &["versions"], false)?;
+                let recipe = recipe_arg(&f).context("invalid keep-tree recipe")?;
+                let versions = NonZeroUsize::new(f.integer("versions")?.unwrap_or(1))
+                    .context("keep-tree versions must be at least 1")?;
+                ensure!(
+                    keep_trees.insert(recipe.clone(), versions).is_none(),
+                    "duplicate keep-tree recipe {recipe}"
                 );
             }
             other => bail!("unexpected tree node {other}"),
@@ -134,7 +147,17 @@ fn parse(text: &str) -> Result<TreeConfig> {
         upstreams,
         forbid_prefixes,
         exclusive_recipes,
+        keep_trees,
     })
+}
+
+/// Read a node's recipe directory argument, `CATEGORY/NAME`.
+fn recipe_arg(fields: &Fields<'_>) -> Result<String> {
+    let recipe = fields.string_arg(0)?;
+    let trimmed = recipe.trim_matches('/');
+    ensure!(!trimmed.is_empty(), "the recipe must not be empty");
+    validate_path(trimmed)?;
+    Ok(trimmed.to_owned())
 }
 
 #[cfg(test)]
@@ -151,6 +174,8 @@ tree publisher="canopa" {
     forbid-prefix "var"
     exclusive "library/llvm"
     exclusive "system/kernel/"
+    keep-tree "system/kernel/"
+    keep-tree "library/llvm" versions=2
 }
 "#,
         )?;
@@ -162,6 +187,14 @@ tree publisher="canopa" {
         assert_eq!(
             core.exclusive_recipes,
             BTreeSet::from(["library/llvm".to_owned(), "system/kernel".to_owned()])
+        );
+
+        assert_eq!(
+            core.keep_trees
+                .iter()
+                .map(|(recipe, versions)| (recipe.as_str(), versions.get()))
+                .collect::<Vec<_>>(),
+            [("library/llvm", 2), ("system/kernel", 1)]
         );
 
         let extra = parse(
@@ -203,6 +236,13 @@ tree publisher="canopa" { exclusive "../escape" }"#,
 tree publisher="canopa" {
     exclusive "library/llvm"
     exclusive "library/llvm"
+}"#,
+            r#"schema-version 1 kind="recipe-tree"
+tree publisher="canopa" { keep-tree "system/kernel" versions=0 }"#,
+            r#"schema-version 1 kind="recipe-tree"
+tree publisher="canopa" {
+    keep-tree "system/kernel"
+    keep-tree "system/kernel" versions=2
 }"#,
         ] {
             assert!(parse(bad).is_err(), "accepted invalid config:\n{bad}");

@@ -1,8 +1,8 @@
 use super::{Exit, args::env_path, args::or_env, output::print_json};
 use crate::build::sources::{SourceInput, cache_sources};
 use crate::{
-    BuildSettings, BuildToolchain, GitSnapshotRef, SourceLayout, fetch_build_sources,
-    fetch_toolchain, generate_manifest_for_architecture, pinned_publisher,
+    BuildSettings, BuildToolchain, DevelopSession, GitSnapshotRef, SourceLayout,
+    fetch_build_sources, fetch_toolchain, generate_manifest_for_architecture, pinned_publisher,
     prepare_git_snapshot_ref, read_worker_config, suggest_dependencies,
 };
 use anyhow::{Context, Result, ensure};
@@ -45,6 +45,10 @@ pub(super) enum BuildCommand {
         /// Sign a build attestation with this key: PATH, file:PATH, or command:DESCRIPTOR
         #[arg(long, value_name = "KEY")]
         key: Option<PathBuf>,
+        /// Keep the build tree in this new directory, on the filesystem of
+        /// TMPDIR, for cps develop --restore-tree
+        #[arg(long, value_name = "DIR")]
+        keep_tree: Option<PathBuf>,
         /// Build recipe to run
         recipe: PathBuf,
     },
@@ -60,6 +64,9 @@ pub(super) enum BuildCommand {
         /// Host directory to mount read-write at /build/workspace
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Start with a copy of a tree that cps build --keep-tree kept from this recipe
+        #[arg(long, value_name = "DIR")]
+        restore_tree: Option<PathBuf>,
         recipe: PathBuf,
         /// Run this command instead of starting an interactive shell
         #[arg(last = true, value_name = "COMMAND")]
@@ -77,6 +84,7 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
             output,
             check_reproducible,
             key,
+            keep_tree,
             recipe,
         } => {
             let inputs = inputs.prepare()?;
@@ -88,6 +96,7 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
                     output: &output,
                     check_reproducible,
                     builder_signing_key: key.as_deref(),
+                    keep_tree: keep_tree.as_deref(),
                 },
                 inputs.sources.1,
                 &inputs.worker,
@@ -111,6 +120,7 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
         BuildCommand::Develop {
             mut inputs,
             workspace,
+            restore_tree,
             recipe,
             command,
         } => {
@@ -119,8 +129,11 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
                 &recipe,
                 inputs.toolchain,
                 inputs.sources,
-                workspace.as_deref(),
-                &command,
+                DevelopSession {
+                    workspace: workspace.as_deref(),
+                    restore_tree: restore_tree.as_deref(),
+                    command: &command,
+                },
                 &inputs.worker,
                 &inputs.overrides,
             )?;

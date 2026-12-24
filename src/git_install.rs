@@ -778,6 +778,7 @@ fn build_package(path: &Path, config: &GitBuildConfig<'_>) -> Result<()> {
                 output: &output,
                 check_reproducible: false,
                 builder_signing_key: None,
+                keep_tree: None,
             },
             SourceLayout::Cache,
             &config

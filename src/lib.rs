@@ -49,8 +49,8 @@ pub(crate) use boot::{
     unmount_boot_environment,
 };
 pub(crate) use build::{
-    BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout, develop,
-    fetch_toolchain, prepare_git_snapshot_ref,
+    BuildSettings, BuildToolchain, BuildWorker, DevelopSession, GitSnapshotRef, SourceLayout,
+    develop, fetch_toolchain, prepare_git_snapshot_ref,
 };
 pub(crate) use csaf::{CompanionRepo, export_profile_csaf};
 pub(crate) use debug::restore_debug;

@@ -274,6 +274,39 @@ if command -v script >/dev/null; then
         /dev/null > develop-terminal.log
     tr -d '\r' < develop-terminal.log | grep -Fx developer-shell-ready
 fi
+
+# A kept build tree starts a later session of the same recipe where the build
+# ended. Sessions change only their own copy.
+recipe '    printf "built\n" > stamp
+    printf "hello\n" > "$DESTDIR/hello"' > tree.build.kdl
+build_package --source-cache cache --check-reproducible --keep-tree tree --output tree-bundle tree.build.kdl
+cmp tree/build.kdl tree-bundle/build.kdl
+touch -d @1600000000 tree/build/stamp
+develop --workspace workspace --restore-tree tree tree.build.kdl -- /bin/sh -eu -c '
+    read -r stamp < /build/stamp
+    test "$stamp" = built
+    test /build/stamp -ot /recipe/build.sh
+    printf "changed\n" > /build/stamp
+'
+test "$(cat tree/build/stamp)" = built
+if develop --restore-tree tree build.kdl -- /bin/sh -c 'exit 0' 2> tree.log; then
+    echo 'A build tree was restored for a different recipe' >&2
+    exit 1
+fi
+grep -F 'was kept from a different recipe' tree.log
+if build_package --source-cache cache --keep-tree tree --output tree-again tree.build.kdl 2> tree.log; then
+    echo 'A build replaced an existing build tree' >&2
+    exit 1
+fi
+grep -F 'build tree tree already exists' tree.log
+recipe '    exit 1' > failing-tree.build.kdl
+if build_package --source-cache cache --keep-tree failed-tree --output failed failing-tree.build.kdl; then
+    echo 'A failing build succeeded' >&2
+    exit 1
+fi
+test ! -e failed-tree
+test -z "$(find . -maxdepth 1 -name '.cps-tree-*')"
+
 build_package --source-cache cache --key builder.der --check-reproducible --output first build.kdl
 (umask 077; build_package --sources sources --key builder.der --check-reproducible --output second build.kdl)
 diff -r first second

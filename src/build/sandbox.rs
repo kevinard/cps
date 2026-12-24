@@ -254,11 +254,19 @@ fn policy(terminal: bool, build: Option<&BTreeSet<Allowance>>) -> Result<File> {
     Ok(file)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
-    /// Run a script noninteractively, such as the recipe script or the strip step.
-    Build { script: &'a Path },
+    /// Run a script noninteractively, such as the recipe script or the strip
+    /// step. When it succeeds, move its `/build` to KEEP, which must be on the
+    /// work directory's filesystem.
+    Build {
+        script: &'a Path,
+        keep: Option<&'a Path>,
+    },
     Develop {
         workspace: Option<&'a Path>,
+        /// Start with a copy of this `/build` instead of an empty one.
+        restore: Option<&'a Path>,
         command: &'a [OsString],
     },
 }
@@ -277,7 +285,7 @@ impl WorkTree {
         Self::new_in(&std::env::temp_dir(), ".cps-build-")
     }
 
-    fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+    pub(super) fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
         let path = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in(parent)?
@@ -303,6 +311,24 @@ fn scratch(work: &Path) -> Result<WorkTree> {
         fs::create_dir(scratch.path().join(name))?;
     }
     Ok(scratch)
+}
+
+/// Copy the kept build tree SOURCE into the empty directory DESTINATION with
+/// its timestamps, so that make sees it as built. Reflinks make this cheap
+/// where the filesystem has them, and the session never changes SOURCE.
+fn restore_tree(source: &Path, destination: &Path) -> Result<()> {
+    let status = Command::new("cp")
+        .args(["-a", "--reflink=auto", "--"])
+        .arg(source.join("."))
+        .arg(destination)
+        .status()
+        .context("starting cp")?;
+    ensure!(
+        status.success(),
+        "copying the build tree {} failed with {status}",
+        source.display()
+    );
+    Ok(())
 }
 
 /// Remove a tree that a sandboxed program wrote, including directories it
@@ -343,6 +369,15 @@ pub(super) fn run(
     let epoch = recipe.epoch;
     let terminal = matches!(mode, Mode::Develop { .. }) && io::stdin().is_terminal();
     let scratch = scratch(work)?;
+    let mut keep = None;
+    match mode {
+        Mode::Develop {
+            restore: Some(tree),
+            ..
+        } => restore_tree(tree, &scratch.path().join("build"))?,
+        Mode::Build { keep: tree, .. } => keep = tree,
+        Mode::Develop { .. } => {}
+    }
     let filter = filter(terminal, allowed).context("creating seccomp build policy")?;
     let mut command = Command::new("/usr/bin/bwrap");
     command
@@ -374,8 +409,8 @@ pub(super) fn run(
         .arg(work.join("sources"))
         .arg("/sources")
         .arg("--ro-bind")
-        .arg(match &mode {
-            Mode::Build { script } => script.to_path_buf(),
+        .arg(match mode {
+            Mode::Build { script, .. } => script.to_path_buf(),
             Mode::Develop { .. } => work.join("build.sh"),
         })
         .arg("/recipe/build.sh")
@@ -396,7 +431,7 @@ pub(super) fn run(
     if let Mode::Develop {
         workspace: Some(workspace),
         ..
-    } = &mode
+    } = mode
     {
         command.args(["--bind"]).arg(workspace).args([
             "/build/workspace",
@@ -488,9 +523,14 @@ pub(super) fn run(
         .spawn()
         .context("starting rootless bubblewrap build")?;
     drop(command);
-    let status = monitor(child, logs);
-    drop(scratch);
-    status
+    let status = monitor(child, logs)?;
+    if let Some(keep) = keep
+        && status.success()
+    {
+        fs::rename(scratch.path().join("build"), keep)
+            .with_context(|| format!("keeping the build tree in {}", keep.display()))?;
+    }
+    Ok(status)
 }
 
 /// The toolchain file that sets defaults for the build environment.

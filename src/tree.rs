@@ -1,8 +1,8 @@
 //! Declarative management of CPS recipe repositories driven by `repo.kdl`.
 //!
 //! Each recipe tree declares its publisher, optional worker environment,
-//! upstream caches, forbidden path prefixes, and exclusive heavy recipes in
-//! `repo.kdl`. Every tree command uses a fixed `.cache/rolling/` and
+//! upstream caches, forbidden path prefixes, exclusive heavy recipes, and
+//! recipes whose build trees are kept in `repo.kdl`. Every tree command uses a fixed `.cache/rolling/` and
 //! `.cache/tracks/<TRACK>/` layout, with standard CLI flags (`--cache`,
 //! `--key`, `--upstream`, `-j`/`--jobs`, `--build-jobs`) and environment
 //! variables (`CPS_TREE_CACHE`, `CPS_TREE_KEY`, `CPS_TREE_UPSTREAM_<PUB>`,
@@ -149,6 +149,11 @@ impl TreeContext {
 
     pub(crate) fn bundles_dir(&self) -> PathBuf {
         self.state_dir.join("bundles")
+    }
+
+    /// Kept build trees, `<recipe slug>/<version>`.
+    pub(crate) fn trees_dir(&self) -> PathBuf {
+        self.state_dir.join("trees")
     }
 
     pub(crate) fn logs_dir(&self) -> PathBuf {
