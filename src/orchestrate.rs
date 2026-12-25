@@ -13,7 +13,10 @@ use anyhow::{Context, Result, bail, ensure};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
 use crate::{
-    kdl_format::{build::RECIPE_LIMIT, read_image_definition},
+    kdl_format::{
+        build::{self, RECIPE_LIMIT},
+        read_image_definition,
+    },
     model::{Dependency, PackageSpec, Version, digest, validate_digest},
     repo::{
         CatalogEntry, CatalogPin, MANIFEST_LIMIT, catalog_index, read_limited, read_trust_root,
@@ -102,6 +105,88 @@ pub(crate) fn build_order(paths: &[PathBuf]) -> Result<BuildOrder> {
             })
             .collect(),
         warnings,
+    })
+}
+
+/// What a recipe states about its packages and sources, for tools that track
+/// upstream releases or prepare downloads.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct RecipeInfo {
+    pub recipe: PathBuf,
+    pub version: Option<Version>,
+    pub upstream_version: Option<String>,
+    pub packages: Vec<PackageDetails>,
+    pub sources: Vec<SourceInfo>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PackageDetails {
+    pub name: String,
+    pub publisher: String,
+    pub version: Version,
+    pub source_repo: Option<String>,
+    pub homepage: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SourceInfo {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub urls: Vec<String>,
+}
+
+/// Describe the recipes found under `paths`, leaving out `.in` templates.
+pub(crate) fn describe_recipes(paths: &[PathBuf]) -> Result<Vec<RecipeInfo>> {
+    discover(paths)?
+        .into_iter()
+        .filter(|path| !is_template(path))
+        .map(|path| {
+            describe_recipe(&path)
+                .with_context(|| format!("reading build recipe {}", path.display()))
+        })
+        .collect()
+}
+
+fn describe_recipe(path: &Path) -> Result<RecipeInfo> {
+    let recipe = build::parse(&read_text(path, RECIPE_LIMIT)?)?;
+    let packages = recipe
+        .manifests
+        .iter()
+        .map(|pin| {
+            let text = read_text(&path.with_file_name(&pin.path), MANIFEST_LIMIT)?;
+            let manifest = build::parse_template(&text, &recipe)
+                .with_context(|| format!("reading manifest {}", pin.path))?
+                .manifest;
+            Ok(PackageDetails {
+                name: manifest.name,
+                publisher: manifest.publisher,
+                version: manifest.version,
+                source_repo: manifest.source_repo,
+                homepage: manifest.homepage,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let sources = recipe
+        .sources
+        .into_iter()
+        .map(|(name, source)| SourceInfo {
+            name,
+            size: source.pin.size,
+            sha256: source.pin.sha256,
+            urls: source.urls.into_iter().map(String::from).collect(),
+        })
+        .collect();
+    let (version, upstream_version) = recipe
+        .version
+        .map(|version| (version.version, version.upstream))
+        .unzip();
+    Ok(RecipeInfo {
+        recipe: path.to_owned(),
+        version,
+        upstream_version: upstream_version.flatten(),
+        packages,
+        sources,
     })
 }
 
@@ -241,7 +326,7 @@ fn read_recipes(paths: &[PathBuf]) -> Result<(Vec<Recipe>, Vec<String>)> {
 
 fn read_recipe(path: &Path, warnings: &mut Vec<String>) -> Result<Recipe> {
     if !is_template(path) {
-        crate::kdl_format::build::parse(&read_text(path, RECIPE_LIMIT)?)?;
+        build::parse(&read_text(path, RECIPE_LIMIT)?)?;
     }
     let doc = parse_document(path, RECIPE_LIMIT)?;
     let build = doc.get("build").context("missing build node")?;

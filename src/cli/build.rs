@@ -5,6 +5,7 @@ use super::{
     output::print_json,
 };
 use crate::build::sources::{SourceInput, cache_sources};
+use crate::model::Version;
 use crate::rebuild::{Rebuild, Verdict};
 use crate::system::System;
 use crate::{
@@ -16,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use std::os::unix::process::ExitStatusExt;
 use std::{
+    cmp::Ordering,
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
@@ -501,6 +503,17 @@ pub(super) enum RecipeCommand {
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
     },
+    /// Print each recipe's version, packages, and sources
+    Show {
+        /// Print JSON instead of text, with source pins and package links
+        #[arg(long)]
+        json: bool,
+        /// Recipe files or directories to search for recipes
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+    },
+    /// Print <, =, or > for the order in which upgrades take two versions
+    CompareVersions { left: Version, right: Version },
     /// List the packages and recipes to rebuild after packages change
     Rebuilds {
         /// Image configuration with target architecture and local publisher paths
@@ -677,6 +690,32 @@ fn run_recipe(command: RecipeCommand) -> Result<Exit> {
                     }
                 }
             }
+        }
+        RecipeCommand::Show { json, paths } => {
+            let recipes = crate::orchestrate::describe_recipes(&paths)?;
+            if json {
+                print_json(&recipes)?;
+                return Ok(Exit::Ok);
+            }
+            for recipe in recipes {
+                println!("{}", recipe.recipe.display());
+                for package in recipe.packages {
+                    println!("    builds {} {}", package.name, package.version);
+                }
+                for source in recipe.sources {
+                    println!("    source {}", source.name);
+                }
+            }
+        }
+        RecipeCommand::CompareVersions { left, right } => {
+            println!(
+                "{}",
+                match left.semantic().cmp(&right.semantic()) {
+                    Ordering::Less => '<',
+                    Ordering::Equal => '=',
+                    Ordering::Greater => '>',
+                }
+            );
         }
         RecipeCommand::Rebuilds {
             config,

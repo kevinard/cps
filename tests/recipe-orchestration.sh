@@ -54,6 +54,10 @@ ORDER
 grep -Fx '    after recipes/tool/tool.build.kdl: apps/app requires devel/tool' explained.txt
 grep -Fx '    after recipes/libfoo/libfoo.build.kdl: apps/app requires cap/foo-headers from lib/foo' explained.txt
 grep -Fx '    after recipes/libfoo/libfoo.build.kdl: toolchain needs lib/foo' explained.txt
+"$cps" recipe show recipes/tool > shown.txt
+grep -Fx '    builds devel/tool 1.0.0-0' shown.txt
+test "$("$cps" recipe compare-versions 1.10.0-0 1.9.0-0)" = '>'
+test "$("$cps" recipe compare-versions 1.0-0 1.0-1)" = '<'
 
 cp -r recipes cyclic
 sed -i 's/^package "lib\/foo" \(.*\) {$/package "lib\/foo" \1 {\n    require "apps\/app"/' cyclic/libfoo/libfoo.kdl
