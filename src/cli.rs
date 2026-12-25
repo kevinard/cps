@@ -73,7 +73,7 @@ enum Command {
         #[command(subcommand)]
         command: boot::BootCommand,
     },
-    /// Experiment with running kernel patches and state handover
+    /// Build, apply, and inspect kernel livepatches
     Kernel {
         #[command(subcommand)]
         command: crate::kernel::KernelCommand,
