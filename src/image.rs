@@ -33,7 +33,6 @@ use self::root::{Fingerprint, Observation, Root, StateOwner};
 use crate::{
     attestation::BuildTrust,
     file_caps::FileCapabilities,
-    git_install::GitSource,
     kdl_format::{ImageDefinition, PublisherConfig, read_image_definition},
     model::{
         ImagePolicy, Node, Ownership, PackageFacets, Selection, Track, validate_digest,
@@ -310,8 +309,6 @@ pub(crate) struct Publisher {
     pub(crate) track: Track,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) build_trust: Option<BuildTrust>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) git: Option<GitSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -458,12 +455,6 @@ impl Publishers {
         let mut names = BTreeSet::new();
         for publisher in self.as_slice() {
             validate_publisher(&publisher.name)?;
-            if let Some(git) = &publisher.git {
-                ensure!(
-                    publisher.name == git.publisher(),
-                    "invalid Git publisher identity"
-                );
-            }
             if let Some(trust) = &publisher.build_trust {
                 trust.validate()?;
                 trust.check_publisher_trust(&publisher.key)?;
@@ -487,7 +478,6 @@ impl Publisher {
             key: read_trust_root(key)?,
             track: Track::default(),
             build_trust: None,
-            git: None,
         })
     }
 }

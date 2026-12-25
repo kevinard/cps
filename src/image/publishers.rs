@@ -13,7 +13,6 @@ use super::{Image, Publisher, Publishers, Settings, State, builds, catalogs};
 use crate::{
     attestation::BuildTrust,
     boot::is_registered_btrfs,
-    git_install::GitSource,
     kdl_format::read_build_trust,
     model::{Selection, Track, validate_publisher},
     repo::{
@@ -24,40 +23,6 @@ use crate::{
         release_profile,
     },
 };
-
-pub(crate) fn register_git_publisher(
-    image: &mut Image,
-    source: GitSource,
-    repo: &Path,
-    key: &Path,
-    registered: bool,
-) -> Result<()> {
-    image.require_clean()?;
-    let configured = image.publishers()?;
-    let name = source.publisher();
-    let mut publisher = Publisher::from_config(&name, repo, key)?;
-    publisher.git = Some(source);
-    if let Some(existing) = configured.get(&name) {
-        // The image's pin may have advanced past the Git store's version 1.
-        let same_key = crate::repo::same_trust_root(&existing.key, &publisher.key)?;
-        publisher.key.clone_from(&existing.key);
-        ensure!(
-            same_key && existing == &publisher,
-            "Git publisher {name} is configured differently"
-        );
-        return Ok(());
-    }
-    check_new_publisher(image, &configured, &name)?;
-    catalog_index(&publisher.repo, &name, &publisher.key, None)?;
-    let mut publishers = configured.as_slice().to_vec();
-    publishers.push(publisher);
-    save(
-        image,
-        configured.with_publishers(publishers)?,
-        &[],
-        registered,
-    )
-}
 
 #[derive(serde::Serialize)]
 pub(crate) struct PublisherInfo {
@@ -91,9 +56,6 @@ pub(crate) fn ended_tracks(root: &Path) -> Result<Vec<EndedTrack>> {
     let image = Image::open_query(root)?;
     let mut ended = Vec::new();
     for publisher in image.publishers()?.as_slice() {
-        if publisher.git.is_some() {
-            continue;
-        }
         if let Some(successor) =
             current_end_of_life(&publisher.repo, &publisher.name, &publisher.key)
                 .with_context(|| format!("reading the catalog of {}", publisher.name))?
@@ -670,11 +632,6 @@ pub(crate) fn set_publisher_track(
             switch.name
         );
         let publisher = &mut publishers[index];
-        ensure!(
-            publisher.git.is_none(),
-            "{} is a Git publisher, which has no tracks",
-            switch.name
-        );
         publisher.repo = canonical_repo(switch.repo)?;
         publisher.track = switch.track.clone();
         let publisher = &publishers[index];

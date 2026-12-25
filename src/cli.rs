@@ -229,25 +229,6 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_FOUND: u8 = 3;
 const EXIT_CANCELED: u8 = 4;
 
-/// Reject option combinations that clap's per-argument rules cannot express.
-fn check_usage(command: &Command) -> Result<(), clap::Error> {
-    if let Command::Change(change::ChangeCommand::Install {
-        change,
-        git: Some(_),
-        ..
-    }) = command
-        && change.plan.dry_run
-        && change.plan.save_plan.is_some()
-    {
-        // A dry run never builds the commit, so there is no plan to save.
-        return Err(Cli::command().error(
-            clap::error::ErrorKind::ArgumentConflict,
-            "--save-plan needs a built Git commit, so it cannot be combined with --git and --dry-run",
-        ));
-    }
-    Ok(())
-}
-
 impl Command {
     /// Whether this command only inspects state and writes to stdout.
     ///
@@ -311,9 +292,7 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
 }
 
 pub fn main() -> ExitCode {
-    let parsed = Cli::from_arg_matches(&cli().get_matches())
-        .and_then(|cli| check_usage(&cli.command).map(|()| cli));
-    let command = match parsed {
+    let command = match Cli::from_arg_matches(&cli().get_matches()) {
         Ok(cli) => cli.command,
         Err(error) => {
             // Help and version output is not a usage error.

@@ -2156,19 +2156,6 @@ pub(crate) fn rotate_trust(
     change: &TrustDraft<'_>,
     keys: &(impl KeySpecs + ?Sized),
 ) -> Result<PathBuf> {
-    rotate_trust_unless(repo, change, keys, |_| false)?
-        .context("the trust root rotation wrote no version")
-}
-
-/// Rotate the trust root unless `current` says the newest version can stay.
-/// The decision and the rotation share the repository lock, so concurrent
-/// callers cannot both rotate.
-fn rotate_trust_unless(
-    repo: &Path,
-    change: &TrustDraft<'_>,
-    keys: &(impl KeySpecs + ?Sized),
-    current: impl FnOnce(&trust::TrustRoot) -> bool,
-) -> Result<Option<PathBuf>> {
     let signers = Signers::open(keys)?;
     let (_lock, store) = lock_trust(repo)?;
     let store = store.with_context(|| {
@@ -2178,27 +2165,15 @@ fn rotate_trust_unless(
         )
     })?;
     let previous = store.verified.current();
-    if current(previous) {
-        return Ok(None);
-    }
     let payload = trust::draft(Some(previous), change)?.encode()?;
     let signed = trust::combine(Some(previous), &payload, Vec::new(), Some(&signers))?;
-    trust::store(repo, &signed).map(Some)
+    trust::store(repo, &signed)
 }
 
 /// The path of a stored trust root version in a repository.
+#[allow(dead_code)] // For `cps rebuild` (#149).
 pub(crate) fn trust_root_path(repo: &Path, version: u64) -> PathBuf {
     trust::Store::path(repo, version)
-}
-
-/// Re-sign the newest trust root version with a later expiry when it expires
-/// within `days`. The key must meet both root thresholds on its own.
-pub(crate) fn renew_trust(repo: &Path, key: &Path, days: i64) -> Result<bool> {
-    let soon = crate::clock::now().checked_add(jiff::Span::new().hours(24 * days))?;
-    let renewed = rotate_trust_unless(repo, &TrustDraft::default(), key, |current| {
-        current.expires() > soon
-    })?;
-    Ok(renewed.is_some())
 }
 
 /// Describe a trust root file, or a repository's newest trust root version.

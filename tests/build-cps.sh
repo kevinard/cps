@@ -47,8 +47,6 @@ manifest_version() {
 cps_manifest="$source_tree/packaging/cps.kdl"
 cps_version=$(manifest_version "$cps_manifest")
 trust_manifest="$source_tree/packaging/canopa-trust.kdl.in"
-git_build_template="$source_tree/packaging/git-build.build.kdl.in"
-git_build_version=
 trust_version=
 if [[ -f $trust_manifest ]]; then
     root=${CPS_MIRROR_TUF_ROOT:?Set CPS_MIRROR_TUF_ROOT to the reviewed public TUF root JSON}
@@ -147,29 +145,6 @@ d
     build_bundle bootstrap-toolchain.kdl canopa-trust.build.kdl canopa-trust.bundle
     trust_recipe=$(sha canopa-trust.build.kdl)
 fi
-if [[ -f $git_build_template ]]; then
-    git_build_version=1.0.0-0
-    keypair git-build
-    git_build_proto="$work/git-build-proto"
-    bash "$source_tree/tests/seed-git-build.sh" "$cps" "$git_build_proto" \
-        "$work/git-build.der"
-    "$cps" manifest generate --proto "$git_build_proto" --publisher canopa --version "$git_build_version" \
-        --arch "$arch" system/git-build > git-build.kdl
-    git_build_archive="$work/sources/git-build.tar.gz"
-    tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner \
-        -C "$git_build_proto" -cf - . | gzip -n > "$git_build_archive"
-    sed -e "s/@ARCH@/$arch/g" -e "/^@TOOLCHAIN@\$/ {
-r $toolchain_recipe
-d
-}" \
-        -e "s/@MANIFEST_SHA256@/$(sha git-build.kdl)/g" \
-        -e "s/@SOURCE_SIZE@/$(wc -c < "$git_build_archive")/g" \
-        -e "s/@SOURCE_SHA256@/$(sha "$git_build_archive")/g" \
-        "$git_build_template" > git-build.build.kdl
-    "$cps" source import --from "$work/sources" --cache sources git-build.build.kdl
-    build_bundle bootstrap-toolchain.kdl git-build.build.kdl git-build.bundle
-    git_build_recipe=$(sha git-build.build.kdl)
-fi
 for library in sqlite libseccomp; do
     recipe="$source_tree/packaging/runtime/$library"
     fixture_manifest "$recipe.kdl" > "$library.kdl"
@@ -209,7 +184,6 @@ PROFILE
 }
 runtime_packages=("system/cps@$cps_version")
 if [[ -n $trust_version ]]; then runtime_packages+=("system/canopa-trust@$trust_version"); fi
-if [[ -n $git_build_version ]]; then runtime_packages+=("system/git-build@$git_build_version"); fi
 write_policy() {
     local reviewed=${1:-}
     {
@@ -226,10 +200,6 @@ POLICY
             if [[ -n $trust_version ]]; then
                 printf '    approve "system/canopa-trust" version="%s" sha256="%s"%s\n' \
                     "$trust_version" "$trust_recipe" "$review_bootstrap"
-            fi
-            if [[ -n $git_build_version ]]; then
-                printf '    approve "system/git-build" version="%s" sha256="%s"%s\n' \
-                    "$git_build_version" "$git_build_recipe" "$review_bootstrap"
             fi
             write_profile cps-runtime "${runtime_packages[@]}"
         fi
@@ -282,12 +252,6 @@ RELEASE
             "$trust_package" "$trust_recipe"
         final_packages+=("$trust_package")
     fi
-    if [[ -n $git_build_version ]]; then
-        git_build_package="cps://canopa/system/git-build@$git_build_version"
-        printf '    bundle "%s" path="git-build.bundle" builder-key="builder-public.der" recipe-sha256="%s"\n' \
-            "$git_build_package" "$git_build_recipe"
-        final_packages+=("$git_build_package")
-    fi
     printf '}\n'
 } > release.kdl
 "$cps" publish release --repo repo --key "$work/release.der" \
@@ -316,7 +280,7 @@ publisher "canopa-runtime-seed" {
 }
 CONFIG
 "$cps" image create --root image --config image.kdl
-if [[ -n $trust_version || -n $git_build_version ]]; then
+if [[ -n $trust_version ]]; then
     "$cps" install --root image --profile -n --save-plan install.json
 else
     "$cps" install --root image -n --save-plan install.json "$cps_package"
@@ -329,9 +293,6 @@ done
 if [[ -n $trust_version ]]; then
     cmp "$trust_root" image/etc/cps/tuf-root.json
     test "$(stat -c %a image/etc/cps/tuf-root.json)" = 644
-fi
-if [[ -n $git_build_version ]]; then
-    diff -r "$git_build_proto/usr/share/cps/git-build" image/usr/share/cps/git-build
 fi
 test image/lib64/ld-linux-x86-64.so.2 -ef image/usr/lib/ld-linux-x86-64.so.2
 for path in usr/include/{sqlite3,sqlite3ext,seccomp,seccomp-syscalls}.h \

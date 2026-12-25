@@ -816,7 +816,6 @@ publisher "canopa" archive-build-inputs={archive} {{
         key: read_trust_root(&f.trust)?,
         track: Default::default(),
         build_trust: None,
-        git: None,
     };
     mirror_release::ArchiveCache::open(&archive_cache, &publisher)?.restore_metadata(&publisher)?;
     check(

@@ -55,10 +55,8 @@ CPS_MIRROR_TUF_ROOT=/path/to/reviewed-public-root.json \
   CPS_RUNTIME_SOURCE_DIR=/path/to/runtime-sources tests/build-cps.sh target/cps-fixture HEAD
 ```
 
-This builds and publishes SQLite, `libseccomp`, x86-64 CPS,
-`system/canopa-trust`, and `system/git-build` (override BusyBox with
-`CPS_GIT_BUILD_BUSYBOX`, default `/usr/lib/initcpio/busybox`). Point VM tests
-at `CPS_VM_CPS_FIXTURE=target/cps-fixture`, and optionally set
+This builds and publishes SQLite, `libseccomp`, x86-64 CPS, and
+`system/canopa-trust`. Point VM tests at `CPS_VM_CPS_FIXTURE=target/cps-fixture`, and optionally set
 `CPS_BIN=target/cps-fixture/image/usr/bin/cps` to test with the freshly built
 binary.
 

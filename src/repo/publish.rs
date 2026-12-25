@@ -51,6 +51,7 @@ pub(crate) enum PackageInput<'a> {
         proto: &'a Path,
         paths: &'a [PathBuf],
     },
+    #[allow(dead_code)] // For `cps rebuild` (#149).
     Expanded {
         proto: &'a Root,
         manifests: Vec<Manifest>,

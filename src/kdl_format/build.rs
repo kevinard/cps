@@ -12,82 +12,16 @@ use url::Url;
 use crate::build::{pattern, sandbox::Allowance};
 use crate::image::accounts;
 use crate::model::{
-    Dependency, FileDigest, MANIFEST_FORMAT, Manifest, PackageSpec, Version, parse_mode,
-    validate_digest, validate_facet, validate_path, validate_publisher,
+    Dependency, FileDigest, Manifest, PackageSpec, Version, parse_mode, validate_digest,
+    validate_facet, validate_path, validate_publisher,
 };
 use crate::repo::read_limited;
 
-use super::{
-    Fields, Kind, PublisherConfig, document, one, publisher_config, schema, schema_header,
-};
+use super::{Fields, Kind, PublisherConfig, document, one, publisher_config, schema};
 
 pub(crate) const RECIPE_LIMIT: u64 = 1024 * 1024;
 /// The most packages that one build can produce.
 pub(crate) const MAX_OUTPUTS: usize = 64;
-
-pub(crate) fn git_document(text: &str, publisher: &str) -> Result<(Manifest, String)> {
-    let doc = document(text)?;
-    schema(&doc, Kind::GitPackage)?;
-    ensure!(
-        doc.nodes().len() == 3,
-        "expected schema-version, package, and build in cps.kdl"
-    );
-    let mut package = one(&doc, "package")?.clone();
-    package.insert("publisher", publisher);
-    let mut manifest = KdlDocument::new();
-    manifest.nodes_mut().extend([
-        schema_header(MANIFEST_FORMAT, Kind::PackageManifest.name()),
-        package,
-    ]);
-    let manifest = super::parse_manifest(&manifest.to_string())?;
-
-    let mut build = one(&doc, "build")?.clone();
-    let children = build.ensure_children();
-    ensure!(
-        children.get("manifest").is_none(),
-        "CPS supplies the manifest for cps.kdl"
-    );
-    children.nodes_mut().push(KdlNode::new("manifest"));
-    let mut recipe = KdlDocument::new();
-    recipe.nodes_mut().extend([
-        schema_header(Kind::BuildRecipe.version(), Kind::BuildRecipe.name()),
-        build,
-    ]);
-    Ok((manifest, recipe.to_string()))
-}
-
-/// Replace a Git recipe's `toolchain "default"` with the pins in `default`.
-pub(crate) fn git_toolchain_template(template: &str, default: Option<&Path>) -> Result<String> {
-    let mut recipe = document(template)?;
-    let build = recipe.get_mut("build").context("missing build node")?;
-    let children = build.ensure_children();
-    let toolchain = one(children, "toolchain")?;
-    if toolchain.get(0).and_then(KdlValue::as_string) != Some("default") {
-        return Ok(template.to_owned());
-    }
-    Fields::read(toolchain, 1, &[], false)?;
-
-    let default = default.context(
-        "this Git package uses toolchain \"default\", but git-toolchain-config names no \
-         default= toolchain",
-    )?;
-    let bytes = read_limited(
-        File::open(default)
-            .with_context(|| format!("opening default Git toolchain {}", default.display()))?,
-        RECIPE_LIMIT,
-    )?;
-    let pins = document(std::str::from_utf8(&bytes)?)?;
-    schema(&pins, Kind::GitToolchain)?;
-    ensure!(
-        pins.nodes().len() == 2,
-        "expected schema-version and toolchain in {}",
-        default.display()
-    );
-    *children
-        .get_mut("toolchain")
-        .context("missing toolchain node")? = one(&pins, "toolchain")?.clone();
-    Ok(recipe.to_string())
-}
 
 pub(crate) struct Source {
     pub pin: FileDigest,
@@ -821,24 +755,6 @@ fn source_url(value: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn git_definition_extracts_a_version_one_manifest() -> Result<()> {
-        let (manifest, recipe) = git_document(
-            r#"schema-version 1 kind="git-package"
-package "test/example" version="1.0.0-0"
-build architecture="x86_64" epoch=1700000000 {
-    toolchain "default"
-    script "true"
-}
-"#,
-            "local",
-        )?;
-        assert_eq!(manifest.format, 1);
-        assert_eq!(manifest.publisher, "local");
-        schema(&document(&recipe)?, Kind::BuildRecipe)?;
-        Ok(())
-    }
 
     #[test]
     fn effective_recipe_pins_option_overrides_and_preserves_default_bytes() -> Result<()> {

@@ -431,8 +431,6 @@ pub(crate) struct Plan {
     publisher_generation: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     force_phased_update: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    git_updates: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     deferred_publishers: BTreeSet<String>,
     /// Whether this upgrade held back changes that require staging for reboot.
@@ -510,9 +508,6 @@ impl Plan {
     pub(crate) fn boot_reason(&self, stage_packages: &BTreeSet<String>) -> Option<String> {
         if self.kernel_install.is_some() {
             return Some("the transaction changes the boot kernel or initramfs".into());
-        }
-        if !self.git_updates.is_empty() {
-            return Some("the transaction updates a tracked Git commit".into());
         }
         if let Some(change) = self
             .package_changes
@@ -604,7 +599,6 @@ impl Plan {
             base_revision: settings.revision,
             publisher_generation: settings.publisher_generation,
             force_phased_update: false,
-            git_updates: Vec::new(),
             deferred_publishers: BTreeSet::new(),
             live_only: false,
             live_only_stage_packages: BTreeSet::new(),
@@ -1093,7 +1087,6 @@ pub(crate) fn matching_advisories(path: &Path) -> Result<Vec<ReleaseAdvisory>> {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct UpdateSelection<'a> {
-    pub git_updates: &'a [String],
     pub deferred_publishers: Option<&'a BTreeSet<String>>,
     /// Hold back changes that require staging for reboot.
     pub live_only: bool,
@@ -1281,10 +1274,8 @@ pub(crate) fn build(
 }
 
 /// What an upgrade selects beyond its request, from the saved plan when one
-/// is being applied: tracked Git commits, deferred publishers, the live-only
-/// filter, and excluded package patterns.
+/// is being applied: deferred publishers, the live-only filter, and excluded package patterns.
 struct UpgradeScope<'a> {
-    git_updates: &'a [String],
     deferred_publishers: &'a BTreeSet<String>,
     live_only: bool,
     stage_packages: &'a BTreeSet<String>,
@@ -1296,14 +1287,12 @@ impl<'a> UpgradeScope<'a> {
         static NONE: BTreeSet<String> = BTreeSet::new();
         match saved {
             Some(plan) => Self {
-                git_updates: &plan.git_updates,
                 deferred_publishers: &plan.deferred_publishers,
                 live_only: plan.live_only,
                 stage_packages: &plan.live_only_stage_packages,
                 excluded_packages: &plan.excluded_packages,
             },
             None => Self {
-                git_updates: selection.git_updates,
                 deferred_publishers: selection.deferred_publishers.unwrap_or(&NONE),
                 live_only: selection.live_only,
                 stage_packages: selection.stage_packages.unwrap_or(&NONE),
@@ -1335,16 +1324,8 @@ impl<'a> UpgradeScope<'a> {
             }
         }
         ensure!(
-            self.git_updates.is_empty() || updating,
-            "Git update selections require an upgrade"
-        );
-        ensure!(
             !self.live_only || updating,
             "--live-only requires an upgrade"
-        );
-        ensure!(
-            !self.live_only || self.git_updates.is_empty(),
-            "--live-only cannot include tracked Git updates"
         );
         ensure!(
             self.live_only || self.stage_packages.is_empty(),
@@ -1358,34 +1339,6 @@ impl<'a> UpgradeScope<'a> {
             validate_package_pattern(pattern)?;
         }
         Ok(())
-    }
-
-    /// The exact versions that tracked Git updates select, each from the
-    /// tracking branch of an installed package's publisher.
-    fn git_selected(&self, state: &State) -> Result<BTreeMap<&'a str, PackageSpec<'a>>> {
-        if self.git_updates.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let selected = catalogs::requested(state, self.git_updates)?;
-        for (name, target) in &selected {
-            let package = state
-                .installed
-                .get(*name)
-                .context("Git update package is not installed")?;
-            let publisher = &package.published.manifest.publisher;
-            ensure!(
-                target.publisher == Some(publisher)
-                    && target.version.is_some()
-                    && state
-                        .publishers
-                        .get(publisher)
-                        .and_then(|publisher| publisher.git.as_ref())
-                        .and_then(crate::git_install::GitSource::branch)
-                        .is_some(),
-                "Git update must select an exact version from the installed tracking branch"
-            );
-        }
-        Ok(selected)
     }
 }
 
@@ -1652,7 +1605,6 @@ impl<'a> Planner<'a> {
         mut diagnostics: Option<UpdateDiagnostics<'_>>,
     ) -> Result<Planned> {
         let updating = matches!(request, Request::Update | Request::UpdateProfile);
-        let git_selected = self.scope.git_selected(&state)?;
         let lock = match &request {
             Request::InstallLock { lock } => {
                 lock.check_target(&state)?;
@@ -1691,7 +1643,7 @@ impl<'a> Planner<'a> {
             Request::InstallLock { lock } => (lock.selectors(), None),
             _ => (BTreeMap::new(), None),
         };
-        let mut catalogs = catalogs::load(
+        let catalogs = catalogs::load(
             self,
             &state,
             &requested,
@@ -1707,7 +1659,6 @@ impl<'a> Planner<'a> {
                 "publisher catalogs changed while resolving build dependencies; retry the install"
             );
         }
-        retain_selected_git_builds(&state, &mut catalogs, &requested, &git_selected);
 
         let update_profile = matches!(request, Request::UpdateProfile)
             || matches!(request, Request::Update)
@@ -1742,12 +1693,7 @@ impl<'a> Planner<'a> {
             |name| state.settings.profile_packages.contains_key(name),
             applied_profile.filter(|_| update_profile),
         )?;
-        let mut successors = catalogs.renames.requirements();
-        successors.extend(
-            git_selected
-                .iter()
-                .map(|(&name, target)| (name, target.clone())),
-        );
+        let successors = catalogs.renames.requirements();
         let selector = Selector {
             candidates: &catalogs.candidates,
             profile: applied_profile.filter(|_| update_profile),
@@ -1779,11 +1725,6 @@ impl<'a> Planner<'a> {
                 diagnostics,
                 &installed,
             );
-        }
-        for name in git_selected.keys() {
-            if let Some(package) = installed.get_mut(*name) {
-                package.explicit = state.installed[*name].explicit;
-            }
         }
         let (receipts, trust_updates) = self.adopt(
             &mut state,
@@ -1940,39 +1881,6 @@ fn replay_lock(
     freeze::check(&state.settings.freezes, &installed)?;
     let paths = composition_paths(&state.settings, &installed)?;
     Ok((installed, paths))
-}
-
-/// Drop Git builds that this transaction did not select. A shared Git
-/// catalog can contain approved builds from other boot roots; only a
-/// transaction that selected an exact version can advance this root.
-fn retain_selected_git_builds(
-    state: &State,
-    catalogs: &mut catalogs::Catalogs,
-    requested: &BTreeMap<&str, PackageSpec<'_>>,
-    git_selected: &BTreeMap<&str, PackageSpec<'_>>,
-) {
-    catalogs.candidates.packages.retain(|package| {
-        let manifest = &package.manifest;
-        if state
-            .publishers
-            .get(&manifest.publisher)
-            .is_none_or(|publisher| publisher.git.is_none())
-        {
-            return true;
-        }
-        state
-            .installed
-            .get(&manifest.name)
-            .is_some_and(|installed| installed.published.sha256 == package.sha256)
-            || requested
-                .get(manifest.name.as_str())
-                .into_iter()
-                .chain(git_selected.get(manifest.name.as_str()))
-                .any(|target| {
-                    target.publisher == Some(manifest.publisher.as_str())
-                        && target.version.as_ref() == Some(&manifest.version)
-                })
-    });
 }
 
 /// The local roots that a signed profile update keeps: the packages the
@@ -2132,7 +2040,6 @@ impl Planner<'_> {
         )?;
         let mut plan = Plan {
             force_phased_update: self.options.force_phased_update,
-            git_updates: self.scope.git_updates.to_vec(),
             deferred_publishers: self.scope.deferred_publishers.clone(),
             live_only: self.scope.live_only,
             live_only_stage_packages: self.scope.stage_packages.clone(),

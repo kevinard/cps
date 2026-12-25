@@ -17,8 +17,8 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BootEnvironment, GitSnapshotRef, PackageChange, PhasedUpdateDeferred, Plan, PlanOptions,
-    ReleaseAdvisory, Request, TransactionPhase, TransactionProgress,
+    BootEnvironment, PackageChange, PhasedUpdateDeferred, Plan, PlanOptions, ReleaseAdvisory,
+    Request, TransactionPhase, TransactionProgress,
     apply::{
         PayloadCacheStatus, PublisherFetchError, abort_live, apply_live, payload_cache_status,
         repair_pending_live, resume_live,
@@ -31,8 +31,7 @@ use crate::{
         with_running_environment,
     },
     fetch_plan,
-    git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
-    image::publishers::{EndedTrack, PublisherTarget, ended_tracks, register_git_publisher},
+    image::publishers::{EndedTrack, PublisherTarget, ended_tracks},
     image::root::Root,
     image::{Image, Settings},
     kdl_format::{BtrfsConfig, ImageDefinition, UnattendedUpgradeConfig, read_image_definition},
@@ -53,7 +52,6 @@ use crate::{
 };
 
 pub(crate) use crate::boot::{BootPruneReport, BootRemoval, EtcMergeReport, TrialDiscard};
-pub(crate) use crate::git_install::{GitChange, GitSignatures, GitSignedObject};
 pub(crate) use crate::plan::HeldBackUpdate;
 
 pub(crate) const CONFIG: &str = "/etc/cps/image.kdl";
@@ -71,9 +69,6 @@ pub(crate) const PREFETCHED_UPGRADE: &str = "/var/lib/cps/prefetched-upgrade.jso
 const PREFETCHED_UPGRADE_FORMAT: u32 = 1;
 const MAX_PREFETCHED_UPGRADE_BYTES: u64 = 64 * 1024;
 const ROOT: &str = "/";
-const GIT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.kdl";
-/// The pins `toolchain "default"` stands for with the packaged configuration.
-const GIT_DEFAULT_TOOLCHAIN: &str = "/usr/share/cps/git-build/toolchain.default.kdl";
 
 pub(crate) struct System {
     config: PathBuf,
@@ -83,15 +78,6 @@ pub(crate) struct System {
     live_only: bool,
     excluded_packages: BTreeSet<String>,
     deferred_publishers: BTreeSet<String>,
-}
-
-/// A Git commit built and ready to install.
-pub(crate) struct GitInstall {
-    /// The package ID of the build.
-    pub(crate) package: String,
-    /// The publisher this install registered. Remove it again if the install
-    /// does not go ahead.
-    pub(crate) added_publisher: Option<String>,
 }
 
 /// The running system as the target of a publisher edit. The environments
@@ -652,30 +638,6 @@ impl System {
             .join(publisher))
     }
 
-    fn git_build(&self) -> Result<GitBuildConfig<'_>> {
-        let definition = &self.definition;
-        let (toolchain, default_toolchain) = match &definition.git_toolchain_config {
-            Some(config) => (
-                config.as_path(),
-                definition.git_default_toolchain.as_deref(),
-            ),
-            None => {
-                let config = Path::new(GIT_TOOLCHAIN);
-                ensure!(
-                    config.is_file(),
-                    "install system/git-build or set git-toolchain-config in the system image \
-                     configuration"
-                );
-                (config, Some(Path::new(GIT_DEFAULT_TOOLCHAIN)))
-            }
-        };
-        Ok(GitBuildConfig {
-            toolchain,
-            default_toolchain,
-            worker: definition.git_worker_config.as_deref(),
-        })
-    }
-
     /// The running system as the target of a publisher edit.
     pub(crate) fn running<'a>(&'a self, held: &'a EnvironmentsLock) -> RunningImage<'a> {
         RunningImage {
@@ -684,117 +646,8 @@ impl System {
         }
     }
 
-    /// Build an explicitly selected Git commit and register its publisher.
-    /// Returns `None` when `approve` declines the build.
-    pub(crate) fn prepare_git_install(
-        &self,
-        held: &EnvironmentsLock,
-        url: &str,
-        reference: GitSnapshotRef<'_>,
-        signatures: Option<GitSignatures>,
-        approve: impl FnOnce(&GitChange) -> Result<bool>,
-    ) -> Result<Option<GitInstall>> {
-        self.check_running_allowing_auto_staged()?;
-        let source = GitSource::new(url, reference, signatures)?;
-        let build =
-            GitBuild::prepare(&source, None)?.context("Git install has no selected commit")?;
-        let state = Image::open_query(Path::new(ROOT))?.state()?;
-        if let Some(package) = state.installed.get(&build.manifest.name) {
-            ensure!(
-                package.published.manifest.publisher == build.manifest.publisher,
-                "{} is already installed from another source; remove it before changing its source",
-                build.manifest.name
-            );
-        }
-        if !approve(&build.change)? {
-            return Ok(None);
-        }
-        let config = self.git_build()?;
-        let store = GitStore::open(self.publisher_cache(&source.publisher())?)?;
-        let package = build.publish(&source, &store, &config)?;
-        let publisher = source.publisher();
-        let discarded = self.discard_pending_auto_staged(held, "to register a Git publisher")?;
-        let boot = self.boot();
-        let added = with_running_environment(
-            &boot.volume,
-            &boot.esp,
-            boot.activation.root_partuuid.as_deref(),
-            TrialPolicy::Strict,
-            |root, id, revision| {
-                let mut image = Image::open_for_live_apply(root, id, revision)?;
-                let added = image.publishers()?.get(&publisher).is_none();
-                register_git_publisher(
-                    &mut image,
-                    source,
-                    &store.repo(),
-                    &store.trust_root(),
-                    true,
-                )?;
-                Ok(added)
-            },
-        )?;
-        note_live_restage(discarded.is_some());
-        Ok(Some(GitInstall {
-            package,
-            added_publisher: added.then_some(publisher),
-        }))
-    }
-
-    /// Check opted-in Git sources and build the exact commits approved for this upgrade.
-    pub(crate) fn prepare_git_updates(
-        &self,
-        mut approve: impl FnMut(&GitChange) -> Result<bool>,
-    ) -> Result<Vec<String>> {
-        self.check_running_allowing_auto_staged()?;
-        let state = Image::open_query(Path::new(ROOT))?.state()?;
-        let mut updates = Vec::new();
-        for (name, package) in &state.installed {
-            let manifest = &package.published.manifest;
-            let publisher = state
-                .publishers
-                .get(&manifest.publisher)
-                .context("missing installed publisher")?;
-            let Some(source) = publisher
-                .git
-                .as_ref()
-                .filter(|source| source.branch().is_some())
-            else {
-                continue;
-            };
-            if state.settings.freezes.contains_key(name) {
-                continue;
-            }
-            let build = match GitBuild::prepare(source, Some(manifest)) {
-                Ok(Some(build)) => build,
-                Ok(None) => continue,
-                Err(error) => {
-                    eprintln!("Could not check Git update for {name}: {error:#}");
-                    continue;
-                }
-            };
-            if approve(&build.change)? {
-                let path = self.publisher_cache(&publisher.name)?;
-                ensure!(path.is_dir(), "missing Git publisher cache for {name}");
-                let store = GitStore::open(path)?;
-                ensure!(
-                    fs::canonicalize(store.repo())? == publisher.repo
-                        && crate::repo::trust_root_genesis(&crate::repo::read_trust_root(
-                            &store.trust_root()
-                        )?)? == crate::repo::trust_root_genesis(&publisher.key)?,
-                    "Git publisher cache or signing key changed for {name}"
-                );
-                updates.push(build.publish(source, &store, &self.git_build()?)?);
-            }
-        }
-        Ok(updates)
-    }
-
     pub(crate) fn plan(&self, request: Request, refresh: bool) -> Result<Change> {
-        self.plan_request(request, refresh, None, &[])
-    }
-
-    pub(crate) fn plan_git_upgrade(&self, updates: &[String], refresh: bool) -> Result<Change> {
-        self.plan_request(Request::Update, refresh, None, updates)
+        self.plan_request(request, refresh, None)
     }
 
     pub(crate) fn plan_with_source_selection(
@@ -803,7 +656,7 @@ impl System {
         refresh: bool,
         mut choose: impl FnMut(&str, &[InstallSource]) -> Result<usize>,
     ) -> Result<Change> {
-        self.plan_request(request, refresh, Some(&mut choose), &[])
+        self.plan_request(request, refresh, Some(&mut choose))
     }
 
     /// Check the running system with the same refresh and planner as an upgrade.
@@ -843,7 +696,6 @@ impl System {
                 Path::new(ROOT),
                 diagnostics,
                 UpdateSelection {
-                    git_updates: &[],
                     deferred_publishers: Some(&deferred),
                     live_only,
                     stage_packages: live_only.then_some(&system.definition.stage_packages),
@@ -888,7 +740,6 @@ impl System {
         mut request: Request,
         refresh: bool,
         choose: Option<&mut SelectSource<'_>>,
-        git_updates: &[String],
     ) -> Result<Change> {
         ensure!(
             request.applies_live(),
@@ -915,7 +766,6 @@ impl System {
             request,
             self.plan_options,
             UpdateSelection {
-                git_updates,
                 deferred_publishers: Some(&deferred),
                 live_only: self.live_only,
                 stage_packages: self.live_only.then_some(&self.definition.stage_packages),
