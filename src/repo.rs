@@ -86,7 +86,7 @@ pub(crate) use shards::{CATALOG_ROOT_LIMIT, SHARD_LIMIT, SHARD_OBJECTS};
 use shards::{Shard, shard_of, shard_of_id};
 #[cfg(any(fuzzing, test))]
 pub(crate) use shards::{fuzz_root as fuzz_catalog_root, fuzz_shard as fuzz_catalog_shard};
-pub(crate) use source_archive::{archive_build_sources, fetch_build_sources};
+pub(crate) use source_archive::{archive_build_sources, fetch_build_sources, has_source_archive};
 
 /// A publisher catalog: the signed root fields and the records of the shards
 /// that were loaded. Catalogs read for clients are always complete.
@@ -2171,7 +2171,6 @@ pub(crate) fn rotate_trust(
 }
 
 /// The path of a stored trust root version in a repository.
-#[allow(dead_code)] // For `cps rebuild` (#149).
 pub(crate) fn trust_root_path(repo: &Path, version: u64) -> PathBuf {
     trust::Store::path(repo, version)
 }

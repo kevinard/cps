@@ -92,6 +92,20 @@ pub(in crate::repo) fn stage(
     Ok((changed, pins.len()))
 }
 
+/// Whether the current catalog archives the sources of a package's build.
+pub(crate) fn has_source_archive(
+    repo: &Path,
+    publisher: &str,
+    key: &[u8],
+    id: &str,
+) -> Result<bool> {
+    let catalog = rebuild::selected_catalog(repo, publisher, key, id, None)?;
+    Ok(catalog
+        .build_inputs
+        .get(id)
+        .is_some_and(|inputs| inputs.sources_archived))
+}
+
 /// Populate a build source cache from a signed local archive or synchronized TUF mirror.
 pub(crate) fn fetch_build_sources(
     repo: &Path,

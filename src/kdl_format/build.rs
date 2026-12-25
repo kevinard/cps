@@ -428,6 +428,48 @@ pub(crate) fn set_template_version(
     Ok(text)
 }
 
+/// Turn a copy of a recipe into a local build: set the `version` node, if it
+/// has one, to `version` of its value.
+pub(crate) fn localize_recipe(
+    text: &str,
+    version: impl Fn(&Version) -> Result<Version>,
+) -> Result<String> {
+    let mut doc = document(text)?;
+    let build = doc.get_mut("build").context("missing build node")?;
+    if let Some(node) = build.ensure_children().get_mut("version") {
+        localize_version(node, 0, version)?;
+    }
+    Ok(doc.to_string())
+}
+
+/// Turn a copy of a template into a local build: move it to `publisher`, and
+/// set its own version, if it has one, to `version` of its value.
+pub(crate) fn localize_template(
+    text: &str,
+    publisher: &str,
+    version: impl Fn(&Version) -> Result<Version>,
+) -> Result<String> {
+    let mut doc = document(text)?;
+    let package = doc.get_mut("package").context("missing package node")?;
+    package.insert("publisher", publisher);
+    if package.get("version").is_some() {
+        localize_version(package, "version", version)?;
+    }
+    Ok(doc.to_string())
+}
+
+fn localize_version(
+    node: &mut KdlNode,
+    key: impl Into<kdl::NodeKey>,
+    version: impl Fn(&Version) -> Result<Version>,
+) -> Result<()> {
+    let entry = node.entry_mut(key).context("missing version")?;
+    let old = entry.value().as_string().context("expected a version")?;
+    entry.set_value(version(&old.parse()?)?.to_string());
+    entry.clear_format();
+    Ok(())
+}
+
 pub(crate) fn read_toolchain_config(path: &Path) -> Result<BTreeMap<String, PublisherConfig>> {
     let bytes = read_limited(File::open(path)?, RECIPE_LIMIT)?;
     let parent = std::fs::canonicalize(path)?

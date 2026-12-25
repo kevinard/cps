@@ -18,6 +18,7 @@ destroy_failed=${CPS_VM_BTRFS_DESTROY_FAILED:-0}
 discard_failed=${CPS_VM_BTRFS_DISCARD_FAILED:-0}
 staged_transactions=${CPS_VM_STAGED_TRANSACTIONS:-0}
 system_commands=${CPS_VM_SYSTEM_COMMANDS:-0}
+rebuild=${CPS_VM_REBUILD:-0}
 handover=${CPS_VM_STAGED_HANDOVER:-off}
 case $handover in
     off) vm_memory=768 ;;
@@ -28,6 +29,10 @@ case $handover in
         ;;
     *) echo 'CPS_VM_STAGED_HANDOVER must be off, success, or health-fail' >&2; exit 2 ;;
 esac
+if [[ $rebuild == 1 && ( $system_commands != 1 || $handover != off ) ]]; then
+    echo 'CPS_VM_REBUILD requires CPS_VM_SYSTEM_COMMANDS=1 without a handover' >&2
+    exit 2
+fi
 if [[ $health_fail != 0 && $health_fail != 1 && $health_fail != readiness ]]; then
     echo 'CPS_VM_BTRFS_HEALTH_FAIL must be 0, 1, or readiness' >&2
     exit 2
@@ -237,6 +242,25 @@ publisher "test" {
 }
 boot-btrfs volume="/volume" environments="/volume/@captures" esp="/efi" root-partuuid="$root_uuid"$handover_initrd options="rw console=ttyS0 loglevel=3 init=/init-systemd$handover_options"
 CONFIG
+        if [[ $rebuild == 1 ]]; then
+            # Mirrors of both publishers, and of a newer catalog of canopa.
+            bash "$project/tests/seed-rebuild.sh" "$cps" "$work/seed" > /dev/null
+            mkdir "$root/rebuild"
+            for name in canopa tools; do
+                mkdir "seed/$name-www"
+                "$cps" repo deploy --workspace "seed/$name" --output "$work/seed/$name-www" > /dev/null
+                cp -a "seed/$name-www" "seed/$name/repo/trust/1.json" "$root/rebuild/"
+                mv "$root/rebuild/1.json" "$root/rebuild/$name.trust.json"
+                cp "seed/$name/tuf-root.json" "$root/rebuild/$name.tuf-root.json"
+            done
+            cp seed/canopa/newer seed/canopa/repo/current
+            "$cps" repo deploy --workspace seed/canopa --output "$work/seed/canopa-www" > /dev/null
+            cp -a seed/canopa-www "$root/rebuild/canopa-newer"
+            bwrap=$(command -v bwrap)
+            cp "$bwrap" "$root/usr/bin/bwrap"
+            copy_runtime_deps "$root" "$bwrap"
+            install -m755 "$project/tests/rebuild-guest.sh" "$root/usr/local/libexec/cps-system-workflow"
+        fi
     fi
     if [[ $destroy == 1 ]]; then
         touch "$root/etc/cps-btrfs-destroy"
@@ -805,6 +829,10 @@ if [[ $native_boot == 1 ]]; then
         if [[ $discard_failed == 1 ]]; then
             grep -Fx 'CPS_VM_BTRFS_DISCARD: failed trial discarded, nothing left to prune' uefi.log.clean
         fi
+    elif [[ $rebuild == 1 ]]; then
+        grep -Fx 'CPS_VM_REBUILD: verified the installed package as cps-build' uefi.log.clean
+        grep -Fx 'CPS_VM_REBUILD: installed edited builds of two versions' uefi.log.clean
+        grep -Fx 'CPS_VM_REBUILD: returned to the published package' uefi.log.clean
     elif [[ $handover == health-fail ]]; then
         grep -Fx 'CPS_VM_HANDOVER: booted the staged root through kexec' uefi.log.clean
         grep -Fx 'CPS_VM_HANDOVER: firmware booted the fallback after failed health' uefi.log.clean

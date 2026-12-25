@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BootEnvironment, PackageChange, PhasedUpdateDeferred, Plan, PlanOptions, ReleaseAdvisory,
-    Request, TransactionPhase, TransactionProgress,
+    Request, TransactionPhase, TransactionProgress, add_publisher,
     apply::{
         PayloadCacheStatus, PublisherFetchError, abort_live, apply_live, payload_cache_status,
         repair_pending_live, resume_live,
@@ -42,6 +42,7 @@ use crate::{
         matching_advisories, plan_system,
     },
     query::{InstallSource, SelectSource, select_install_sources},
+    rebuild::{LOCAL_PUBLISHER, LocalStore, OutdatedBuild, outdated_builds},
     release::{
         Mirror, MirrorSources, PublisherFreshness, SyncRequest, SyncTarget, image_config_dir,
         prune_system_payloads, refresh_url_publishers, sync_profile_for_image, sync_release,
@@ -165,6 +166,9 @@ pub(crate) struct UpdateReport {
     pub publisher_freshness: Vec<PublisherFreshness>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<ReleaseAdvisory>,
+    /// Packages built on this machine that their publisher has since updated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outdated_builds: Vec<OutdatedBuild>,
     /// Followed tracks their publishers have ended, with their successors.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub end_of_life: Vec<EndedTrack>,
@@ -329,6 +333,7 @@ impl UpdateReport {
             deferred_publishers,
             publisher_freshness: Vec::new(),
             advisories,
+            outdated_builds: Vec::new(),
             end_of_life: Vec::new(),
             phased_update,
             release: None,
@@ -672,6 +677,7 @@ impl System {
         let mut deferred = BTreeSet::new();
         let mut freshness = Vec::new();
         let mut end_of_life = Vec::new();
+        let mut outdated = Vec::new();
         let mut staged_trial = None;
         let mut payload_cache = None;
         let mut release = None;
@@ -686,6 +692,7 @@ impl System {
             freshness = system.publisher_freshness().unwrap_or_default();
             deferred = refreshed?;
             end_of_life = ended_tracks(Path::new(ROOT))?;
+            outdated = outdated_builds(Path::new(ROOT))?;
             release = crate::plan::release_target(Path::new(ROOT))?;
             let diagnostics = UpdateDiagnostics {
                 held_back: &mut held_back,
@@ -721,8 +728,42 @@ impl System {
         );
         report.publisher_freshness = freshness;
         report.end_of_life = end_of_life;
+        report.outdated_builds = outdated;
         report.release = release;
         report
+    }
+
+    /// The installed local builds that their publisher has since updated.
+    pub(crate) fn outdated_builds(&self) -> Result<Vec<OutdatedBuild>> {
+        outdated_builds(Path::new(ROOT))
+    }
+
+    /// Open the publisher of this machine's own builds, creating it the first time.
+    pub(crate) fn local_store(&self) -> Result<LocalStore> {
+        LocalStore::open(self.publisher_cache(LOCAL_PUBLISHER)?)
+    }
+
+    /// Make the local publisher one of the system's publishers.
+    pub(crate) fn add_local_store(
+        &self,
+        held: &EnvironmentsLock,
+        store: &LocalStore,
+    ) -> Result<()> {
+        let publishers = Image::open_query(Path::new(ROOT))?.publishers()?;
+        match publishers.get(LOCAL_PUBLISHER) {
+            Some(publisher) => ensure!(
+                publisher.repo == fs::canonicalize(store.repo())?,
+                "publisher {LOCAL_PUBLISHER} is configured with another repository, {}",
+                publisher.repo.display()
+            ),
+            None => add_publisher(
+                &self.running(held),
+                LOCAL_PUBLISHER,
+                &store.repo(),
+                &store.trust_root(),
+            )?,
+        }
+        Ok(())
     }
 
     /// The followed tracks their publishers have ended, read offline.

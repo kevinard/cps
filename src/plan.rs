@@ -1123,9 +1123,12 @@ fn resolve_local<'a, P: PackageInfo + 'a>(
     for name in state.settings.profile_packages.keys() {
         let manifest = &state.installed[name].published.manifest;
         ensure!(
-            requested
-                .get(name.as_str())
-                .is_none_or(|spec| spec.accepts(&manifest.version)),
+            requested.get(name.as_str()).is_none_or(|spec| {
+                spec.accepts(&manifest.version)
+                    && spec
+                        .publisher
+                        .is_none_or(|publisher| publisher == manifest.publisher)
+            }),
             "{name} is protected by the installed signed profile; apply a signed profile update to change it"
         );
         ensure!(
@@ -1632,10 +1635,9 @@ impl<'a> Planner<'a> {
                 let wanted = catalogs::requested(&state, packages)?;
                 let selected = catalogs::load(self, &state, &wanted, false, None, None)?;
                 build_dependencies = catalogs::build_dependencies(&state, &selected, &wanted)?;
-                (
-                    catalogs::requested(&state, &build_dependencies)?,
-                    Some(selected.pins),
-                )
+                let requested = catalogs::requested(&state, &build_dependencies)?;
+                catalogs::check_sticky(&state, &requested)?;
+                (requested, Some(selected.pins))
             }
             Request::Install { packages } | Request::ExactInstall { packages } => {
                 (catalogs::requested(&state, packages)?, None)

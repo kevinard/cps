@@ -80,7 +80,13 @@ pub(crate) fn resolve<'a, T, P: PackageInfo + 'a>(
         }
         let spec = requested.get(name);
         let pinned = spec.and_then(|spec| spec.version.as_ref());
-        let previous = installed.get(name);
+        // Only a request that names a new publisher moves a package to it, in
+        // either version direction. The spec check below holds it to that one.
+        let switched = |previous: &&Installed| {
+            previous.published.manifest.publisher != package.publisher()
+                && spec.is_some_and(|spec| spec.publisher == Some(package.publisher()))
+        };
+        let previous = installed.get(name).filter(|previous| !switched(previous));
         if let Some(previous) = previous {
             let old = &previous.published.manifest;
             // A respelling of the installed release is a different package with

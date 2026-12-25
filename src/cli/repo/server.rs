@@ -24,6 +24,10 @@ pub(in crate::cli) enum ServerCommand {
         /// Sign this list of public mirrors for clients (default: WORKSPACE/mirrors.kdl, if present)
         #[arg(long, value_name = "FILE")]
         mirror_list: Option<PathBuf>,
+        /// Also serve this earlier catalog and its packages, such as one that
+        /// published recipes pin as their toolchain (repeatable)
+        #[arg(long = "retain-catalog", value_name = "SHA256")]
+        retained: Vec<String>,
         /// How long the targets and snapshot metadata are valid
         #[arg(long, value_name = "LIFETIME", default_value = "30d", value_parser = release::parse_lifetime)]
         targets_lifetime: std::time::Duration,
@@ -106,6 +110,7 @@ pub(super) fn run(command: ServerCommand) -> Result<()> {
             publication,
             catalog,
             mirror_list,
+            retained,
             targets_lifetime,
             objects_threshold,
             initial_version,
@@ -129,6 +134,7 @@ pub(super) fn run(command: ServerCommand) -> Result<()> {
                         trust_root: &paths.trust_root,
                         keys: &paths.key_dir,
                         mirror_list: mirror_list.as_deref(),
+                        retained: &retained,
                         lifetimes: release::Lifetimes {
                             targets: targets_lifetime,
                             snapshot: publication.snapshot_lifetime,
@@ -157,6 +163,7 @@ pub(super) fn run(command: ServerCommand) -> Result<()> {
                         trust_root: &paths.trust_root,
                         keys: &paths.key_dir,
                         mirror_list: None,
+                        retained: &[],
                         lifetimes: release::Lifetimes {
                             snapshot: publication.snapshot_lifetime,
                             timestamp: publication.timestamp_lifetime,

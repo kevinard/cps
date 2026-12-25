@@ -212,7 +212,7 @@ are internal helpers.
 > CPS invokes them instead of searching `PATH`.
 
 <details markdown="1">
-<summary>All 23 shell scenarios and extra host dependencies</summary>
+<summary>All 24 shell scenarios and extra host dependencies</summary>
 
 | Scenario | Covers | Also needs |
 | --- | --- | --- |
@@ -232,6 +232,7 @@ are internal helpers.
 | [`sources.sh`](../../tests/sources.sh) | HTTPS source fetching, cache races, offline import | Python 3 |
 | [`build.sh`](../../tests/build.sh) | Isolated builds, reproducibility, signed provenance | C compiler, `make`, Python 3 |
 | [`build-outputs.sh`](../../tests/build-outputs.sh) | Multi-package builds, collected file lists, split debug info | C compiler, binutils, Python 3 |
+| [`rebuild.sh`](../../tests/rebuild.sh) | `cps rebuild` from mirrors: matching and differing packages, retained toolchains, edited recipes | `openssl` |
 | [`recipe-orchestration.sh`](../../tests/recipe-orchestration.sh) | Build order, cycles, pin refreshes, soname rebuild plans | C compiler |
 | [`release-ci.sh`](../../tests/release-ci.sh) | Prepare, promote, widen, deploy, refresh (2-of-2 threshold) | `jq`, `rg` |
 | [`release-notes.sh`](../../tests/release-notes.sh) | Signed mirror release notes and retry handling | `jq`, `rg`, `ssh-keygen`, Python 3 |

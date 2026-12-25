@@ -159,7 +159,7 @@ cps repo sign-export --tuf-root root.json \
 Export compresses payloads with Zstandard when smaller (`blobs-SHA256.zst`) and
 includes `trust-root.json` (newest trust root version) plus active catalogs,
 shards, file indexes, manifests, attestations, and build inputs. Pass
-`--retain-catalog SHA256` (up to 32 times) if a primary release profile still
+`--retain-catalog SHA256` (up to 32 times, also on `cps repo deploy`) if a primary release profile still
 pins an older companion catalog; see [Archive and verify build evidence](rebuilds.md)
 for `--include-sources` and `--archive-catalog`.
 

@@ -156,7 +156,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Build packages",
         &[
-            "source", "recipe", "manifest", "build", "develop", "debug", "tree",
+            "source", "recipe", "manifest", "build", "rebuild", "develop", "debug", "tree",
         ],
     ),
     ("Publish packages", &["publish", "repo"]),

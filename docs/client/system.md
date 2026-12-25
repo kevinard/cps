@@ -26,6 +26,7 @@ journaled transaction model.
 - [Follow a saved plan](#follow-a-saved-plan)
   - [Prepare a trial without selecting it](#prepare-a-trial-without-selecting-it)
 - [Repair, restore defaults, and verify](#repair-restore-defaults-and-verify)
+- [Rebuild or customize a package](#rebuild-or-customize-a-package)
 - [Install a package's build dependencies](#install-a-packages-build-dependencies)
 
 ## Search, install, and upgrade
@@ -223,7 +224,8 @@ interactive `install` asks which one to pick (`--yes` and `--dry-run` follow
 publisher order, or qualify explicitly like `cps://canopa/apps/htop` or
 `apps/htop@1.0.0-0`; see
 [package selectors](queries.md#package-selectors-and-versions)). Installed
-packages stay sticky to their original publisher.
+packages stay with their publisher until an install names another one, as in
+`sudo cps install cps://extras/apps/htop`.
 
 ## Freeze packages and change settings
 
@@ -470,6 +472,51 @@ package names or `--path`). Pass `--stage` to build a separate recovery root
 without changing boot selection — CPS does this automatically whenever a repair
 or revert touches boot-sensitive files. `cps revert /etc/example.conf` restores
 that config file's packaged default and clears any pending vendor proposal.
+
+## Rebuild or customize a package
+
+`cps rebuild` builds a package again from the recipe and sources its publisher
+archived, with the same toolchain, and compares every file with the signed
+package:
+
+```sh
+sudo cps rebuild apps/htop
+```
+
+It reports `matches`, or `differs` with the first difference (exit status 3).
+Without a version, it checks the installed one. The publisher must
+[archive its build inputs](../publisher/rebuilds.md#archive-build-inputs) and
+still serve the [toolchain catalog](../publisher/rebuilds.md#keep-older-toolchains-available)
+the package was built with.
+
+To change how a package is built, edit its recipe and install the result:
+
+```sh
+sudo cps rebuild --edit --install apps/htop
+```
+
+This opens the newest published recipe and its manifests in your editor
+(`$SUDO_EDITOR`, `$VISUAL`, or `$EDITOR`). CPS then builds it with your
+publishers' current toolchains and previews the change like any other install.
+Put new patches and sources next to the recipe, in `/var/lib/cps/rebuild`; CPS
+fills in their sizes and digests.
+
+The result belongs to the publisher `local`, which only this machine trusts, so
+you can query, verify, repair, and remove it as usual. Its version adds a build
+number, as in `3.4.1-0.1`. `cps upgrade` keeps your build, and tells you when
+the original publisher has a newer version:
+
+- Run `cps rebuild --edit --install` again to apply your edits. CPS says when
+  your recipe starts from an older version; delete its directory to start again
+  from the new one.
+- Run `sudo cps install cps://canopa/apps/htop` to return to the published
+  package.
+
+CPS refuses to replace packages that your signed release profile includes, and
+packages that another one requires at an exact version.
+
+Builds run in a sandbox as the unprivileged `cps-build` account. Sources and
+toolchains stay in `/var/cache/cps/rebuild`, which you can delete.
 
 ## Install a package's build dependencies
 

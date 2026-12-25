@@ -25,6 +25,7 @@ mod mountinfo;
 mod orchestrate;
 mod plan;
 mod query;
+mod rebuild;
 mod repo;
 mod sbom;
 mod selinux;
@@ -65,7 +66,7 @@ pub(crate) use image::lock::{
     export_image_bundle, read_image_lock,
 };
 pub(crate) use image::publishers::{
-    add_publisher_from_url, add_publisher_with_build_trust, audit_publisher_builds,
+    add_publisher, add_publisher_from_url, add_publisher_with_build_trust, audit_publisher_builds,
     list_publishers, prefer_publisher, remove_publisher, set_publisher_build_trust,
     set_publisher_repositories, set_publisher_track, set_publisher_track_from_url,
 };
@@ -95,7 +96,6 @@ pub(crate) use {
     boot::last_etc_merge,
     generate::generate_manifest,
     image::create_configured_image,
-    image::publishers::add_publisher,
     model::PackageFacet,
     plan::{plan_default as plan, plan_with_recommends},
     repo::{publish, publish_bundle, publish_release_default as publish_release},

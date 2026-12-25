@@ -23,8 +23,8 @@ pub(crate) use client::{
     cached_catalog_ages, cached_object, copy_compressed_payload, fetch_payloads,
     fetch_repository_payloads, image_config_dir, list_publisher_mirrors, prune_payloads_with_locks,
     prune_system_payloads, prune_with_registered_roots, rank_publisher_mirrors,
-    refresh_url_publishers, sync_profile_for_image, sync_profile_with_payloads, sync_release,
-    sync_url_publisher, url_publisher_freshness,
+    refresh_url_publishers, sync_profile_for_image, sync_profile_with_payloads, sync_rebuild_cache,
+    sync_release, sync_url_publisher, url_publisher_freshness,
 };
 #[cfg(test)]
 pub(crate) use client::{

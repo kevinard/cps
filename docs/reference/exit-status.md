@@ -20,6 +20,7 @@ Status 3 separates a result a script acts on from a failure:
 | `cps upgrade --check` | Updates are available. Updates held back by a phased rollout, `--live-only`, or a publisher `refresh-policy` exit with 0; blocked updates are an error (status 1). |
 | `cps verify` | Verification reports an error finding. |
 | `cps publisher audit-builds` | An installed package fails the build audit. |
+| `cps rebuild` | The rebuilt package differs from the published one. |
 | `cps recipe repin --check` | A recipe has a stale pin. |
 | `cps config status` | A preserved configuration file is modified, deleted, or unreadable. |
 | `cps config diff` | The local and vendor configuration differ (or current and saved local copies differ with `--saved`). |

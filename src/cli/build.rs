@@ -1,7 +1,14 @@
-use super::{Exit, args::env_path, args::or_env, output::print_json};
+use super::{
+    Exit,
+    args::{Target, env_path, or_env},
+    change::{PlanArgs, change},
+    output::print_json,
+};
 use crate::build::sources::{SourceInput, cache_sources};
+use crate::rebuild::{Rebuild, Verdict};
+use crate::system::System;
 use crate::{
-    BuildSettings, BuildToolchain, GitSnapshotRef, SourceLayout, fetch_build_sources,
+    BuildSettings, BuildToolchain, GitSnapshotRef, Request, SourceLayout, fetch_build_sources,
     fetch_toolchain, generate_manifest_for_architecture, pinned_publisher,
     prepare_git_snapshot_ref, read_worker_config, suggest_dependencies,
 };
@@ -14,6 +21,15 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+
+const REBUILD_EXAMPLES: &str = "\
+Examples:
+  cps rebuild apps/htop                    Check that the installed package matches its recipe
+  cps rebuild -o rebuilt apps/htop         Also keep the build, to inspect a difference
+  cps rebuild --edit --install apps/htop   Edit the recipe, then build and install the result
+
+The edited recipe stays in /var/lib/cps/rebuild, or ~/.local/share/cps/rebuild without root.
+Sources and toolchains are cached in /var/cache/cps/rebuild, or ~/.cache/cps/rebuild.";
 
 #[derive(Subcommand)]
 pub(super) enum BuildCommand {
@@ -47,6 +63,26 @@ pub(super) enum BuildCommand {
         key: Option<PathBuf>,
         /// Build recipe to run
         recipe: PathBuf,
+    },
+    /// Rebuild a published package to check it, or build and install an edited version
+    #[command(after_help = REBUILD_EXAMPLES)]
+    Rebuild {
+        #[command(flatten)]
+        target: Target,
+        /// Edit the package's recipe, then build it with current toolchains
+        #[arg(long)]
+        edit: bool,
+        /// Publish the edited build on this machine and install it
+        #[arg(long, requires = "edit", conflicts_with = "root")]
+        install: bool,
+        /// Confirm the displayed transaction without prompting
+        #[arg(short = 'y', long, requires = "install")]
+        yes: bool,
+        /// Copy the build bundle to this new directory
+        #[arg(short, long, value_name = "DIR")]
+        output: Option<PathBuf>,
+        /// Package to rebuild, optionally with a publisher and version
+        package: String,
     },
     /// Restore debug information for static archives and relocatable objects
     Debug {
@@ -97,6 +133,14 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
                 println!("Built {id} at {}", output.display());
             }
         }
+        BuildCommand::Rebuild {
+            target,
+            edit,
+            install,
+            yes,
+            output,
+            package,
+        } => return run_rebuild(target, edit, install, yes, output.as_deref(), &package),
         BuildCommand::Debug { command } => match command {
             DebugCommand::Restore {
                 input,
@@ -130,6 +174,55 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
             return Ok(Exit::Child(code as u8));
         }
     }
+    Ok(Exit::Ok)
+}
+
+fn run_rebuild(
+    target: Target,
+    edit: bool,
+    install: bool,
+    yes: bool,
+    output: Option<&Path>,
+    package: &str,
+) -> Result<Exit> {
+    ensure!(
+        target.root.is_some() || rustix::process::geteuid().is_root(),
+        "run cps rebuild as root; it builds as the unprivileged cps-build account"
+    );
+    let root = target.root.clone().unwrap_or_else(|| "/".into());
+    // Check what is installed, but start edits from the newest version.
+    let rebuild = Rebuild::new(&root, package, !edit)?;
+    if !edit {
+        return Ok(match rebuild.verify(output)? {
+            Verdict::Match { payloads } => {
+                println!(
+                    "{} matches: {payloads} files rebuilt identically",
+                    rebuild.id()
+                );
+                Exit::Ok
+            }
+            Verdict::Differs(error) => {
+                println!("{} differs: {error:#}", rebuild.id());
+                Exit::Found
+            }
+        });
+    }
+    rebuild.edit()?;
+    if !install {
+        for id in rebuild.build_edited(None, output)? {
+            println!("Built {id}");
+        }
+        return Ok(Exit::Ok);
+    }
+    let system = System::load(&target.config)?;
+    let store = system.local_store()?;
+    let built = rebuild.build_edited(Some(&store), output)?;
+    let packages = rebuild.to_install(built)?;
+    system.add_local_store(&system.lock()?, &store)?;
+    change(
+        PlanArgs::new(target, yes).into(),
+        Request::Install { packages },
+    )?;
     Ok(Exit::Ok)
 }
 
