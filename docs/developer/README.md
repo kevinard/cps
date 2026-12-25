@@ -184,7 +184,7 @@ manager:
 > because trigger scenarios mount overlays inside the image.
 
 Scenarios default to `target/debug/cps` and `target/debug/examples/tuf-fixture`,
-overridable via `CPS_BIN` (mirror, release, trigger, mediator, systemd, and VM
+overridable via `CPS_BIN` (mirror, trigger, mediator, systemd, and VM
 scripts), `CPS_TEST_BINARY` (the remaining scenarios and fixture builders), and
 `CPS_TUF_FIXTURE` (`sharded-mirror.sh`). Run one script with
 `bash tests/NAME.sh`, or run the full CI shell suite:
@@ -195,8 +195,8 @@ export CPS_BIN="$PWD/target/debug/cps" CPS_TEST_BINARY="$PWD/target/debug/cps"
 export CPS_TUF_FIXTURE="$PWD/target/debug/examples/tuf-fixture"
 for test in package-identity manifest-dependencies elf-transactions elf-profile systemd-actions \
     hwdb-trigger triggers mediators package-freezes git-snapshots sources build build-outputs \
-    release-ci release-notes sharded-mirror deploy-mirror repository-infrastructure boot-image \
-    recipe-orchestration exit-status json-output; do
+    sharded-mirror deploy-mirror repository-infrastructure boot-image \
+    recipe-orchestration rebuild exit-status json-output; do
   bash "tests/$test.sh"
 done
 bash tests/transaction-progress.sh
@@ -212,7 +212,7 @@ are internal helpers.
 > CPS invokes them instead of searching `PATH`.
 
 <details markdown="1">
-<summary>All 24 shell scenarios and extra host dependencies</summary>
+<summary>All 22 shell scenarios and extra host dependencies</summary>
 
 | Scenario | Covers | Also needs |
 | --- | --- | --- |
@@ -234,9 +234,7 @@ are internal helpers.
 | [`build-outputs.sh`](../../tests/build-outputs.sh) | Multi-package builds, collected file lists, split debug info | C compiler, binutils, Python 3 |
 | [`rebuild.sh`](../../tests/rebuild.sh) | `cps rebuild` from mirrors: matching and differing packages, retained toolchains, edited recipes | `openssl` |
 | [`recipe-orchestration.sh`](../../tests/recipe-orchestration.sh) | Build order, cycles, pin refreshes, soname rebuild plans | C compiler |
-| [`release-ci.sh`](../../tests/release-ci.sh) | Prepare, promote, widen, deploy, refresh (2-of-2 threshold) | `jq`, `rg` |
-| [`release-notes.sh`](../../tests/release-notes.sh) | Signed mirror release notes and retry handling | `jq`, `rg`, `ssh-keygen`, Python 3 |
-| [`sharded-mirror.sh`](../../tests/sharded-mirror.sh) | Sharded deployment adapter, publication checks, sync | `jq`, `tuf-fixture` |
+| [`sharded-mirror.sh`](../../tests/sharded-mirror.sh) | Sharded deployment, publication checks, sync | `jq`, `tuf-fixture` |
 | [`deploy-mirror.sh`](../../tests/deploy-mirror.sh) | Deploy, refresh, external signers, TUF and key rotation | `tuftool`, `jq`, `rg` |
 | [`repository-infrastructure.sh`](../../tests/repository-infrastructure.sh) | `repo init`, replicas, failover, mirror lists, NGINX configs | `jq` |
 | [`boot-image.sh`](../../tests/boot-image.sh) | Offline Btrfs disk images, reproducibility, cleanup | `btrfs-progs`, `dosfstools`, `mtools`, `sfdisk`, `setfattr` |

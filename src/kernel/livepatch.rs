@@ -19,7 +19,7 @@ use crate::{
     model::{Action, Node, validate_name as validate_package_name},
 };
 
-use super::{livepatch_build, pinned_file, pinned_reader};
+use super::{pinned_file, pinned_reader};
 
 mod candidates;
 
@@ -30,8 +30,6 @@ const LIVEPATCH: &str = "/sys/kernel/livepatch";
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Build and sign a module and prepare it for signed CPS publication
-    Build(livepatch_build::Build),
     /// Apply the matching module from an installed CPS package
     ApplyPackage {
         /// Installed package name
@@ -80,7 +78,6 @@ pub(crate) enum Command {
 impl Command {
     pub(crate) fn run(self) -> Result<()> {
         match self {
-            Self::Build(args) => args.run(),
             Self::Status { json } => status(&running_release()?, json),
             Self::Candidates { json } => candidates::run(json),
             Self::Apply {

@@ -72,7 +72,8 @@ fleet, pin them on the `profile` block:
 To test a candidate before advancing `repo/current`, stage it with
 `cps publish release --prepare`, run upgrade and boot checks against the staged
 digest, and promote with `--expect-catalog SHA256`. See
-[Rehearse and promote releases](release-process.md).
+[Releases](https://github.com/kevinard/canopa-tools/blob/main/docs/releases.md) in canopa-tools for scripts that do this from
+separate hosts.
 
 ## Checking shared libraries
 
@@ -181,8 +182,8 @@ in `publish-policy.kdl` and publish with `refresh-profiles=#true`, or run
 [release identity](../client/profiles.md#compare-a-release-with-an-approved-composition)
 for every widened publication. Keep `upgrade-from-sha256` for
 any earlier composition still deployed in the fleet. See
-[Widen a phased rollout](release-process.md#widen-a-phased-rollout) to automate
-stepped widening.
+[Widen a phased rollout](https://github.com/kevinard/canopa-tools/blob/main/docs/releases.md#widen-a-phased-rollout) in canopa-tools
+to automate stepped widening.
 
 To **override a rollout gate** on a specific host early, pass `--force-rollout`
 to `cps upgrade` (all signature, dependency, and image checks remain active):

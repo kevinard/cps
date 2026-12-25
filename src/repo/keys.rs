@@ -110,6 +110,7 @@ impl PublicKey {
     }
 
     /// SubjectPublicKeyInfo DER encoding for this public key.
+    #[cfg(test)]
     pub(crate) fn spki_der(&self) -> Vec<u8> {
         let prefix = match self {
             Self::Ed25519(_) => ED25519_SPKI_PREFIX,

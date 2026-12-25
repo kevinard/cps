@@ -12,7 +12,7 @@ Once you maintain more than a handful of [build recipes](builds.md), packages de
 | `cps recipe show` | What version is each recipe at, and which packages and sources does it have? |
 | `cps recipe compare-versions` | Which of two versions do upgrades prefer? |
 
-> **Note:** These commands only plan and edit recipe files; none of them runs builds or publishes packages. Feed their output into `cps build`, `cps publish bundle`, or your CI pipeline.
+> **Note:** These commands only plan and edit recipe files; none of them runs builds or publishes packages. Feed their output into `cps build`, `cps publish bundle`, or your CI pipeline, or use [canopa-tools](https://github.com/kevinard/canopa-tools), which builds, publishes, and branches whole recipe repositories with them.
 
 ## On this page
 

@@ -19,4 +19,4 @@ reproducible builds, signed release profiles, and replicated HTTPS mirrors.
 - [Export and serve a mirror](mirrors.md) — Deploy an HTTPS origin, run full replicas and NGINX LAN caches, use external signers, and rotate TUF roots.
 - [Serve debug symbols over debuginfod](debuginfod.md) — Export a static debuginfod tree so debuggers fetch symbols by build ID.
 - [Keep release tracks](tracks.md) — Branch a supported release from a published catalog without rebuilding, keep its fixes separate, and end it with a named successor.
-- [Rehearse and promote releases](release-process.md) — Isolate CI, rehearsal runners, and signing hosts, and advance phased rollouts safely.
+- [canopa-tools](https://github.com/kevinard/canopa-tools) — Build whole recipe repositories, publish them from CI, and rehearse and promote releases from separate hosts.

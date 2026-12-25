@@ -12,7 +12,6 @@ mod repo;
 #[cfg(test)]
 mod tests;
 mod transaction;
-mod tree;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -68,18 +67,13 @@ enum Command {
         #[command(subcommand)]
         command: boot::BootCommand,
     },
-    /// Build, apply, and inspect kernel livepatches
+    /// Apply and inspect kernel livepatches
     Kernel {
         #[command(subcommand)]
         command: crate::kernel::KernelCommand,
     },
     #[command(flatten)]
     Build(build::BuildCommand),
-    /// Check, bump, build, and branch a recipe repository configured by repo.kdl
-    Tree {
-        #[command(subcommand)]
-        command: tree::TreeCommand,
-    },
     /// Publish manifests, build bundles, or releases to a local repository
     Publish {
         #[command(subcommand)]
@@ -98,7 +92,6 @@ fn run(command: Command) -> Result<Exit> {
         Command::Transaction(command) => transaction::run(command),
         Command::Query(command) => query::run(command),
         Command::Build(command) => build::run(command),
-        Command::Tree { command } => tree::run(command),
         Command::Facet { command } => config::run_facet(command),
         Command::Mediator { command } => config::run_mediator(command),
         Command::Config { command } => config::run_config(command),
@@ -156,7 +149,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Build packages",
         &[
-            "source", "recipe", "manifest", "build", "rebuild", "develop", "debug", "tree",
+            "source", "recipe", "manifest", "build", "rebuild", "develop", "debug",
         ],
     ),
     ("Publish packages", &["publish", "repo"]),
@@ -269,11 +262,6 @@ impl Command {
                 }
                 | Self::Boot {
                     command: boot::BootCommand::List { .. }
-                }
-                | Self::Tree {
-                    command: tree::TreeCommand::Check { .. }
-                        | tree::TreeCommand::Lint { .. }
-                        | tree::TreeCommand::CheckUpdates { .. }
                 }
         )
     }

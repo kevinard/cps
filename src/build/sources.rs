@@ -390,4 +390,77 @@ mod tests {
         assert_eq!(retry_delay(1, Some(Duration::from_secs(61))), None);
         assert_eq!(retry_delay(4, Some(Duration::ZERO)), None);
     }
+
+    #[test]
+    fn concurrent_cache_sources_handles_shared_objects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staging = dir.path().join("staging");
+        let cache = dir.path().join("sources");
+        fs::create_dir_all(&staging)?;
+
+        let payload = b"shared source archive content for concurrent cache test\n";
+        let src_path = staging.join("shared.tar");
+        fs::write(&src_path, payload)?;
+        let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let zero = "0".repeat(64);
+        let src_sha = digest(payload);
+
+        let recipe_dir = dir.path().join("recipe");
+        fs::create_dir_all(&recipe_dir)?;
+        let manifest_path = recipe_dir.join("package.kdl");
+        fs::write(
+            &manifest_path,
+            "schema-version 1 kind=\"package-manifest\"\n\
+             package \"apps/shared\" publisher=\"demo\" version=\"1.0.0-1\" summary=\"test\" license=\"MIT\" homepage=\"https://example.org\" {\n\
+                 file \"usr/bin/shared\"\n\
+             }\n",
+        )?;
+        let manifest_sha = digest(&fs::read(&manifest_path)?);
+        let recipe_path = recipe_dir.join("build.kdl");
+        fs::write(
+            &recipe_path,
+            format!(
+                "schema-version 1 kind=\"build-recipe\"\n\
+                 build architecture=\"x86_64\" epoch=1 {{\n\
+                     version \"1.0.0-1\" upstream-version=\"1.0.0\"\n\
+                     toolchain solver=\"sat-v2\" {{\n\
+                         publisher \"demo\" catalog-sha256=\"{zero}\" key-sha256=\"{zero}\"\n\
+                         package \"build/base\"\n\
+                     }}\n\
+                     manifest \"package.kdl\" sha256=\"{manifest_sha}\"\n\
+                     source \"shared.tar\" size={} sha256=\"{src_sha}\"\n\
+                     script \"\"\"\n\
+                     true\n\
+                     \"\"\"\n\
+                 }}\n",
+                payload.len()
+            ),
+        )?;
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let recipe = &recipe_path;
+                let cache = &cache;
+                let staging = &staging;
+                handles.push(scope.spawn(move || {
+                    cache_sources(
+                        recipe,
+                        cache,
+                        SourceInput::Fetch {
+                            local: Some(staging),
+                        },
+                    )
+                }));
+            }
+            for handle in handles {
+                assert_eq!(handle.join().unwrap()?, 1);
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        let cached = cache.join("sha256").join(&src_sha);
+        assert_eq!(fs::read(&cached)?, payload);
+        Ok(())
+    }
 }

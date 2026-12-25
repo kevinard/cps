@@ -89,7 +89,7 @@ transport.
 - [Debug symbols over debuginfod](publisher/debuginfod.md) — Export a static debuginfod tree so debuggers fetch symbols by build ID from your HTTPS host.
 - [Multi-publisher priority and mirror ranking](client/publishers.md) — Order multiple publishers, rank mirrors by latency, sync index-only caches, and handle mirror outages gracefully.
 - [Release tracks](publisher/tracks.md) — Keep supported releases beside a rolling track under one publisher, branched without rebuilds and switched with an explicit step.
-- [Release validation and rehearsal](publisher/release-process.md) — Validate full-image compositions, upgrade paths, and ELF linkage before promoting a release.
+- [Release validation](publisher/profiles.md#checking-release-composition) — Validate full-image compositions, upgrade paths, and ELF linkage before promoting a release.
 
 ## Scripting, reference, and testing
 

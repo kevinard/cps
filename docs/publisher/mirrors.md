@@ -26,7 +26,6 @@ authentication and freshness so clients catch frozen or replayed mirrors. See
   - [External signer protocol](#external-signer-protocol)
 - [Rotating publisher keys on a mirror](#rotating-publisher-keys-on-a-mirror)
 - [Rotating a mirror's TUF root](#rotating-a-mirrors-tuf-root)
-- [Publishing and verifying signed mirror release notes](#publishing-and-verifying-signed-mirror-release-notes)
 
 ## Quick setup
 
@@ -232,8 +231,8 @@ only if that exact catalog is active. `deploy` writes `publisher.json` (with
 the original TUF root and publisher trust root) and swaps
 `metadata/timestamp.json` last.
 
-Run `cps repo refresh` daily (via `cps-repo-refresh@NAME.timer` or
-`bash ci/release.sh refresh-mirror` in CI) so timestamps stay fresh; see
+Run `cps repo refresh` daily, for example with `cps-repo-refresh@NAME.timer`, so
+timestamps stay fresh; see
 [Refresh policy for mirror publishers](../client/publishers.md#refresh-policy-for-mirror-publishers).
 
 > **Warning:** Both `deploy` and `refresh` record reserved versions and
@@ -365,36 +364,6 @@ the mirror:
 `deploy` verifies the full chain from `--tuf-root`, keeps every versioned root
 file, and swaps the new root right before the new timestamp. Later deploys and
 refreshes pick up the newest published root automatically.
-
-## Publishing and verifying signed mirror release notes
-
-After deploying a mirror, publish a signed GitHub Release carrying the mirror
-URL, catalog digest, and trust-anchor fingerprints (rerun with the same digest
-to retry safely):
-
-```sh
-bash ci/publish-release-notes.sh PUBLISHER [DEPLOYED_CATALOG_SHA256]
-```
-
-Requires `gh`, `ssh-keygen`, `python3`, `jq`, and environment variables
-`CPS_MIRROR_URL`, `CPS_MIRROR_DIR`, `CPS_RELEASE_REPO`, `CPS_MIRROR_TUF_ROOT`,
-`CPS_MIRROR_TRUST_ROOT`, `GH_REPO`, `GITHUB_SHA`, GitHub release credentials,
-and `CPS_RELEASE_NOTES_SIGNING_KEY` (an Ed25519 OpenSSH private key kept
-outside the web root). The script reads the deployed catalog digest from
-`$CPS_RELEASE_REPO/.ci-deployed-catalog` (refusing if an explicit
-`DEPLOYED_CATALOG_SHA256` differs), verifies `publisher.json`
-(`"schema_version": 1`, `"kind": "publisher-bootstrap"`), and tags
-`cps-mirror-<CATALOG_SHA256>` with `release-notes.md` and
-`release-notes.md.sig`. Test locally with `bash tests/release-notes.sh`.
-
-To verify independently with a trusted `cps-release-notes.pub`:
-
-```sh
-printf 'cps-release namespaces="cps-release-notes" %s\n' \
-    "$(cat cps-release-notes.pub)" > cps-release-allowed-signers
-ssh-keygen -Y verify -f cps-release-allowed-signers -I cps-release \
-    -n cps-release-notes -s release-notes.md.sig < release-notes.md
-```
 
 Once your trust anchors are distributed, clients can
 [configure and sync a mirror](../client/mirrors.md).
