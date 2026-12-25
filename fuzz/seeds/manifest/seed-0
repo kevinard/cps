@@ -19,7 +19,7 @@ package "demo/editor" publisher="canopa" version="2.1.0-3" upstream-version="2.1
     file "etc/editor.conf" mode="0640" preserve=#true original-name="demo/editor:etc/editor.conf" group="editor"
     symlink "usr/share/editor/state" target="/run/editor" owner="editor" group="editor"
     file "usr/share/man/man1/editor.1" mode="0644" facet="doc.man"
-    file "usr/lib/editor/x86.so" mode="0755" architecture="x86_64" variant.debug="false"
+    file "usr/lib/editor/x86.so" mode="0755" architecture="x86_64"
     symlink "usr/bin/ed2" target="editor-2"
     hardlink "usr/bin/editor-alias" target="usr/bin/editor-2"
     sysusers "editor.conf"

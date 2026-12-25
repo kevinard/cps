@@ -148,8 +148,6 @@ struct Layout {
 pub(crate) struct ReleaseProfile {
     pub architecture: String,
     pub facets: BTreeMap<String, bool>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub variants: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub facet_overrides: BTreeSet<String>,
     pub companions: Vec<CatalogPin>,
@@ -414,10 +412,8 @@ impl ReleaseProfile {
         companions: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
         ensure!(
-            self.architecture == selection.arch
-                && &self.facets == selection.facets
-                && &self.variants == selection.variants,
-            "image architecture, facets or variants differ from signed release profile {name}"
+            self.architecture == selection.arch && &self.facets == selection.facets,
+            "image architecture or facets differ from signed release profile {name}"
         );
         ensure!(
             self.companions
@@ -1430,7 +1426,6 @@ impl Catalog {
                 ensure!(
                     profile.architecture == next.architecture
                         && profile.facets == next.facets
-                        && profile.variants == next.variants
                         && profile
                             .companions
                             .iter()

@@ -454,16 +454,6 @@ pub(crate) fn facet_values(
         .collect())
 }
 
-/// List the image's variant values, including the built-in architecture variant.
-pub(crate) fn list_variants(root: &Path) -> Result<BTreeMap<String, String>> {
-    let image = Image::open_query(root)?;
-    image.require_clean()?;
-    let settings = image.settings()?;
-    let mut variants = settings.variants;
-    variants.insert(crate::model::ARCH_VARIANT.to_owned(), settings.arch);
-    Ok(variants)
-}
-
 #[derive(Debug, Serialize)]
 pub(crate) struct MediatorRow {
     pub group: String,

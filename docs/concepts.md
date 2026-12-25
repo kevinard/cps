@@ -12,7 +12,7 @@ encounters; the second covers packaging, builds, and repository trust.
 - [Images and transactions](#images-and-transactions)
 - [Boot environments](#boot-environments)
 - [Selecting content](#selecting-content)
-  - [Facets, separate packages, and variants](#facets-separate-packages-and-variants)
+  - [Facets and separate packages](#facets-and-separate-packages)
 - [Packages and dependencies](#packages-and-dependencies)
 - [Roles](#roles)
 - [Publishers, catalogs, and trust](#publishers-catalogs-and-trust)
@@ -71,10 +71,9 @@ CPS lets you tailor an image without forking packages:
   and stages new vendor defaults for review with `cps config diff`.
 - **Mediators** pick which installed package provides a shared symlink, such as
   `/usr/bin/editor`.
-- **Facets** and **variants** filter optional or alternative files inside
-  installed packages.
+- **Facets** filter optional files inside installed packages.
 
-### Facets, separate packages, and variants
+### Facets and separate packages
 
 Each content-selection problem has one mechanism:
 
@@ -84,14 +83,14 @@ Each content-selection problem has one mechanism:
   (`isa.i686`). By default, `debug.*` and `isa.*` are off and all others are on.
 - A **separate package** is used whenever content needs independent installation
   or its own dependencies, even if one build recipe compiles both.
-- A **variant** is a mutually exclusive image property (such as `architecture`
-  or `container`) letting a package ship alternative files at the same path.
+  The same goes for software built with another configuration, such as a second
+  kernel.
 
-Facets and variants only filter files inside already-selected packages; they
-never change which packages are installed.
+Facets only filter files inside already-selected packages; they never change
+which packages are installed.
 
-See [Configure an image](client/configuration.md#facets-and-variants-on-an-existing-image)
-and [Facets and variants in manifests](maintainer/manifests.md#facets-and-variants).
+See [Configure an image](client/configuration.md#facets-on-an-existing-image)
+and [Facets in manifests](maintainer/manifests.md#facets).
 
 ## Packages and dependencies
 
@@ -160,12 +159,12 @@ See [Publish and retire packages](publisher/publishing.md),
 ## Release profiles and locks
 
 A **release profile** is a named, pre-tested image composition signed by a
-primary publisher for a fixed architecture, facet set, and variant set.
+primary publisher for a fixed architecture and facet set.
 Profile-following hosts keep that base intact while allowing compatible local
 packages, and publishers can roll updates out gradually via **phased rollouts**.
 
 An **image lock** captures one image's exact composition (packages, catalog
-pins, facets, variants, mediators, and local requests) for reproduction
+pins, facets, mediators, and local requests) for reproduction
 elsewhere; an **image bundle** pairs that lock with verified objects for
 air-gapped installs.
 

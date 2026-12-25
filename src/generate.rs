@@ -101,7 +101,7 @@ pub(crate) fn generate_manifest_for_architecture(
                 owner: owner.to_owned(),
                 group: group.to_owned(),
                 facet: None,
-                variants: BTreeMap::new(),
+                architecture: None,
             },
             FileType::RegularFile => {
                 if info.st_nlink > 1 {
@@ -125,7 +125,7 @@ pub(crate) fn generate_manifest_for_architecture(
                                 path: path.to_owned(),
                                 target: group.target.clone(),
                                 facet: None,
-                                variants: BTreeMap::new(),
+                                architecture: None,
                             });
                             return Ok(true);
                         }
@@ -140,7 +140,7 @@ pub(crate) fn generate_manifest_for_architecture(
                     group: group.to_owned(),
                     preserve: false,
                     facet: None,
-                    variants: BTreeMap::new(),
+                    architecture: None,
                     sha256: None,
                     size: None,
                     capabilities,
@@ -160,7 +160,7 @@ pub(crate) fn generate_manifest_for_architecture(
                     owner: owner.to_owned(),
                     group: group.to_owned(),
                     facet: None,
-                    variants: BTreeMap::new(),
+                    architecture: None,
                 }
             }
             _ => bail!("unsupported filesystem object at {path:?}"),

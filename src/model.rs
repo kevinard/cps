@@ -22,9 +22,8 @@ pub(crate) use recorded::Recorded;
 #[cfg(test)]
 pub(crate) use selection::PackageFacet;
 pub(crate) use selection::{
-    ARCH_VARIANT, DEFAULT_FACETS, Resolved, Selection, facet_pattern_covers,
-    package_pattern_matches, validate_facet, validate_facet_pattern, validate_package_pattern,
-    validate_policy, validate_variant,
+    DEFAULT_FACETS, Resolved, Selection, facet_pattern_covers, package_pattern_matches,
+    validate_facet, validate_facet_pattern, validate_package_pattern, validate_policy,
 };
 pub(crate) use selection::{FacetSource, ImagePolicy, PackageFacets};
 pub(crate) use track::Track;
@@ -396,8 +395,13 @@ pub(crate) enum Action {
         preserve: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         facet: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variants: BTreeMap<String, String>,
+        #[serde(
+            default,
+            rename = "variants",
+            with = "selection::architecture_record",
+            skip_serializing_if = "Option::is_none"
+        )]
+        architecture: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -414,8 +418,13 @@ pub(crate) enum Action {
         group: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         facet: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variants: BTreeMap<String, String>,
+        #[serde(
+            default,
+            rename = "variants",
+            with = "selection::architecture_record",
+            skip_serializing_if = "Option::is_none"
+        )]
+        architecture: Option<String>,
     },
     Symlink {
         path: String,
@@ -424,46 +433,47 @@ pub(crate) enum Action {
         group: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         facet: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variants: BTreeMap<String, String>,
+        #[serde(
+            default,
+            rename = "variants",
+            with = "selection::architecture_record",
+            skip_serializing_if = "Option::is_none"
+        )]
+        architecture: Option<String>,
     },
     Hardlink {
         path: String,
         target: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         facet: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variants: BTreeMap<String, String>,
+        #[serde(
+            default,
+            rename = "variants",
+            with = "selection::architecture_record",
+            skip_serializing_if = "Option::is_none"
+        )]
+        architecture: Option<String>,
     },
 }
 
-/// The facet and variants that select an action.
+/// The facet and architecture that select an action.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Selectors<'a> {
     pub facet: Option<&'a str>,
-    pub variants: &'a BTreeMap<String, String>,
+    pub arch: Option<&'a str>,
 }
 
-impl<'a> Selectors<'a> {
-    pub(crate) fn arch(&self) -> Option<&'a str> {
-        self.variants.get(ARCH_VARIANT).map(String::as_str)
-    }
-
-    /// Whether no image can select both actions, because they require different values
-    /// of one variant.
+impl Selectors<'_> {
+    /// Whether no image can select both actions, because they target different
+    /// architectures.
     fn excludes(&self, other: &Selectors<'_>) -> bool {
-        self.variants
-            .iter()
-            .any(|(name, value)| other.variants.get(name).is_some_and(|other| other != value))
+        self.arch.is_some() && other.arch.is_some() && self.arch != other.arch
     }
 
     /// Whether every image that selects `self` also selects `other`.
     fn implies(&self, other: &Selectors<'_>) -> bool {
         other.facet.is_none_or(|facet| self.facet == Some(facet))
-            && other
-                .variants
-                .iter()
-                .all(|(name, value)| self.variants.get(name) == Some(value))
+            && other.arch.is_none_or(|arch| self.arch == Some(arch))
     }
 }
 
@@ -600,19 +610,27 @@ impl Action {
     pub(crate) fn selectors(&self) -> Selectors<'_> {
         match self {
             Self::File {
-                facet, variants, ..
+                facet,
+                architecture,
+                ..
             }
             | Self::Dir {
-                facet, variants, ..
+                facet,
+                architecture,
+                ..
             }
             | Self::Symlink {
-                facet, variants, ..
+                facet,
+                architecture,
+                ..
             }
             | Self::Hardlink {
-                facet, variants, ..
+                facet,
+                architecture,
+                ..
             } => Selectors {
                 facet: facet.as_deref(),
-                variants,
+                arch: architecture.as_deref(),
             },
         }
     }
@@ -683,8 +701,8 @@ impl Action {
         if let Some(facet) = selectors.facet {
             selection::validate_facet(facet)?;
         }
-        for (name, value) in selectors.variants {
-            validate_variant(name, value)?;
+        if let Some(arch) = selectors.arch {
+            validate_publisher(arch).context("invalid architecture")?;
         }
         let (owner, group) = match self {
             Self::File {
@@ -973,7 +991,7 @@ impl Manifest {
                 .validate(published)
                 .with_context(|| format!("action {}", action.path()))?;
             if let (Some(architecture), Some(target)) =
-                (&self.architecture, action.selectors().arch())
+                (&self.architecture, action.selectors().arch)
             {
                 ensure!(
                     architecture == target,
@@ -982,12 +1000,12 @@ impl Manifest {
                 );
             }
             let alternatives = actions.entry(action.path()).or_default();
-            // One path may carry alternatives only for different values of one variant,
-            // so that no image can select two of them.
+            // One path may carry alternatives only for different architectures, so
+            // that no image can select two of them.
             for other in alternatives.iter() {
                 ensure!(
                     action.selectors().excludes(&other.selectors()),
-                    "duplicate action for {}: actions at one path must select different values of a variant",
+                    "duplicate action for {}: actions at one path must target different architectures",
                     action.path()
                 );
             }

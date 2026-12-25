@@ -16,7 +16,7 @@ nothing matches.
 | `why` | The package's local request, signed profile role, dependents, recommenders, and the dependency path that keeps it installed |
 | `verify` | An array of findings, each with `code`, `is_error`, and `message`, and optional `path` and `packages`. See [Verification findings](#verification-findings) |
 | `history`, `status` | `history` prints transaction objects (or one object for `PLAN_SHA256`) with `operation` and `details`. `status` prints revision, pending transaction, `config_updates` (the paths with a vendor copy to review), and on profile images the applied [`release`](#release-identity) (plus `running`, `next_boot`, `next_boot_auto_staged`, `trial`, optional `prefetched_upgrade` with `base_revision`, `packages`, `summary`, `reboot_required`, and optional `reboot_reason`, `publishers`, `publisher_error`, and `end_of_life` on a live host; `end_of_life` has the shape of the `upgrade --check` field); `status --plan PLAN` prints `TransactionProgress` |
-| `facet list`, `variant list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), image variant map, or mediator group selections and providers |
+| `facet list`, `mediator list` | Active facet rules (or per-facet/per-package resolutions), or mediator group selections and providers |
 | `config list` | `pending` vendor copies and `saved` local versions |
 | `config status` | An array of preserved configuration paths: `path`, `state`, `packages`, `update_pending`, and `error` when `state` is `unreadable`. See [Configuration status](#configuration-status) |
 | `trigger list` | An array of active triggers: `trigger` (`PACKAGE:NAME`), `watch`, and `outputs` |
@@ -59,7 +59,7 @@ describe a signed release profile with the same object (see
 ```
 
 `identity` changes with the publisher, track, profile name, architecture,
-facets, variants, roots, any package's manifest digest, a companion pin, or
+facets, roots, any package's manifest digest, a companion pin, or
 the shared-library gate, and stays the same when only the rollout or
 advisories change. `packages` maps each package of the composition to its
 signed manifest SHA-256, and `companions` each companion publisher to the

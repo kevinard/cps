@@ -804,7 +804,6 @@ mod tests {
         let empty = ReleaseProfile {
             architecture: "x86_64".to_owned(),
             facets: BTreeMap::new(),
-            variants: BTreeMap::new(),
             facet_overrides: Default::default(),
             companions: Vec::new(),
             roots: BTreeMap::new(),
@@ -832,7 +831,6 @@ mod tests {
         let profile = ReleaseProfile {
             architecture: "x86_64".to_owned(),
             facets: BTreeMap::new(),
-            variants: BTreeMap::new(),
             facet_overrides: Default::default(),
             companions: Vec::new(),
             roots: BTreeMap::from([
@@ -966,7 +964,6 @@ mod tests {
             architecture: "x86_64".to_owned(),
             roots,
             facets: BTreeMap::new(),
-            variants: BTreeMap::new(),
             facet_overrides: BTreeSet::new(),
             composition: BTreeMap::new(),
             companions: Vec::new(),

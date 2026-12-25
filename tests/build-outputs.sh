@@ -175,6 +175,10 @@ grep -E 'file "?usr/share/locale/pt_BR/LC_MESSAGES/hello.mo"? .* facet="?locale.
 grep -E "file \"?$debug_path\"? mode=\"0644\".* facet=\"?debug.symbols\"?" "$app"
 grep -E 'file "?usr/share/app/data.txt"?' first/manifests/demo/app-data.kdl
 absent usr/share/app "$app"
+
+# Only the package with compiled code is tied to the recipe's architecture.
+grep -E "^package .* architecture=\"?$arch\"?" "$app"
+absent architecture= first/manifests/demo/app-data.kdl
 test ! -e first/proto/usr/share/doc
 test ! -e first/proto/usr/bin/hi
 

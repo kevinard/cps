@@ -27,7 +27,7 @@ package "service/example" publisher="canopa" version="1.0.0-0" {
 }
 ```
 
-Each action references an immutable `file` action (not `preserve=#true`) in the same package and automatically inherits its architecture, facet, and variant selection:
+Each action references an immutable `file` action (not `preserve=#true`) in the same package and automatically inherits its architecture and facet:
 
 | Node | Looks in | Expected filename |
 | --- | --- | --- |

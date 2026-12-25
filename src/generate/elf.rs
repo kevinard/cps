@@ -5,7 +5,7 @@
 //! for each GNU version node the object defines. A package whose ELF objects
 //! name a `DT_NEEDED` library that the package does not supply itself requires
 //! the matching capabilities. Only content that every image installs takes
-//! part: facets and variants never gate dependencies.
+//! part: facets and architectures never gate dependencies.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    model::{ARCH_VARIANT, Action, Dependency, DependencyTarget, FileDigest, Manifest},
+    model::{Action, Dependency, DependencyTarget, FileDigest, Manifest},
     repo::profiles::{
         elf::{self, Elf, library_capability, needed_capabilities, version_capability},
         runtime::{PathKind, expand_absolute, walk_path},
@@ -86,9 +86,7 @@ impl Declarations {
 pub(crate) fn unconditional(manifest: &Manifest, action: &Action) -> bool {
     let selectors = action.selectors();
     selectors.facet.is_none()
-        && selectors.variants.iter().all(|(name, value)| {
-            name == ARCH_VARIANT && manifest.architecture.as_deref() == Some(value)
-        })
+        && (selectors.arch.is_none() || selectors.arch == manifest.architecture.as_deref())
 }
 
 /// The manifest that publication signs: the authored manifest with payload
@@ -322,7 +320,7 @@ mod tests {
     file "usr/bin/demo" mode="0755" architecture="x86_64"
     hardlink "usr/bin/demo-alias" target="usr/bin/demo" architecture="x86_64"
     file "usr/bin/optional" mode="0755" facet="extra"
-    file "usr/lib/libgpu.so.3" mode="0755" variant.gpu="true"
+    file "usr/lib/libgpu.so.3" mode="0755" facet="gpu"
 "#,
         );
         let mut library = object(Some("libdemo.so.1"), &["libc.so.6"]);

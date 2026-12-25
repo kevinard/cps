@@ -12,7 +12,7 @@ machine**, or pass `--root PATH` to operate on an **offline directory**.
 - [Manage a running system](system.md) — Search, install, upgrade, stage reboots, livepatch, and recover a live host.
 - [Manage an inactive image](images.md) — Modify directory roots, save and apply plans, verify files, and adopt rootless images.
 - [Find and inspect packages](queries.md) — Search by name or file, check file ownership, and trace why a package is installed.
-- [Configure an image](configuration.md) — Freeze versions, toggle facets and variants, review `/etc` diffs, set mediators, and restore debug symbols.
+- [Configure an image](configuration.md) — Freeze versions, toggle facets, review `/etc` diffs, set mediators, and restore debug symbols.
 
 ## Publishers, profiles, and mirrors
 

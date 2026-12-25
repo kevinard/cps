@@ -29,7 +29,6 @@ profile "desktop" architecture="x86_64" {
     package "system/kernel@7.2.11-0"
     facet "doc.man" #false
     facet "locale.*" #false
-    variant "container" #false
     allow-facet-override "devel"
 }
 ```
@@ -40,17 +39,17 @@ profile "desktop" architecture="x86_64" {
 > whenever individual changes would break a profile.
 
 Before signing a candidate catalog, CPS solves each profile for its
-architecture, facets, and variants, verifying dependencies, file ownership, and
+architecture and facets, verifying dependencies, file ownership, and
 kernel actions. Unversioned profile packages pick the newest active version from
-the release publisher; facets and variants filter files inside resolved packages
+the release publisher; facets filter files inside resolved packages
 without changing the package set; `allow-facet-override` lets images override
 matching facets on profile-protected packages
 ([facet rules on profile images](../client/profiles.md#facet-rules-on-profile-images)).
 
 Each signed profile records the resolved root versions, every package's manifest
-digest, and the profile's architecture, facets, variants, and allowed overrides.
+digest, and the profile's architecture, facets, and allowed overrides.
 A profile keeps its image configuration across releases—declare a new profile
-name instead of changing an existing one's architecture, facets, or variants.
+name instead of changing an existing one's architecture or facets.
 
 ## Checking upgrades from deployed releases
 

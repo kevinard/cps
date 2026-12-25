@@ -215,7 +215,6 @@ fn companion_lineage_guards_primary_successors_and_matches_the_companion() -> Re
         ReleaseProfile {
             architecture: "x86_64".to_owned(),
             facets: BTreeMap::new(),
-            variants: BTreeMap::new(),
             facet_overrides: BTreeSet::new(),
             companions: vec![pin.clone()],
             roots: BTreeMap::new(),
@@ -387,7 +386,6 @@ fn successors_drop_withdrawals_only_through_the_signed_pruning_cutoff() -> Resul
             facets: BTreeMap::new(),
             companions: Vec::new(),
             roots: BTreeMap::new(),
-            variants: BTreeMap::new(),
             facet_overrides: BTreeSet::new(),
             composition: BTreeMap::from([("apps/kept".to_owned(), digest(keep.as_bytes()))]),
             elf_library_dirs: Vec::new(),
@@ -578,7 +576,6 @@ fn catalog_successors_preserve_signed_publication_records() -> Result<()> {
             ReleaseProfile {
                 architecture: "x86_64".to_owned(),
                 facets: BTreeMap::new(),
-                variants: BTreeMap::new(),
                 facet_overrides: BTreeSet::new(),
                 companions: Vec::new(),
                 roots: BTreeMap::new(),

@@ -1,28 +1,23 @@
-//! Facet and variant selection of package actions.
+//! Facet and architecture selection of package actions.
 //!
 //! A facet is optional content inside one package. An image chooses facets with
 //! hierarchical rules (`doc.man`, `locale.*`, `*`) and may override them for single
-//! packages. A variant is a mutually exclusive image property, such as `architecture`, that
-//! selects between alternative content. Neither facets nor variants gate dependencies.
+//! packages. An action may also target one architecture. Neither gates dependencies.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     fmt,
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{Action, Dependency, Manifest, name_component, validate_name};
-
-/// The built-in variant that every image sets.
-pub(crate) const ARCH_VARIANT: &str = "architecture";
 
 /// Facet rules that apply when neither a package override nor an image rule matches.
 /// Every other facet defaults to enabled.
 pub(crate) const DEFAULT_FACETS: [(&str, bool); 2] = [("debug.*", false), ("isa.*", false)];
 
-static NO_VARIANTS: BTreeMap<String, String> = BTreeMap::new();
 static NO_PACKAGE_FACETS: PackageFacets = BTreeMap::new();
 
 /// Per-package facet rules: package name or `prefix/*` glob to facet pattern to rule.
@@ -62,15 +57,6 @@ pub(crate) fn validate_facet_pattern(pattern: &str) -> Result<()> {
 pub(crate) fn validate_package_pattern(pattern: &str) -> Result<()> {
     let name = pattern.strip_suffix("/*").unwrap_or(pattern);
     validate_name(name).map_err(|_| anyhow::anyhow!("invalid package pattern {pattern:?}"))
-}
-
-pub(crate) fn validate_variant(name: &str, value: &str) -> Result<()> {
-    ensure!(dotted(name), "invalid variant name {name:?}");
-    ensure!(
-        name_component(value),
-        "invalid value {value:?} for variant {name}"
-    );
-    Ok(())
 }
 
 /// Return how specifically `pattern` names `facet`, or `None` when it does not match.
@@ -157,57 +143,22 @@ impl fmt::Display for FacetSource {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Selection<'a> {
     pub arch: &'a str,
-    pub variants: &'a BTreeMap<String, String>,
     pub facets: &'a BTreeMap<String, bool>,
     pub packages: &'a PackageFacets,
 }
 
 impl<'a> Selection<'a> {
     /// A selection with image-wide facets only, as used by signed release profiles.
-    pub(crate) fn image(
-        arch: &'a str,
-        variants: &'a BTreeMap<String, String>,
-        facets: &'a BTreeMap<String, bool>,
-    ) -> Self {
+    pub(crate) fn image(arch: &'a str, facets: &'a BTreeMap<String, bool>) -> Self {
         Self {
             arch,
-            variants,
             facets,
             packages: &NO_PACKAGE_FACETS,
         }
     }
 
-    /// A selection by architecture and image-wide facets.
-    pub(crate) fn arch(arch: &'a str, facets: &'a BTreeMap<String, bool>) -> Self {
-        Self::image(arch, &NO_VARIANTS, facets)
-    }
-
-    pub(crate) fn variant(&self, name: &str) -> Option<&'a str> {
-        if name == ARCH_VARIANT {
-            Some(self.arch)
-        } else {
-            self.variants.get(name).map(String::as_str)
-        }
-    }
-
-    pub(crate) fn variants_match(&self, action: &Action) -> bool {
-        action
-            .selectors()
-            .variants
-            .iter()
-            .all(|(name, value)| self.variant(name) == Some(value.as_str()))
-    }
-
-    /// Refuse an action that is selected by a variant this image does not set.
-    pub(crate) fn check_variants(&self, package: &str, action: &Action) -> Result<()> {
-        for name in action.selectors().variants.keys() {
-            ensure!(
-                self.variant(name).is_some(),
-                "{package} selects {} by variant {name}, which this image does not set; choose a value with cps variant set {name}=VALUE",
-                action.path()
-            );
-        }
-        Ok(())
+    fn arch_matches(&self, action: &Action) -> bool {
+        action.selectors().arch.is_none_or(|arch| arch == self.arch)
     }
 
     /// The image-wide value of a facet and the rule that decided it.
@@ -281,7 +232,7 @@ impl<'a> Selection<'a> {
 
     /// Whether an action applies, ignoring rules inherited from dependents.
     pub(crate) fn applies(&self, package: &str, action: &Action) -> bool {
-        self.variants_match(action)
+        self.arch_matches(action)
             && action
                 .selectors()
                 .facet
@@ -449,7 +400,7 @@ impl Resolved<'_> {
     }
 
     pub(crate) fn applies(&self, package: &str, action: &Action) -> bool {
-        self.selection.variants_match(action)
+        self.selection.arch_matches(action)
             && action
                 .selectors()
                 .facet
@@ -502,12 +453,11 @@ impl Resolved<'_> {
     }
 }
 
-/// The facet and variant policy of an image, as configured or recorded in a lock.
+/// The facet policy of an image, as configured or recorded in a lock.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImagePolicy {
     pub facets: BTreeMap<String, bool>,
     pub package_facets: PackageFacets,
-    pub variants: BTreeMap<String, String>,
 }
 
 impl From<BTreeMap<String, bool>> for ImagePolicy {
@@ -521,13 +471,12 @@ impl From<BTreeMap<String, bool>> for ImagePolicy {
 
 impl ImagePolicy {
     pub(crate) fn validate(&self) -> Result<()> {
-        validate_policy(&self.facets, &self.package_facets, &self.variants)
+        validate_policy(&self.facets, &self.package_facets)
     }
 
     pub(crate) fn selection<'a>(&'a self, arch: &'a str) -> Selection<'a> {
         Selection {
             arch,
-            variants: &self.variants,
             facets: &self.facets,
             packages: &self.package_facets,
         }
@@ -607,30 +556,6 @@ impl ImagePolicy {
         }
         Ok(())
     }
-
-    /// Set or unset non-architecture variants.
-    pub(crate) fn change_variants(
-        &mut self,
-        changes: &BTreeMap<String, Option<String>>,
-    ) -> Result<()> {
-        for (name, value) in changes {
-            ensure!(
-                name != ARCH_VARIANT,
-                "the architecture variant is fixed when an image is created"
-            );
-            match value {
-                Some(value) => {
-                    validate_variant(name, value)?;
-                    self.variants.insert(name.clone(), value.clone());
-                }
-                None => {
-                    validate_variant(name, "unset")?;
-                    self.variants.remove(name);
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Split a `[PACKAGE:]FACET` rule key.
@@ -649,7 +574,6 @@ pub(crate) fn parse_facet_key(key: &str) -> Result<(Option<&str>, &str)> {
 pub(crate) fn validate_policy(
     facets: &BTreeMap<String, bool>,
     packages: &PackageFacets,
-    variants: &BTreeMap<String, String>,
 ) -> Result<()> {
     for facet in facets.keys() {
         validate_facet_pattern(facet)?;
@@ -661,33 +585,34 @@ pub(crate) fn validate_policy(
             validate_facet_pattern(facet)?;
         }
     }
-    for (name, value) in variants {
-        if name == ARCH_VARIANT {
-            bail!("the architecture variant is set by the image architecture");
-        }
-        validate_variant(name, value)?;
-    }
     Ok(())
 }
 
-impl ImagePolicy {
-    /// Add one `NAME=VALUE` variant, refusing duplicates and the architecture variant.
-    pub(crate) fn insert_variant(&mut self, entry: &str) -> Result<()> {
-        let (name, value) = entry
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("expected NAME=VALUE"))?;
-        validate_variant(name, value)?;
-        ensure!(
-            name != ARCH_VARIANT,
-            "set the architecture variant with the image architecture"
-        );
-        ensure!(
-            self.variants
-                .insert(name.to_owned(), value.to_owned())
-                .is_none(),
-            "duplicate variant {name}"
-        );
-        Ok(())
+/// Installed records keep an action's architecture in a `variants` map.
+pub(super) mod architecture_record {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    const KEY: &str = "architecture";
+
+    pub(crate) fn serialize<S: Serializer>(
+        architecture: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let record: BTreeMap<_, _> = architecture.iter().map(|value| (KEY, value)).collect();
+        record.serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        let mut record = BTreeMap::<String, String>::deserialize(deserializer)?;
+        let architecture = record.remove(KEY);
+        match record.first_key_value() {
+            Some((name, _)) => Err(D::Error::custom(format!("unsupported variant {name}"))),
+            None => Ok(architecture),
+        }
     }
 }
 
@@ -710,7 +635,7 @@ mod tests {
             ("locale.fr.*", false),
             ("locale.fr.ca", true),
         ]);
-        let selection = Selection::arch("x86_64", &facets);
+        let selection = Selection::image("x86_64", &facets);
         let value = |facet| selection.image_facet(facet);
         assert_eq!(
             value("locale.fr.ca"),
@@ -735,7 +660,7 @@ mod tests {
     #[test]
     fn debug_and_multilib_default_off_and_are_overridable() {
         let empty = BTreeMap::new();
-        let selection = Selection::arch("x86_64", &empty);
+        let selection = Selection::image("x86_64", &empty);
         assert_eq!(
             selection.image_facet("debug.cps"),
             (
@@ -750,7 +675,7 @@ mod tests {
         // `debug` itself is not below `debug.*`.
         assert!(selection.image_facet("debug").0);
         let enabled = rules(&[("isa.i686", true)]);
-        let selection = Selection::arch("x86_64", &enabled);
+        let selection = Selection::image("x86_64", &enabled);
         assert!(selection.image_facet("isa.i686").0);
         assert!(!selection.image_facet("isa.armv7").0);
     }
@@ -855,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_keys_and_variants_are_validated() -> Result<()> {
+    fn rule_keys_are_validated() -> Result<()> {
         for valid in [
             "devel",
             "locale.*",
@@ -887,23 +812,6 @@ mod tests {
         assert!(!facet_pattern_covers("devel", "*"));
 
         let mut policy = ImagePolicy::default();
-        policy.change_variants(&BTreeMap::from([(
-            "container".to_owned(),
-            Some("true".to_owned()),
-        )]))?;
-        assert_eq!(policy.variants["container"], "true");
-        assert!(
-            policy
-                .change_variants(&BTreeMap::from([(
-                    "architecture".to_owned(),
-                    Some("aarch64".to_owned())
-                )]))
-                .is_err()
-        );
-        assert!(policy.insert_variant("container=other").is_err());
-        assert!(policy.insert_variant("debug=True").is_err());
-        assert!(policy.insert_variant("architecture=x86_64").is_err());
-        policy.insert_variant("debug=false")?;
         assert!(
             policy
                 .change_facets(&BTreeMap::from([("devel".to_owned(), Some(true))]), true)

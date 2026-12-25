@@ -39,7 +39,6 @@ pub(crate) struct RecipeApproval {
 pub(crate) struct Profile {
     pub arch: String,
     pub facets: BTreeMap<String, bool>,
-    pub variants: BTreeMap<String, String>,
     /// Facet patterns that images may override for profile-protected packages.
     pub facet_overrides: BTreeSet<String>,
     pub packages: BTreeMap<String, Option<Version>>,
@@ -114,7 +113,6 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
     );
     let mut packages = BTreeMap::new();
     let mut facets = BTreeMap::new();
-    let mut variants = BTreeMap::new();
     let mut facet_overrides = BTreeSet::new();
     let mut companions = Vec::new();
     let mut elf_library_dirs = Vec::new();
@@ -289,20 +287,6 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
                     "duplicate profile facet {facet}"
                 );
             }
-            "variant" => {
-                let fields = Fields::read(child, 2, &[], false)?;
-                let variant = fields.string_arg(0)?;
-                let value = super::variant_value(fields.args[1])?;
-                crate::model::validate_variant(&variant, &value)?;
-                ensure!(
-                    variant != crate::model::ARCH_VARIANT,
-                    "set the architecture variant with the profile architecture"
-                );
-                ensure!(
-                    variants.insert(variant.clone(), value).is_none(),
-                    "duplicate profile variant {variant}"
-                );
-            }
             "allow-facet-override" => {
                 let facet = Fields::read(child, 1, &[], false)?.string_arg(0)?;
                 crate::model::validate_facet_pattern(&facet)
@@ -349,7 +333,6 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
         Profile {
             arch,
             facets,
-            variants,
             facet_overrides,
             packages,
             upgrade_from,

@@ -3155,16 +3155,6 @@ fn planner_retries_versions_with_incompatible_file_actions() -> Result<()> {
         "3.0.0-0",
         f.file("opt/cps/child", "under a symlink", "0644", "")?,
     )?;
-    f.package(
-        "desktop/app",
-        "4.0.0-0",
-        f.file(
-            COMPOSITOR,
-            "requires an unset variant",
-            "0755",
-            "variant.container=\"true\"",
-        )?,
-    )?;
     let mut held_back = Vec::new();
     let inspected = crate::plan::inspect_update(
         &f.root,
@@ -3177,9 +3167,9 @@ fn planner_retries_versions_with_incompatible_file_actions() -> Result<()> {
     )?;
     assert!(!inspected.has_changes());
     assert_eq!(held_back.len(), 1);
-    assert_eq!(held_back[0].available.to_string(), "4.0.0-0");
+    assert_eq!(held_back[0].available.to_string(), "3.0.0-0");
     assert!(
-        held_back[0].reason.contains(COMPOSITOR),
+        held_back[0].reason.contains("opt/cps"),
         "{}",
         held_back[0].reason
     );

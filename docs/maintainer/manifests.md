@@ -14,7 +14,7 @@ You can write a manifest by hand, generate a draft from a staged prototype direc
 - [Generating a manifest from a prototype](#generating-a-manifest-from-a-prototype)
 - [Generated shared-library dependencies](#generated-shared-library-dependencies)
 - [Filesystem actions](#filesystem-actions)
-- [Facets and variants](#facets-and-variants)
+- [Facets](#facets)
 - [Mediated links](#mediated-links)
 - [Change the file layout between versions](#change-the-file-layout-between-versions)
 - [Move preserved configuration](#move-preserved-configuration)
@@ -44,7 +44,7 @@ package "apps/editor" publisher="canopa" version="2.1.0-1" upstream-version="2.1
 | `publisher` | Publisher whose catalog carries the package. Required. |
 | `version` | Package [version](#versions). Required unless supplied by a build recipe. |
 | `upstream-version` | Free-form upstream label shown by `cps info`. |
-| `architecture` | Restricts the whole package to one architecture (such as `x86_64`). Omit for portable or multi-architecture manifests. |
+| `architecture` | Restricts the whole package to one architecture (such as `x86_64`). `cps build` records it on every package that ships ELF code for the recipe's architecture, so you only set it for other architecture-specific content, such as an EFI binary or an initramfs. |
 | `summary`, `license` | One-line description and [SPDX license expression](https://spdx.github.io/spdx-spec/v2.3/SPDX-license-expressions/). |
 | `homepage`, `source-url`, `source-repo` | Upstream normalized `https://` URLs (without credentials): project homepage, source release download URL, and source repository (VCS). |
 | `requires-reboot` | `#true` to [require a trial boot](#require-a-trial-boot). |
@@ -78,7 +78,7 @@ CPS resolves dependencies deterministically with [Resolvo](https://github.com/pr
 | `recommends NAME` | NAME is [installed when possible](#recommended-packages) and can be removed. |
 | `optional NAME description=...` | Advisory add-on that CPS never installs automatically. |
 
-> **Note:** Dependencies cannot carry `facet` or `variant` selectors, because facets and variants filter files inside already-selected packages. If optional content brings its own dependencies, ship it as a [separate package](#choosing-between-a-facet-a-package-and-a-variant).
+> **Note:** Dependencies cannot carry `facet` or `architecture` selectors, because these filter files inside already-selected packages. If optional content brings its own dependencies, ship it as a [separate package](#choosing-between-a-facet-and-a-package).
 
 ### Version constraints
 
@@ -148,7 +148,7 @@ require-capability "cap/elf/x86_64/libc.so.6/GLIBC_2.34"
 require-capability "cap/elf/x86_64/libsqlite3.so.0"
 ```
 
-A shared object in a standard library directory (`/usr/lib`, `/lib`, `/usr/lib64`, `/lib64`, `/usr/lib32`, `/lib32`, and multiarch `*-linux-gnu*` subdirectories) with a `DT_SONAME` provides `cap/elf/ABI/SONAME` plus `cap/elf/ABI/SONAME/VERSION` for each GNU symbol version node it defines. Any ELF binary whose `DT_NEEDED` names a library outside the same package requires that capability (or each non-weak symbol version node it needs). The `ABI` prefix comes from the ELF machine, class, and byte order, and faceted or varianted files do not participate.
+A shared object in a standard library directory (`/usr/lib`, `/lib`, `/usr/lib64`, `/lib64`, `/usr/lib32`, `/lib32`, and multiarch `*-linux-gnu*` subdirectories) with a `DT_SONAME` provides `cap/elf/ABI/SONAME` plus `cap/elf/ABI/SONAME/VERSION` for each GNU symbol version node it defines. Any ELF binary whose `DT_NEEDED` names a library outside the same package requires that capability (or each non-weak symbol version node it needs). The `ABI` prefix comes from the ELF machine, class, and byte order, and files with a facet do not participate.
 
 Preview what publication will generate with `cps manifest generated --proto proto tool.kdl`, and adjust your packaged files or manifest when output is unexpected:
 
@@ -158,7 +158,7 @@ Preview what publication will generate with `cps manifest generated --proto prot
 | A library has no `DT_SONAME`. | Link it with `-Wl,-soname,NAME`. |
 | An interpreter or path-spelled `DT_NEEDED` needs one specific path. | Declare `require` on the package that ships it ([`manifest dependencies`](#reviewing-runtime-dependencies) suggests the line). |
 | A program needs a minimum version of a library package. | Add `require "library/sqlite" version=">=3.54.1-1"` beside the generated requirement. |
-| Content selected by a facet or variant needs a library. | Put it in a separate package with its own dependencies. |
+| Content selected by a facet needs a library. | Put it in a separate package with its own dependencies. |
 
 During `cps build`, CPS signs these generated declarations into the build attestation and re-verifies them at publication. The solver refuses to drop the last provider of a required soname or symbol version, while the [transaction check](../client/images.md#shared-library-regressions) catches interpreters, `DT_RUNPATH` shadowing, and faceted content. After a soname bump, run [`cps recipe rebuilds`](orchestration.md#plan-rebuilds-after-a-change).
 
@@ -172,13 +172,13 @@ cps manifest dependencies --proto proto --config image.kdl \
     --catalog "extras=$extras_catalog_sha256" tool.kdl
 ```
 
-The output previews the `cap/elf/` declarations publication will generate (do not copy these into your manifest), followed by suggested direct `require` lines for everything publication cannot generate automatically: ELF interpreters, path-spelled `DT_NEEDED` entries, faceted or varianted libraries, and executable script shebangs (including `env` / `env -S`; override search paths with `--path-dir`). Missing or ambiguous providers emit diagnostics and exit with status `3` ([exit statuses](../reference/exit-status.md)).
+The output previews the `cap/elf/` declarations publication will generate (do not copy these into your manifest), followed by suggested direct `require` lines for everything publication cannot generate automatically: ELF interpreters, path-spelled `DT_NEEDED` entries, libraries with a facet, and executable script shebangs (including `env` / `env -S`; override search paths with `--path-dir`). Missing or ambiguous providers emit diagnostics and exit with status `3` ([exit statuses](../reference/exit-status.md)).
 
 > **Tip:** Run `cps manifest dependencies --check` in package CI before publishing to confirm every generated and path-based dependency has a provider.
 
 ## Filesystem actions
 
-All manifest paths are relative to the image root with no leading `/`. Every action except `hardlink` accepts `owner` and `group` (default `root`), and every action accepts `facet`, `architecture`, and `variant.NAME` [selectors](#facets-and-variants):
+All manifest paths are relative to the image root with no leading `/`. Every action except `hardlink` accepts `owner` and `group` (default `root`), and every action accepts `facet` and `architecture` [selectors](#facets):
 
 | Action | Properties |
 | --- | --- |
@@ -227,9 +227,9 @@ Always use account names rather than numeric UIDs or GIDs, and set `owner` or `g
 
 Write `mode` as four octal digits. Directories allow sticky (`1777`) and setgid (`2775`), never setuid. Regular files allow setuid/setgid (`4755`, `2755`, `6755`)—or Linux file capabilities such as `capabilities="cap_net_raw=ep"` ([`capabilities(7)`](https://man7.org/linux/man-pages/man7/capabilities.7.html), or `capabilities="="` for an empty set)—only on root-owned, non-preserved executables with no group/other write bits, and never both setid bits and capabilities on the same file. Sticky regular files are rejected. Hard links inherit their target's permissions and capabilities.
 
-## Facets and variants
+## Facets
 
-Instead of splitting every project into `-devel`, `-doc`, `-lang`, and `-debuginfo` subpackages, tag individual filesystem actions inside one package with a **facet** (optional content) or **variants** (mutually exclusive alternatives):
+Instead of splitting every project into `-devel`, `-doc`, `-lang`, and `-debuginfo` subpackages, tag the optional files of one package with a **facet**:
 
 ```kdl
 file "usr/include/sqlite3.h" mode="0644" facet="devel"
@@ -237,21 +237,20 @@ symlink "usr/lib/libsqlite3.so" target="libsqlite3.so.0" facet="devel"
 file "usr/share/locale/fr/LC_MESSAGES/sqlite.mo" mode="0644" facet="locale.fr"
 file "usr/lib32/libsqlite3.so.0" mode="0755" facet="isa.i686"
 symlink "lib64" target="usr/lib" architecture="x86_64"
-symlink "etc/init.conf" target="../usr/lib/init/container.conf" variant.container="true"
-symlink "etc/init.conf" target="../usr/lib/init/metal.conf" variant.container="false"
 ```
 
 Every facet starts enabled unless matched by an image rule, except `debug.*` and `isa.*`, which start off. Group related facets under a shared prefix (like `locale.*` or `doc.*`) so images can toggle them with wildcards.
 
-A `variant.NAME="VALUE"` selector includes the action only when the image sets that variant (`architecture="x86_64"` is shorthand for `variant.architecture="x86_64"`), and installing a package referencing an unset variant fails resolution. Multiple actions can share a path only when differing variant values prevent both from being selected together—for distinct payloads, ship them at separate paths and switch via variant-selected symlinks. Changing facets or variants recomposes installed packages offline (see [facets and variants](../client/configuration.md#facets-and-variants-on-an-existing-image)).
+Changing facets recomposes installed packages offline (see [facets on an existing image](../client/configuration.md#facets-on-an-existing-image)).
 
-### Choosing between a facet, a package, and a variant
+An action with `architecture="x86_64"` is installed only on images of that architecture. Use it for the odd file of a portable package, such as the `lib64` symlink above; when a whole package is tied to one architecture, use the [package property](#manifest-structure) instead. Several actions can share a path only when each targets a different architecture.
+
+### Choosing between a facet and a package
 
 | Use | When | Examples |
 | --- | --- | --- |
 | Facet | Optional content inside one package. Never adds dependencies. | `devel` headers and `.so` links, `doc.man`, `locale.fr`, static libraries, `debug.symbols`, `isa.i686` multilib objects |
-| Separate package | Installed or removed on its own, or carries its own dependencies. | Runtime library split from compiler, plugin requiring another service, daemon split from client library |
-| Variant | A mutually exclusive property of the image selects between alternatives. | `architecture`, container vs. bare-metal layout |
+| Separate package | Installed or removed on its own, or carries its own dependencies. | Runtime library split from compiler, plugin requiring another service, daemon split from client library, a second build with another configuration |
 
 Headers that include other headers still belong in a `devel` facet, because clients can enable facets across a dependency closure with [`--with-dependencies`](../client/configuration.md#per-package-facet-rules). When one build produces independently installable units or units with different dependencies, [publish several packages from one recipe](builds.md#building-several-packages-from-one-recipe).
 

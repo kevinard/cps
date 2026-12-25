@@ -13,7 +13,7 @@ use crate::build::{pattern, sandbox::Allowance};
 use crate::image::accounts;
 use crate::model::{
     Dependency, FileDigest, MANIFEST_FORMAT, Manifest, PackageSpec, Version, parse_mode,
-    validate_digest, validate_facet, validate_path, validate_publisher, validate_variant,
+    validate_digest, validate_facet, validate_path, validate_publisher,
 };
 use crate::repo::read_limited;
 
@@ -159,7 +159,7 @@ pub(crate) struct CollectRule {
     pub group: String,
     pub preserve: bool,
     pub facet: FacetChoice,
-    pub variants: BTreeMap<String, String>,
+    pub architecture: Option<String>,
 }
 
 /// A source manifest: explicit package metadata and actions plus `collect` rules
@@ -244,7 +244,6 @@ fn collect_rule(node: &KdlNode) -> Result<CollectRule> {
             "preserve",
             "facet",
             "architecture",
-            super::VARIANT_PROPERTY,
         ],
         false,
     )?;
@@ -275,9 +274,9 @@ fn collect_rule(node: &KdlNode) -> Result<CollectRule> {
             FacetChoice::Facet(facet)
         }
     };
-    let variants = fields.variants()?;
-    for (name, value) in &variants {
-        validate_variant(name, value)?;
+    let architecture = fields.string("architecture")?;
+    if let Some(architecture) = &architecture {
+        validate_publisher(architecture).context("invalid architecture")?;
     }
     let account = |key| -> Result<String> {
         let name = fields
@@ -297,7 +296,7 @@ fn collect_rule(node: &KdlNode) -> Result<CollectRule> {
             .transpose()?
             .unwrap_or(false),
         facet,
-        variants,
+        architecture,
         pattern,
     })
 }

@@ -50,7 +50,7 @@ writing anything (`-y` confirms automatically; `-n` previews only). For
 each mirror cache was refreshed, so a stale cache does not look like an
 up-to-date image.
 
-Settings commands (`freeze`, `unfreeze`, `mark`, `facet set`, `variant set`,
+Settings commands (`freeze`, `unfreeze`, `mark`, `facet set`,
 `mediator set`, `config resolve`) also accept `--root`, while
 `install --profile` and `install --lock` always require it. To
 initialize an image without writing `image.kdl`, pass `--repo` and

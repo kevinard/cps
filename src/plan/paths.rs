@@ -20,8 +20,6 @@ pub(crate) struct PathConflict {
     /// change which actions of the owners apply. When it is empty, the owners
     /// conflict in every selection that contains them both.
     pub inheritable: BTreeSet<String>,
-    /// Whether the conflict is independent of facets, such as an unset variant.
-    fixed: bool,
 }
 
 impl PathConflict {
@@ -39,7 +37,6 @@ impl PathConflict {
             message,
             owners: [first.to_owned(), second.to_owned()],
             inheritable: BTreeSet::new(),
-            fixed: false,
         }
     }
 }
@@ -110,7 +107,6 @@ pub(crate) fn select_paths(
     // property of the two owners alone.
     if let Err(error) = &mut result
         && let Some(conflict) = error.downcast_mut::<PathConflict>()
-        && !conflict.fixed
     {
         for owner in &conflict.owners {
             let manifest = &installed[owner].published.manifest;
@@ -149,12 +145,6 @@ fn compose_paths(
         let publisher = &package.published.manifest.publisher;
         let mut selected = BTreeSet::new();
         for action in &package.published.manifest.action {
-            // An unset variant rules out this candidate, so the solver can try others.
-            if let Err(error) = selection.check_variants(name, action) {
-                let mut conflict = PathConflict::between(error.to_string(), name, name);
-                conflict.fixed = true;
-                return Err(conflict.into());
-            }
             if !facets.applies(name, action) {
                 continue;
             }

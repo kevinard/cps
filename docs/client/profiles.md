@@ -28,7 +28,7 @@ curated, tested package set or reproduce an exact machine state elsewhere:
 To set up an image that follows a release profile from your primary publisher:
 
 1. Add `release-profile "desktop"` to `image.kdl`, matching the profile's
-   architecture, image-wide facets, variants, and publisher order.
+   architecture, image-wide facets, and publisher order.
 2. Ensure every companion repository holds the signed catalog pinned by the
    profile (see
    [Synchronizing a signed profile](mirrors.md#synchronizing-a-signed-profile)).
@@ -142,7 +142,7 @@ places:
 
 `release.identity` is a SHA-256 over the profile's signed constraints
 together with the publisher, track and profile name: architecture, facets,
-variants, roots, the exact manifest digest of every package, companion
+roots, the exact manifest digest of every package, companion
 catalog pins and the shared-library gate. The rollout percentage and
 advisories are left out, so [widening a rollout](../publisher/profiles.md#phased-profile-updates)
 keeps the identity while `release.publication` records the new primary
@@ -194,7 +194,7 @@ verify new catalogs against the installed system.
 ## Facet rules on profile images
 
 Because a release profile is tested with fixed image-wide settings, image-wide
-`facet set FACET=...` and `variant set` are refused on a profile image.
+`facet set FACET=...` is refused on a profile image.
 
 Per-package facet rules (`PACKAGE:FACET=...`) work freely on locally installed
 packages, but rules touching profile-protected packages (directly, by glob, or
@@ -223,13 +223,13 @@ cps image diff installed replica
 ```
 
 `cps image lock` records the exact package composition, publisher order and
-trust roots, catalog pins, architecture, facet rules, variants, mediators, and
+trust roots, catalog pins, architecture, facet rules, mediators, and
 local requests. `image create --lock` initializes `replica` with a fresh image
 identity, `install --lock` installs the locked set, and `image diff` verifies
 they match.
 
 Target `image.kdl` must match the lock's architecture, image-wide facets,
-variants, profile name, and publisher order (per-package facet rules can be
+profile name, and publisher order (per-package facet rules can be
 omitted to inherit the lock's), and each target trust root must be no newer
 than the trust root signing the locked catalog (see
 [Rotation and revocation](publishers.md#rotation-and-revocation)). On a

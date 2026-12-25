@@ -238,7 +238,7 @@ sudo cps unfreeze library/libdisplay
 ```
 
 `freeze`, `unfreeze`, and `mark` update recorded state immediately without a
-backup snapshot. `facet set`, `variant set`, and `mediator set` follow the same
+backup snapshot. `facet set` and `mediator set` follow the same
 live-or-staged rules as `install` (pass `--stage` to force a trial reboot).
 `config resolve` changes one file in place. See
 [Configure an image](configuration.md).

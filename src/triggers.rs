@@ -343,8 +343,8 @@ struct ActiveTrigger<'a> {
 }
 
 /// Triggers of installed packages whose handler is selected and owned by
-/// the declaring package, so a handler follows its file's architecture,
-/// facet, and variant selection.
+/// the declaring package, so a handler follows its file's architecture
+/// and facet selection.
 fn active<'a>(
     installed: &'a BTreeMap<String, Installed>,
     paths: &'a BTreeMap<String, Managed>,

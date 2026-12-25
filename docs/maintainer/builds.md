@@ -140,7 +140,7 @@ Patterns are root-relative paths with no leading `/`: `**` matches any number of
 
 ### Collect rule properties
 
-`collect` accepts `mode` (default `"0755"` if executable, else `"0644"`), `owner`/`group` (default `"root"`), `preserve` (default `#false`), `architecture`/`variant.NAME`, and `facet`. When `facet` is omitted (pass `facet=#null` to ship without a facet), CPS assigns the first matching built-in facet:
+`collect` accepts `mode` (default `"0755"` if executable, else `"0644"`), `owner`/`group` (default `"root"`), `preserve` (default `#false`), `architecture`, and `facet`. When `facet` is omitted (pass `facet=#null` to ship without a facet), CPS assigns the first matching built-in facet:
 
 | Paths | Built-in facet |
 | --- | --- |
@@ -160,7 +160,7 @@ Putting `version` in the recipe keeps upgrades clean: templates omit `version` a
 
 ## Building several packages from one recipe
 
-CPS has no subpackages. When one upstream build produces outputs that should be installed separately or carry different dependencies (like a shared library and its CLI tools), list multiple `manifest` templates in one recipe; clients see ordinary, independent packages. Keep optional files that add no dependencies inside one package as a [facet](manifests.md#choosing-between-a-facet-a-package-and-a-variant).
+CPS has no subpackages. When one upstream build produces outputs that should be installed separately or carry different dependencies (like a shared library and its CLI tools), list multiple `manifest` templates in one recipe; clients see ordinary, independent packages. Keep optional files that add no dependencies inside one package as a [facet](manifests.md#choosing-between-a-facet-and-a-package).
 
 ```kdl
 // liblz.kdl

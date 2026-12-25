@@ -139,7 +139,7 @@ fn listing(paths: &[&str]) -> String {
 struct LinkTarget {
     path: String,
     facet: Option<String>,
-    variants: BTreeMap<String, String>,
+    architecture: Option<String>,
     mode: String,
     owner: String,
     group: String,
@@ -264,7 +264,7 @@ pub(crate) fn expand(
         let mut inodes = BTreeMap::<(u64, u64), LinkTarget>::new();
         for (path, entry, rule) in claimed.remove(&index).unwrap_or_default() {
             let facet = rule_facet(rule, path, matches!(entry, Entry::Symlink(_)));
-            let variants = rule.variants.clone();
+            let architecture = rule.architecture.clone();
             manifest.action.push(match entry {
                 Entry::Symlink(target) => Action::Symlink {
                     path: path.to_owned(),
@@ -272,7 +272,7 @@ pub(crate) fn expand(
                     owner: rule.owner.clone(),
                     group: rule.group.clone(),
                     facet,
-                    variants,
+                    architecture,
                 },
                 Entry::File { executable, inode } => {
                     let mode = file_mode(rule, *executable);
@@ -282,7 +282,7 @@ pub(crate) fn expand(
                     match inodes.get(inode) {
                         Some(link)
                             if (link.facet.is_none() || link.facet == facet)
-                                && link.variants == variants
+                                && link.architecture == architecture
                                 && !rule.preserve
                                 && (&link.mode, &link.owner, &link.group)
                                     == (&mode, &rule.owner, &rule.group) =>
@@ -291,7 +291,7 @@ pub(crate) fn expand(
                                 path: path.to_owned(),
                                 target: link.path.clone(),
                                 facet,
-                                variants,
+                                architecture,
                             }
                         }
                         _ => {
@@ -299,7 +299,7 @@ pub(crate) fn expand(
                                 inodes.entry(*inode).or_insert_with(|| LinkTarget {
                                     path: path.to_owned(),
                                     facet: facet.clone(),
-                                    variants: variants.clone(),
+                                    architecture: architecture.clone(),
                                     mode: mode.clone(),
                                     owner: rule.owner.clone(),
                                     group: rule.group.clone(),
@@ -312,7 +312,7 @@ pub(crate) fn expand(
                                 group: rule.group.clone(),
                                 preserve: rule.preserve,
                                 facet,
-                                variants,
+                                architecture,
                                 sha256: None,
                                 size: None,
                                 capabilities: None,
@@ -333,7 +333,8 @@ pub(crate) fn expand(
 }
 
 /// Check that an expanded manifest is what its template can produce: the same
-/// package metadata and explicit actions, followed only by actions that its
+/// package metadata, plus the recipe's architecture when the template sets
+/// none, and the same explicit actions, followed only by actions that its
 /// collect rules or debug-information splitting generate.
 pub(crate) fn check_expansion(template: &Template, expanded: &Manifest, strip: bool) -> Result<()> {
     let explicit = &template.manifest.action;
@@ -341,6 +342,10 @@ pub(crate) fn check_expansion(template: &Template, expanded: &Manifest, strip: b
     metadata.action.clear();
     let mut expected = template.manifest.clone();
     expected.action.clear();
+    // The caller checks a recorded architecture against the recipe.
+    if expected.architecture.is_none() {
+        expected.architecture.clone_from(&metadata.architecture);
+    }
     ensure!(
         metadata == expected,
         "expanded manifest for {} differs from its template outside the collected actions",
@@ -362,7 +367,7 @@ pub(crate) fn check_expansion(template: &Template, expanded: &Manifest, strip: b
         let selectors = action.selectors();
         let symlink = matches!(action, Action::Symlink { .. });
         let consistent = selectors.facet.map(str::to_owned) == rule_facet(rule, path, symlink)
-            && selectors.variants == &rule.variants
+            && selectors.arch == rule.architecture.as_deref()
             && match action {
                 Action::File {
                     mode,
@@ -424,7 +429,7 @@ fn is_debug_action(action: &Action, actions: &[Action]) -> bool {
         mode,
         owner,
         group,
-        variants,
+        architecture,
         preserve: false,
         facet: Some(facet),
         capabilities: None,
@@ -434,14 +439,14 @@ fn is_debug_action(action: &Action, actions: &[Action]) -> bool {
     else {
         return false;
     };
-    // Debug information carries the ownership and variants of a shipped
+    // Debug information carries the ownership and architecture of a shipped
     // object, so a build cannot add files that only it chose to own.
     let shipped = |source_path: Option<&str>| {
         actions.iter().any(|source| matches!(source,
-            Action::File { path, owner: source_owner, group: source_group, variants: source_variants, .. }
+            Action::File { path, owner: source_owner, group: source_group, architecture: source_architecture, .. }
                 if !path.starts_with("usr/lib/debug/")
                     && source_path.is_none_or(|source_path| path == source_path)
-                    && (owner, group, variants) == (source_owner, source_group, source_variants)
+                    && (owner, group, architecture) == (source_owner, source_group, source_architecture)
         ))
     };
     let build_id = path
@@ -666,7 +671,7 @@ package "runtime/libcc" publisher="canopa" {
             group: "root".into(),
             preserve: false,
             facet: FacetChoice::Default,
-            variants: BTreeMap::new(),
+            architecture: None,
         });
         let message = format!(
             "{:#}",
@@ -722,7 +727,7 @@ package "runtime/libcc" publisher="canopa" {
             group: "root".into(),
             preserve: false,
             facet: Some(DEBUG_FACET.into()),
-            variants: BTreeMap::new(),
+            architecture: None,
             sha256: None,
             size: None,
             capabilities: None,
@@ -742,7 +747,7 @@ package "runtime/libcc" publisher="canopa" {
         assert!(check_expansion(&templates[0], &changed, true).is_err());
 
         // Debug deltas without build IDs must correspond to a packaged file
-        // and carry the same owner and variants.
+        // and carry the same owner and architecture.
         compiler.action.push(Action::File {
             path: debug_delta_path("usr/lib/cc/x"),
             mode: "0644".into(),
@@ -750,7 +755,7 @@ package "runtime/libcc" publisher="canopa" {
             group: "root".into(),
             preserve: false,
             facet: Some(DEBUG_FACET.into()),
-            variants: BTreeMap::new(),
+            architecture: None,
             sha256: None,
             size: None,
             capabilities: None,
@@ -787,7 +792,7 @@ package "runtime/libcc" publisher="canopa" {
             owner: "root".into(),
             group: "root".into(),
             facet: None,
-            variants: BTreeMap::new(),
+            architecture: None,
         });
         assert!(check_expansion(&templates[0], &changed, true).is_err());
         let mut changed = compiler.clone();

@@ -37,8 +37,6 @@ pub(crate) struct ImageLock {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) package_facets: PackageFacets,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) variants: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) mediators: BTreeMap<String, String>,
     pub(crate) profile: Option<String>,
     pub(crate) signed_publishers: usize,
@@ -137,7 +135,6 @@ fn capture(image: &Image) -> Result<(ImageLock, State)> {
         architecture: state.settings.arch.clone(),
         facets: state.settings.facets.clone(),
         package_facets: state.settings.package_facets.clone(),
-        variants: state.settings.variants.clone(),
         mediators: state.settings.mediators.clone(),
         profile: profile.map(str::to_owned),
         signed_publishers: state.publishers.signed_publishers().len(),
@@ -229,8 +226,7 @@ impl ImageLock {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(self.format == LOCK_FORMAT, "unsupported image lock format");
         validate_publisher(&self.architecture).context("invalid locked architecture")?;
-        validate_policy(&self.facets, &self.package_facets, &self.variants)
-            .context("invalid locked facets or variants")?;
+        validate_policy(&self.facets, &self.package_facets).context("invalid locked facets")?;
         for (group, provider) in &self.mediators {
             validate_publisher(group).context("invalid locked mediator group")?;
             validate_name(provider).context("invalid locked mediator provider")?;
@@ -293,7 +289,6 @@ impl ImageLock {
         ImagePolicy {
             facets: self.facets.clone(),
             package_facets: self.package_facets.clone(),
-            variants: self.variants.clone(),
         }
     }
 
@@ -306,9 +301,8 @@ impl ImageLock {
         ensure!(
             selection.arch == self.architecture
                 && selection.facets == &self.facets
-                && selection.variants == &self.variants
                 && profile == self.profile.as_deref(),
-            "architecture, facets, variants or release profile differ from the image lock"
+            "architecture, facets or release profile differ from the image lock"
         );
         ensure!(
             selection.packages.is_empty() || selection.packages == &self.package_facets,

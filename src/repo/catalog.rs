@@ -281,8 +281,8 @@ fn decode_root(
         if !profile.elf_library_dirs.is_empty() {
             publish_policy::validate_elf_dirs(&profile.architecture, &profile.elf_library_dirs)?;
         }
-        crate::model::validate_policy(&profile.facets, &BTreeMap::new(), &profile.variants)
-            .context("invalid signed profile facets or variants")?;
+        crate::model::validate_policy(&profile.facets, &BTreeMap::new())
+            .context("invalid signed profile facets")?;
         for facet in &profile.facet_overrides {
             crate::model::validate_facet_pattern(facet)
                 .context("invalid signed profile facet override")?;

@@ -58,7 +58,7 @@ Tailor what lands on disk without forking packages, and replicate tested setups
 across machines.
 
 - [Package version freezes](client/configuration.md#freezing-package-versions) — Hold individual packages at an exact version across system upgrades.
-- [Facets, variants, and split debug symbols](client/configuration.md#facets-and-variants-on-an-existing-image) — Toggle optional files like man pages, locales, headers, or debug symbols, or choose image-wide alternatives.
+- [Facets and split debug symbols](client/configuration.md#facets-on-an-existing-image) — Toggle optional files like man pages, locales, headers, or debug symbols.
 - [Preserved configuration review](client/configuration.md#reviewing-configuration-updates) — Keep your `/etc` edits during upgrades and diff or merge staged vendor updates at your own pace.
 - [Mediated symlinks](client/configuration.md#choose-the-provider-of-a-mediated-link) — Pick which installed provider supplies a shared path such as `/usr/bin/editor`.
 - [Signed release profiles and phased rollouts](client/profiles.md) — Follow a pre-tested distribution base with gradual rollouts and advisories while keeping local packages.

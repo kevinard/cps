@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ImagePolicy,
     kdl_format::{manifest_text, parse_manifest},
-    query::{facet_values, list_variants},
+    query::facet_values,
 };
 
 fn change_facets(entries: &[(&str, Option<bool>)], with_dependencies: bool) -> Request {
@@ -12,15 +12,6 @@ fn change_facets(entries: &[(&str, Option<bool>)], with_dependencies: bool) -> R
             .map(|(key, value)| ((*key).to_owned(), *value))
             .collect(),
         with_dependencies,
-    }
-}
-
-fn change_variants(entries: &[(&str, Option<&str>)]) -> Request {
-    Request::ChangeVariant {
-        variants: entries
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), value.map(str::to_owned)))
-            .collect(),
     }
 }
 
@@ -288,89 +279,7 @@ fn conflicting_inherited_overrides_are_refused() -> Result<()> {
 }
 
 #[test]
-fn variants_select_exclusive_content_and_change_offline() -> Result<()> {
-    const INIT: &str = "etc/init.conf";
-    const GETTY: &str = "usr/bin/getty";
-    let f = Fixture::new()?;
-    let link = |target: &str, value: &str| {
-        format!("    symlink {INIT:?} target={target:?} variant.container={value:?}\n")
-    };
-    f.package(
-        "system/init",
-        "1.0.0-0",
-        f.file(
-            "usr/lib/init/container.conf",
-            "container",
-            "0644",
-            "variant.container=\"true\"",
-        )? + &f.file(
-            "usr/lib/init/metal.conf",
-            "bare metal",
-            "0644",
-            "variant.container=#false",
-        )? + &link("../usr/lib/init/container.conf", "true")
-            + &link("../usr/lib/init/metal.conf", "false")
-            + &f.file("usr/bin/init", "init", "0755", "architecture=\"x86_64\"")?
-            + &f.file(GETTY, "getty", "0755", "variant.container=#false")?,
-    )?;
-    f.create()?;
-    let install = |root: &Path| {
-        plan(
-            root,
-            Request::Install {
-                packages: vec!["system/init".into()],
-            },
-        )
-    };
-    let error = install(&f.root).unwrap_err();
-    assert!(
-        format!("{error:#}").contains("by variant container, which this image does not set"),
-        "{error:#}"
-    );
-    apply(
-        &f.root,
-        &plan(&f.root, change_variants(&[("container", Some("true"))]))?,
-    )?;
-    apply(&f.root, &install(&f.root)?)?;
-    assert!(f.root.join("usr/bin/init").exists());
-    assert_eq!(fs::read_to_string(f.root.join(INIT))?, "container");
-    assert!(!f.root.join(GETTY).exists() && !f.root.join("usr/lib/init/metal.conf").exists());
-    assert_eq!(
-        list_variants(&f.root)?,
-        BTreeMap::from([
-            ("architecture".to_owned(), "x86_64".to_owned()),
-            ("container".to_owned(), "true".to_owned()),
-        ])
-    );
-
-    fs::rename(&f.repo, f.repo.with_extension("offline"))?;
-    let bare = plan(&f.root, change_variants(&[("container", Some("false"))]))?;
-    assert!(bare.catalogs.is_empty());
-    assert_eq!(recomposed(&bare), ["system/init"]);
-    assert!(bare.summary().contains("Set variant container=false"));
-    assert!(bare.summary().contains(&format!("Replace {INIT}")));
-    fs::rename(f.repo.with_extension("offline"), &f.repo)?;
-    apply(&f.root, &bare)?;
-    assert_eq!(fs::read_to_string(f.root.join(INIT))?, "bare metal");
-    assert!(f.root.join(GETTY).exists());
-    assert!(!f.root.join("usr/lib/init/container.conf").exists());
-    assert!(crate::verify_pristine(&f.root)?.is_empty());
-
-    let error = plan(
-        &f.root,
-        change_variants(&[("architecture", Some("aarch64"))]),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("architecture variant is fixed"));
-    let error = plan(&f.root, change_variants(&[("container", None)])).unwrap_err();
-    assert!(format!("{error:#}").contains("does not set"));
-    let error = plan(&f.root, change_variants(&[("container", Some("Yes"))])).unwrap_err();
-    assert!(error.to_string().contains("invalid value"));
-    Ok(())
-}
-
-#[test]
-fn manifests_require_variant_exclusive_alternatives_and_plain_dependencies() -> Result<()> {
+fn manifests_require_architecture_exclusive_alternatives_and_plain_dependencies() -> Result<()> {
     let parse = |body: &str| {
         parse_manifest(&format!(
             "schema-version 1 kind=\"package-manifest\"\npackage \"test/selectors\" publisher=\"canopa\" version=\"1.0.0-0\" {{\n{body}\n}}\n"
@@ -382,39 +291,32 @@ fn manifests_require_variant_exclusive_alternatives_and_plain_dependencies() -> 
     };
     let file = |extra: &str| format!("file \"etc/tool.conf\" mode=\"0644\" {extra}\n");
     let exclusive = parse(
-        &(file("variant.container=\"true\" facet=\"doc\"")
-            + &file("variant.container=\"false\" architecture=\"x86_64\"")
-            + &file("variant.container=\"false\" architecture=\"aarch64\" facet=\"doc\"")),
+        &(file("architecture=\"x86_64\"") + &file("architecture=\"aarch64\" facet=\"doc\"")),
     )?;
     assert_eq!(parse_manifest(&manifest_text(&exclusive))?, exclusive);
-    assert!(manifest_text(&exclusive).contains("variant.container=\"true\""));
-    assert!(
-        manifest_text(&exclusive).contains(" architecture=")
-            && !manifest_text(&exclusive).contains("variant.architecture")
-    );
-    // Booleans spell the "true" and "false" values.
+    // Installed records keep the field name they had before.
+    let record = serde_json::to_value(&exclusive.action[0])?;
+    assert_eq!(record["variants"]["architecture"], "x86_64");
     assert_eq!(
-        parse(&file("variant.container=#true"))?.action[0]
-            .selectors()
-            .variants["container"],
-        "true"
+        serde_json::from_value::<crate::model::Action>(record)?,
+        exclusive.action[0]
     );
     for (body, message) in [
         (file("") + &file("facet=\"devel\""), "duplicate action"),
-        (file("facet=\"doc\"") + &file("facet=\"devel\""), "duplicate action"),
         (
-            file("variant.container=\"true\"") + &file("variant.container=\"true\" facet=\"x\""),
+            file("facet=\"doc\"") + &file("facet=\"devel\""),
             "duplicate action",
         ),
         (
-            file("variant.container=\"true\"") + &file("architecture=\"x86_64\""),
+            file("architecture=\"x86_64\"") + &file("architecture=\"x86_64\" facet=\"x\""),
             "duplicate action",
         ),
-        (file("architecture=\"x86_64\" variant.architecture=\"x86_64\""), "same variant"),
-        (file("variant.Container=\"true\""), "invalid variant"),
-        (file("variant.container=\"\""), "invalid value"),
+        (
+            file("architecture=\"x86_64\"") + &file(""),
+            "duplicate action",
+        ),
+        (file("architecture=\"\""), "invalid architecture"),
         (file("facet=\"locale.*\""), "invalid facet"),
-        (file("variant.container=1"), "variant values"),
         (
             "require \"library/zlib\" facet=\"devel\"".to_owned(),
             "dependencies cannot carry facet",
@@ -424,9 +326,9 @@ fn manifests_require_variant_exclusive_alternatives_and_plain_dependencies() -> 
             "dependencies cannot carry arch",
         ),
         (
-            "require-any {\n package \"library/a\" variant.container=\"true\"\n package \"library/b\"\n}"
+            "require-any {\n package \"library/a\" facet=\"devel\"\n package \"library/b\"\n}"
                 .to_owned(),
-            "dependencies cannot carry variant.container",
+            "dependencies cannot carry facet",
         ),
         (
             "optional \"library/zlib\" description=\"headers\" facet=\"devel\"".to_owned(),
@@ -437,31 +339,17 @@ fn manifests_require_variant_exclusive_alternatives_and_plain_dependencies() -> 
         assert!(format!("{error:#}").contains(message), "{body}: {error:#}");
     }
     let link = "hardlink \"etc/alias.conf\" target=\"etc/tool.conf\"";
-    parse(
-        &(file("variant.container=\"true\"") + link + " variant.container=\"true\" facet=\"doc\""),
-    )?;
-    assert!(parse(&(file("variant.container=\"true\"") + link)).is_err());
-    assert!(
-        parse(&(file("variant.container=\"true\"") + link + " variant.container=\"false\""))
-            .is_err()
-    );
+    let native = file("architecture=\"x86_64\"") + link;
+    parse(&(native.clone() + " architecture=\"x86_64\" facet=\"doc\""))?;
+    assert!(parse(&native).is_err());
+    assert!(parse(&(native + " architecture=\"aarch64\"")).is_err());
     Ok(())
 }
 
 #[test]
-fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<()> {
+fn image_configs_and_bundles_carry_per_package_facets() -> Result<()> {
     let f = Fixture::new()?;
     publish_libraries(&f)?;
-    f.package(
-        "system/init",
-        "1.0.0-0",
-        f.file(
-            "etc/init.conf",
-            "container",
-            "0644",
-            "variant.container=\"true\"",
-        )?,
-    )?;
     let write_config = |name: &str, body: &str| -> Result<PathBuf> {
         let path = f.dir.path().join(name);
         fs::write(
@@ -473,7 +361,7 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
         )?;
         Ok(path)
     };
-    let image_rules = "facet \"devel\" #false\nvariant \"container\" #true\n";
+    let image_rules = "facet \"devel\" #false\n";
     let config = write_config(
         "image.kdl",
         &format!(
@@ -486,17 +374,12 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
         &plan(
             &f.root,
             Request::Install {
-                packages: vec![
-                    "library/sqlite".into(),
-                    "tools/app".into(),
-                    "system/init".into(),
-                ],
+                packages: vec!["library/sqlite".into(), "tools/app".into()],
             },
         )?,
     )?;
     assert!(f.root.join(SQLITE_H).exists() && f.root.join(ZLIB_H).exists());
     assert!(!f.root.join(APP_H).exists());
-    assert!(f.root.join("etc/init.conf").exists());
 
     let lock = crate::capture_image_lock(&f.root)?;
     assert_eq!(
@@ -506,7 +389,6 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
             with_dependencies: true
         }
     );
-    assert_eq!(lock.variants["container"], "true");
     let bundle = f.dir.path().join("bundle");
     crate::export_image_bundle(&f.root, &bundle)?;
     // The replica's configuration may omit per-package rules: the bundle carries them.
@@ -526,9 +408,9 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
 
     for (name, body, message) in [
         (
-            "other-variant.kdl",
-            "facet \"devel\" #false\nvariant \"container\" #false\n",
-            "variants or release profile differ from the image lock",
+            "other-facet.kdl",
+            "facet \"devel\" #true\n",
+            "facets or release profile differ from the image lock",
         ),
         (
             "other-override.kdl",
@@ -550,11 +432,6 @@ fn image_configs_and_bundles_carry_per_package_facets_and_variants() -> Result<(
         (
             "facet \"devel\" #true package=\"Library\"\n",
             "invalid package pattern",
-        ),
-        ("variant \"architecture\" \"x86_64\"\n", "architecture node"),
-        (
-            "variant \"container\" #true\nvariant \"container\" #false\n",
-            "duplicate variant",
         ),
         (
             "facet \"devel\" #true\nfacet \"devel\" #false\n",
@@ -647,10 +524,6 @@ publisher "canopa" {{
         (
             change_facets(&[("devel", Some(true))], false),
             "fixes this image's image-wide facets",
-        ),
-        (
-            change_variants(&[("container", Some("true"))]),
-            "fixes this image's variants",
         ),
     ] {
         let error = plan(&f.root, request).unwrap_err();
