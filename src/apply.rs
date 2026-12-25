@@ -234,6 +234,8 @@ fn pending_record(image: &Image) -> Result<Option<PendingRecord>> {
 #[derive(Debug, Serialize)]
 pub(crate) struct TransactionStatus {
     pub revision: u64,
+    /// Preserved configuration files with a vendor copy to review.
+    pub config_updates: Vec<String>,
     pub pending: Option<PendingTransaction>,
     /// The signed release whose composition the image protects.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -302,6 +304,7 @@ pub(crate) fn transaction_status(path: &Path) -> Result<TransactionStatus> {
         .transpose()?;
     Ok(TransactionStatus {
         revision: settings.revision,
+        config_updates: settings.config_updates.into_keys().collect(),
         pending,
         release: settings.release,
     })
@@ -645,7 +648,7 @@ pub(crate) fn apply_to_image(
     let stage = image.stage()?;
     let after = if let Some(stage_packages) = live {
         check_live_plan(&checked, stage_packages)?;
-        next.settings.boot_revision = Some(base.settings.boot_revision());
+        next.settings.boot_revision = base.settings.boot_revision_after(next.settings.revision);
         AfterFiles::Live(systemd::LiveServices::plan(&checked, &base, &next).active_jobs()?)
     } else {
         AfterFiles::offline(&image.root, &checked)?
@@ -840,7 +843,7 @@ fn resume_pending(
         .context("rebuilding the pending state from the committed revision")?;
     plan.check_recovery_state(state, &next)?;
     let expected_boot_revision = if live {
-        Some(state.settings.boot_revision())
+        state.settings.boot_revision_after(next.settings.revision)
     } else {
         state.settings.boot_revision
     };

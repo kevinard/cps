@@ -300,6 +300,7 @@ if [ ! -f /volume/@captures/live-upgrade.json ]; then
     printf '%s\n' "$report" | $bb grep -F '"reboot_required": false'
     test "$(cps upgrade --stage --dry-run)" = 'Nothing to do.'
 
+    printf 'local\n' > /etc/cps-demo.conf
     # An upgrade staged before the live install must not lose the new package.
     . /etc/cps-btrfs-boot
     if cps boot activate --root /volume/@captures/trial/root --btrfs-volume /volume \
@@ -339,6 +340,17 @@ $bb grep -Fx "Would select $(newest_backup) for the next boot" /run/cps-rollback
 $bb grep -E '^  upgrade \(revision [0-9]+, 2 packages\)$' /run/cps-rollback-preview
 test "$($bb grep -c '^  .*(revision ' /run/cps-rollback-preview)" = 1
 echo 'CPS_VM_SYSTEM: a rollback undoes a live upgrade'
+
+# The live upgrade kept the edited configuration. Review it in place.
+cps status | $bb grep -Fx 'Configuration updates to review: 1. Run cps config list.'
+cps config list | $bb grep -F 'etc/cps-demo.conf'
+backup=$(newest_backup)
+cps config resolve --yes --take vendor /etc/cps-demo.conf
+test "$($bb cat /etc/cps-demo.conf)" = 2.0.0-0
+test "$(newest_backup)" = "$backup"
+if cps status | $bb grep -F 'Configuration updates to review'; then exit 1; fi
+cps verify --root /
+echo 'CPS_VM_SYSTEM: resolved a configuration update on the running system'
 
 $bb cp /repository/catalog-base-upgrade /repository/current
 code=0

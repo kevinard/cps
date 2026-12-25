@@ -186,6 +186,16 @@ impl Settings {
         self.boot_revision.unwrap_or(self.revision)
     }
 
+    /// The `boot_revision` to record when a live change moves this root to
+    /// `revision`. A change that keeps the revision keeps the record too.
+    pub(crate) fn boot_revision_after(&self, revision: u64) -> Option<u64> {
+        if revision == self.revision {
+            self.boot_revision
+        } else {
+            Some(self.boot_revision())
+        }
+    }
+
     pub(crate) fn as_boot_parent(&self) -> BootParent {
         BootParent {
             id: self.id.clone(),

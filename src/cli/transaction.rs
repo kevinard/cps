@@ -1,5 +1,8 @@
 use super::args::parse_repository;
-use super::{Exit, args::Image, args::Target, output::print_json, output::write_package_changes};
+use super::{
+    Exit, args::Image, args::Target, change::print_applied, output::print_json,
+    output::write_package_changes,
+};
 use crate::system::System;
 use crate::{
     Plan, abort_transaction, apply, fetch_plan_with_archives, repair_pending_transaction,
@@ -280,10 +283,10 @@ fn apply_saved_system_plan(config: &Path, plan: crate::Plan, dry_run: bool) -> R
             let root = system.prepare_recovery(&held, &change)?;
             println!("Prepared recovery root {}", root.display());
         }
-        _ => match system.apply(&held, &change)? {
-            Some(id) => println!("Prepared {id}. Reboot when ready to use the new system."),
-            None => println!("Changes are available now."),
-        },
+        _ => print_applied(
+            system.apply(&held, &change)?.as_deref(),
+            change.saved_plan(),
+        ),
     }
     Ok(())
 }
@@ -377,7 +380,7 @@ fn print_image_status(root: &Path, json: bool) -> Result<()> {
     let Some(pending) = status.pending else {
         writeln!(out, "Image revision {}", status.revision)?;
         writeln!(out, "No pending transaction")?;
-        return Ok(());
+        return write_config_updates(&mut out, &status.config_updates);
     };
     writeln!(out, "{}", pending.plan_summary)?;
     writeln!(
@@ -404,6 +407,17 @@ fn print_image_status(root: &Path, json: bool) -> Result<()> {
         writeln!(
             out,
             "Recover with cps resume{option}, or undo with cps abort{option}"
+        )?;
+    }
+    Ok(())
+}
+
+fn write_config_updates(out: &mut impl Write, updates: &[String]) -> Result<()> {
+    if !updates.is_empty() {
+        writeln!(
+            out,
+            "Configuration updates to review: {}. Run cps config list.",
+            updates.len()
         )?;
     }
     Ok(())
@@ -499,6 +513,7 @@ fn print_system_status(system: &System, json: bool) -> Result<()> {
     } else {
         writeln!(out, "No reboot pending.")?;
     }
+    write_config_updates(&mut out, &status.config_updates)?;
     if let Some(prefetched) = prefetched_upgrade {
         writeln!(out, "{}", format_prefetched_upgrade_line(&prefetched))?;
     }

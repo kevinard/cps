@@ -51,8 +51,8 @@ each mirror cache was refreshed, so a stale cache does not look like an
 up-to-date image.
 
 Settings commands (`freeze`, `unfreeze`, `mark`, `facet set`, `variant set`,
-`mediator set`) also accept `--root`, while `config resolve`,
-`install --profile`, and `install --lock` always require `--root`. To
+`mediator set`, `config resolve`) also accept `--root`, while
+`install --profile` and `install --lock` always require it. To
 initialize an image without writing `image.kdl`, pass `--repo` and
 `--trust-root` directly to `cps image create` (see
 [cps-image(1)](../reference/man/cps-image.1)).

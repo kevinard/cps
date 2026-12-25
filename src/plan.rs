@@ -587,6 +587,16 @@ impl Plan {
             || self.kernel_install.is_some()
     }
 
+    /// Whether to back up the running root before applying the plan live.
+    ///
+    /// A repair or revert restores package files on a root that fails
+    /// verification, so its snapshot could not boot as known-good. Resolving
+    /// a configuration update changes at most one file under `/etc`, and
+    /// keeps the revision that a backup is named after.
+    pub(crate) fn needs_backup(&self) -> bool {
+        self.has_changes() && !self.is_recovery() && self.config_update_revision.is_none()
+    }
+
     pub(crate) fn deferred_publishers(&self) -> &BTreeSet<String> {
         &self.deferred_publishers
     }
@@ -959,6 +969,14 @@ impl Plan {
             "publisher configuration changed after this plan was saved; generate a new plan"
         );
         Ok(())
+    }
+
+    /// How many vendor configuration files the plan stages for review.
+    pub(crate) fn staged_config_updates(&self) -> usize {
+        self.writes
+            .iter()
+            .filter(|write| is_config_update(&write.path) && write.replaces_file())
+            .count()
     }
 
     pub(crate) fn config_payload(&self) -> Option<(String, &Node)> {

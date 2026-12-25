@@ -82,7 +82,7 @@
 .B Arguments
 .TP
 .B \&<PATH>
-\&Path relative to the image root
+\&Preserved configuration file, absolute or relative to the image root
 .PP
 .B Options
 .TP
@@ -101,14 +101,8 @@
 .B \&\-\-save\-plan <PLAN>
 \&Save the exact transaction plan, for `cps status \-\-plan` or a later `cps apply`
 .TP
-.B \&\-\-no\-recommends
-\&Skip recommended packages when resolving the transaction
-.TP
-.B \&\-\-stage
-\&Stage the change in a new Btrfs trial boot environment, or for repair and revert a verified recovery root, instead of changing the running root
-.TP
 .B \&\-\-take <TAKE>
-\&[possible values: local, vendor]
+\&Which copy to keep [possible values: local, vendor]
 .TP
 .B \&\-h, \-\-help
 \&Print help
