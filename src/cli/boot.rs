@@ -6,9 +6,9 @@ use super::{
 };
 use crate::system::{self, System};
 use crate::{
-    Activation, BootImage, SbomFormat, capture_boot_environment, create_boot_image, create_image,
-    destroy_btrfs_boot_environment, export_image_sbom, export_lock_sbom, list_boot_environments,
-    mount_boot_environment, pinned_publisher, rename_boot_environment,
+    Activation, BootImage, Rollback, SbomFormat, capture_boot_environment, create_boot_image,
+    create_image, destroy_btrfs_boot_environment, export_image_sbom, export_lock_sbom,
+    list_boot_environments, mount_boot_environment, pinned_publisher, rename_boot_environment,
     rollback_btrfs_boot_environment, stage_btrfs_boot_environment, unmount_boot_environment,
 };
 use anyhow::{Context, Result, ensure};
@@ -246,11 +246,11 @@ pub(super) enum BootCommand {
         /// Path where the environment was mounted
         path: PathBuf,
     },
-    /// Activate the recorded fallback of the configured default for the next boot
+    /// Undo the last change by selecting the environment from before it for the next boot
     Rollback {
         #[command(flatten)]
         location: BootLocation,
-        /// Compare the configured default with the fallback without changing boot selection
+        /// Show what would be selected and what it undoes without changing boot selection
         #[arg(short = 'n', long)]
         dry_run: bool,
         /// Include managed file actions and ownership in the preview. Requires --dry-run.
@@ -682,7 +682,8 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
     Ok(Exit::Ok)
 }
 
-/// Select a known-good environment, or the recorded fallback, for the next boot.
+/// Select a known-good environment, or without one the environment from
+/// before the last change, for the next boot.
 fn select_boot_environment(
     location: BootLocation,
     environment: Option<&str>,
@@ -692,18 +693,61 @@ fn select_boot_environment(
 ) -> Result<()> {
     let (esp, volume) = location.resolve()?;
     if dry_run {
-        let (target, diff) = crate::preview_btrfs_rollback(&esp, &volume, environment, paths)?;
+        let (rollback, diff) = crate::preview_btrfs_rollback(&esp, &volume, environment, paths)?;
         if json {
-            print_json(&serde_json::json!({"target": target, "diff": diff}))?;
+            let mut preview = serde_json::json!({"target": rollback.id, "diff": diff});
+            if environment.is_none() {
+                preview["undone"] = rollback
+                    .undone
+                    .iter()
+                    .map(|change| {
+                        serde_json::json!({
+                            "plan_id": change.plan_id,
+                            "revision": change.revision,
+                            "operation": change.operation,
+                        })
+                    })
+                    .collect();
+            }
+            print_json(&preview)?;
         } else {
-            println!("Would select {target} for the next boot");
+            println!("Would select {} for the next boot", rollback.id);
+            print_undone(&rollback);
             print_image_diff(&diff, false)?;
         }
     } else {
-        let id = rollback_btrfs_boot_environment(&esp, &volume, environment)?;
-        println!("Selected {id} for the next boot");
+        let rollback = rollback_btrfs_boot_environment(&esp, &volume, environment)?;
+        println!("Selected {} for the next boot", rollback.id);
+        print_undone(&rollback);
     }
     Ok(())
+}
+
+/// List the changes that a rollback undoes, newest first.
+fn print_undone(rollback: &Rollback) {
+    const SHOWN: usize = 10;
+    if rollback.undone.is_empty() {
+        return;
+    }
+    println!("This undoes:");
+    for change in rollback.undone.iter().take(SHOWN) {
+        let packages = change
+            .details
+            .as_ref()
+            .map_or(0, |details| details.package_changes.len());
+        let packages = match packages {
+            0 => String::new(),
+            1 => ", 1 package".to_owned(),
+            count => format!(", {count} packages"),
+        };
+        println!(
+            "  {} (revision {}{packages})",
+            change.operation, change.revision
+        );
+    }
+    if let Some(more @ 1..) = rollback.undone.len().checked_sub(SHOWN) {
+        println!("  and {more} earlier; see `cps history`");
+    }
 }
 
 /// Select the trial prepared for `plan_id`, or preview the selection.

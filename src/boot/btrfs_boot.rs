@@ -513,7 +513,7 @@ pub(crate) fn rollback_btrfs_boot_environment(
     esp: &Path,
     volume: &Path,
     id: Option<&str>,
-) -> Result<String> {
+) -> Result<systemd_boot::Rollback> {
     let volume = BtrfsVolume::open(volume)?;
     systemd_boot::rollback(esp, id, &volume)
 }
@@ -524,7 +524,7 @@ pub(crate) fn preview_btrfs_rollback(
     volume: &Path,
     id: Option<&str>,
     paths: bool,
-) -> Result<(String, crate::ImageDiff)> {
+) -> Result<(systemd_boot::Rollback, crate::ImageDiff)> {
     systemd_boot::preview_btrfs_rollback(esp, &BtrfsVolume::open(volume)?, id, paths)
 }
 

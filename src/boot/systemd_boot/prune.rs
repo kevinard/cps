@@ -8,11 +8,11 @@ use rustix::fs::FlockOperation;
 use super::{
     EspSession, Inventory, NO_SELECTION, destroy,
     policy::{BootEntry, LoaderPolicy},
-    require_readable, rollback,
+    require_readable, rollback, undo,
 };
 use crate::{
     boot::btrfs_boot::{BtrfsRecord, BtrfsVolume},
-    image::root::Root,
+    image::{Image, root::Root},
 };
 
 /// Why prune removes an environment.
@@ -50,7 +50,9 @@ pub(crate) struct TrialDiscard {
 /// Failed and abandoned trials are always removed. With `keep`, known-good
 /// unnamed environments beyond the `keep` most recent are removed as well. The
 /// running, selected and default environments and their recorded fallbacks
-/// are never candidates, and each removal repeats every `cps boot destroy` check.
+/// are never candidates, nor are the environments from before the last change
+/// and the latest upgrade of the running root. Each removal repeats every
+/// `cps boot destroy` check.
 ///
 /// `staged` names the root that the caller's transaction stages into. A
 /// trial booting that root is an interrupted activation that the caller
@@ -265,7 +267,16 @@ fn plan(
         })?,
         None => None,
     };
-    let protected = protected(volume.running()?, firmware_trial, staged_trial);
+    let running = volume.running()?;
+    let undo = match &running {
+        Some((id, _)) => {
+            let upgraded = Image::open_query(Path::new("/"))?.last_upgrade_base()?;
+            undo_targets(&entries, id, upgraded)
+        }
+        None => Vec::new(),
+    };
+    let mut protected = protected(running, firmware_trial, staged_trial);
+    protected.extend(undo);
     let entries: Vec<_> = entries.into_iter().filter(on_volume).collect();
     for (id, kind) in candidates(&entries, &policy, &protected, keep)? {
         let entry = entries.iter().find(|entry| entry.id == id);
@@ -293,6 +304,26 @@ fn resumable_trial<'a>(
         }
     }
     Ok(None)
+}
+
+/// The environments that undo the last change to the running root and its
+/// latest upgrade, which started from the `upgraded` image and revision.
+/// Backups of smaller changes made since must not push the latter out.
+fn undo_targets(
+    entries: &[BootEntry],
+    running: &str,
+    upgraded: Option<(String, u64)>,
+) -> Vec<String> {
+    let last = entries
+        .iter()
+        .find(|entry| entry.id == running)
+        .and_then(|current| undo::undo_target(current, None, entries).ok());
+    let upgrade = upgraded.and_then(|(image, revision)| undo::backup_of(entries, &image, revision));
+    [last, upgrade]
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.id.clone())
+        .collect()
 }
 
 /// Environments that prune never removes, with the fallbacks they record:
@@ -434,7 +465,7 @@ fn exhausted_name(id: &str, name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boot::systemd_boot::policy::BootRoot;
+    use crate::boot::systemd_boot::policy::{self, BootRoot};
 
     fn entry(revision: u64, parent: Option<u64>, tries: Option<u32>) -> BootEntry {
         BootEntry {
@@ -529,6 +560,38 @@ mod tests {
                 (8, BootRemoval::KnownGood)
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn small_changes_do_not_evict_the_backup_from_before_an_upgrade() -> Result<()> {
+        let image = |revision: u64| {
+            let id = id(revision);
+            policy::entry_identity(&id).unwrap().0.to_owned()
+        };
+        // The running root 5 was upgraded live at revision 6, and changed
+        // again three times. Root 20 is a newer one it was rolled back from.
+        let mut entries: Vec<_> = [3, 6, 7, 8, 9, 20]
+            .into_iter()
+            .map(|revision| entry(revision, None, None))
+            .chain([entry(5, Some(3), None)])
+            .collect();
+        for backup in &mut entries[1..5] {
+            let directory = crate::boot::backup_directory(&image(5), backup.revision);
+            backup.btrfs.path = format!("@environments/{directory}/root");
+        }
+        let undo = undo_targets(&entries, &id(5), Some((image(5), 6)));
+        assert_eq!(undo, [id(9), id(6)]);
+        let mut kept = protected(Some((id(5), Some(id(3)))), None, None);
+        kept.extend(undo);
+        let policy = LoaderPolicy::pinned(&id(5));
+        assert_eq!(
+            removed(&candidates(&entries, &policy, &kept, Some(1))?),
+            [(7, BootRemoval::KnownGood), (8, BootRemoval::KnownGood)]
+        );
+        // A staged upgrade left no backup; its base is the recorded parent.
+        let undo = undo_targets(&entries[..1], &id(3), Some((image(4), 2)));
+        assert!(undo.is_empty());
         Ok(())
     }
 

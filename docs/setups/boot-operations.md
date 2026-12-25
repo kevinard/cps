@@ -90,13 +90,20 @@ A trial prepared with `cps apply --no-select` has no boot entry until
 
 ## Roll back
 
-Return to the recorded fallback of your current selection (or running direct
-UEFI trial), or select any specific known-good environment by name or ID:
+Undo the last change, or select any specific known-good environment by name or
+ID:
 
 ```sh
 sudo cps boot rollback
 sudo cps boot activate "$environment"
 ```
+
+`boot rollback` starts from your current selection (or running direct UEFI
+trial). It selects the backup from before the last live change to that
+environment or, if there is none, the environment a staged change replaced, and
+lists the changes it undoes. After booting a backup, running it again goes back
+one more change. With `live-backup=#false`, live changes leave no backup, so a
+rollback can undo several at once.
 
 Before changing boot selection, CPS verifies the target's ESP boot file
 digests, Btrfs subvolume identity, image revision, and managed files (using

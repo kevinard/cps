@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Transaction;
@@ -150,32 +153,59 @@ impl Image {
 }
 
 fn read(root: &Path, plan: Option<&str>, limit: u32) -> Result<Vec<HistoryEntry>> {
-    let image = Image::open_query(root)?;
-    let settings = image.settings()?;
-    let mut statement = image.db.prepare(
-        "SELECT h.plan, h.revision, d.data, d.sha256 FROM history h
+    Image::open_query(root)?.history(plan, limit)
+}
+
+impl Image {
+    /// The transactions of this root that `older` does not have, newest first.
+    pub(crate) fn changes_since(&self, older: &Self) -> Result<Vec<HistoryEntry>> {
+        let known: BTreeSet<_> = older
+            .history(None, u32::MAX)?
+            .into_iter()
+            .map(|entry| entry.plan_id)
+            .collect();
+        let mut changes = self.history(None, u32::MAX)?;
+        changes.retain(|entry| !known.contains(&entry.plan_id));
+        Ok(changes)
+    }
+
+    /// The image and revision that the latest upgrade started from.
+    pub(crate) fn last_upgrade_base(&self) -> Result<Option<(String, u64)>> {
+        Ok(self
+            .history(None, u32::MAX)?
+            .into_iter()
+            .filter_map(|entry| entry.details)
+            .find(|details| matches!(details.request, Request::Update | Request::UpdateProfile))
+            .map(|details| (details.base_image, details.base_revision)))
+    }
+
+    fn history(&self, plan: Option<&str>, limit: u32) -> Result<Vec<HistoryEntry>> {
+        let settings = self.settings()?;
+        let mut statement = self.db.prepare(
+            "SELECT h.plan, h.revision, d.data, d.sha256 FROM history h
          LEFT JOIN transaction_details d ON d.plan=h.plan
          WHERE (?1 IS NULL OR h.plan=?1) ORDER BY h.revision DESC, h.rowid DESC LIMIT ?2",
-    )?;
-    let mut rows = statement.query((plan, limit))?;
-    let mut history = Vec::new();
-    while let Some(row) = rows.next()? {
-        let plan_id: String = row.get(0)?;
-        validate_digest(&plan_id).context("invalid committed plan digest")?;
-        let revision: u64 = row.get(1)?;
-        ensure!(
-            revision <= settings.revision,
-            "committed transaction exceeds the image revision"
-        );
-        let data: String = row.get(2)?;
-        let hash: String = row.get(3)?;
-        let checked = checked_details(&plan_id, revision, &data, &hash)?;
-        history.push(HistoryEntry {
-            plan_id,
-            revision,
-            operation: checked.operation,
-            details: checked.details,
-        });
+        )?;
+        let mut rows = statement.query((plan, limit))?;
+        let mut history = Vec::new();
+        while let Some(row) = rows.next()? {
+            let plan_id: String = row.get(0)?;
+            validate_digest(&plan_id).context("invalid committed plan digest")?;
+            let revision: u64 = row.get(1)?;
+            ensure!(
+                revision <= settings.revision,
+                "committed transaction exceeds the image revision"
+            );
+            let data: String = row.get(2)?;
+            let hash: String = row.get(3)?;
+            let checked = checked_details(&plan_id, revision, &data, &hash)?;
+            history.push(HistoryEntry {
+                plan_id,
+                revision,
+                operation: checked.operation,
+                details: checked.details,
+            });
+        }
+        Ok(history)
     }
-    Ok(history)
 }
