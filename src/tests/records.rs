@@ -144,9 +144,6 @@ fn persisted_records_keep_their_shapes() -> Result<()> {
             facets: BTreeMap::from([("doc".into(), Some(true)), ("devel".into(), None)]),
             with_dependencies: true,
         },
-        Request::ChangeVariant {
-            variants: BTreeMap::from([("gpu".into(), Some("amd".into()))]),
-        },
         Request::SetMediator {
             group: "sh".into(),
             provider: Some("system/bash".into()),

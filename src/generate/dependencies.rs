@@ -34,7 +34,7 @@ type Package<'a> = (&'a str, &'a Version, &'a str);
 /// Publication generates shared-library capabilities itself. This review
 /// shows them with their providers in the pinned catalogs and suggests
 /// path-based `require` lines for what it cannot generate: ELF interpreters,
-/// shebang interpreters, path-named libraries, and facet or variant content.
+/// shebang interpreters, path-named libraries, and facet content.
 pub(crate) fn suggest_dependencies(
     proto: &Path,
     manifest: &Path,

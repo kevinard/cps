@@ -57,7 +57,43 @@ fn machine(arch: &str) -> Option<u16> {
     }
 }
 
+/// Whether a package ships compiled code for `arch`, 32-bit x86 included:
+/// ELF objects, or static archives of them.
+pub(crate) fn ships_compiled(root: &Root, manifest: &Manifest, arch: &str) -> Result<bool> {
+    for path in manifest.payload_paths() {
+        let file = root.file(path)?;
+        let data = ReadCache::new(&file);
+        let compiled = match data.read_bytes_at(0, 8) {
+            Ok(magic) if magic == b"!<arch>\n" => ArchiveFile::parse(&data)
+                .with_context(|| format!("reading static archive {path}"))?
+                .members()
+                .filter_map(|member| member.ok())
+                .any(|member| {
+                    let (offset, length) = member.file_range();
+                    runs_on(data.range(offset, length), arch)
+                }),
+            _ => runs_on(&data, arch),
+        };
+        if compiled {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn runs_on<'a, R: ReadRef<'a>>(data: R, arch: &str) -> bool {
+    elf_header(data).is_some_and(|(_, _, machine_type)| {
+        Some(machine_type) == machine(arch) || (arch == "x86_64" && machine_type == elf::EM_386)
+    })
+}
+
 fn native_elf<'a, R: ReadRef<'a>>(data: R, arch: &str) -> Option<(object::File<'a, R>, u16)> {
+    let (file, header_type, machine_type) = elf_header(data)?;
+    (Some(machine_type) == machine(arch)).then_some((file, header_type))
+}
+
+/// An ELF object with its `e_type` and `e_machine`.
+fn elf_header<'a, R: ReadRef<'a>>(data: R) -> Option<(object::File<'a, R>, u16, u16)> {
     if data.read_bytes_at(0, 4).ok()? != b"\x7fELF" {
         return None;
     }
@@ -72,7 +108,7 @@ fn native_elf<'a, R: ReadRef<'a>>(data: R, arch: &str) -> Option<(object::File<'
         object::File::Elf32(file) => file.elf_header().e_machine.get(file.endian()),
         _ => return None,
     };
-    (Some(machine_type) == machine(arch)).then_some((file, header_type))
+    Some((file, header_type, machine_type))
 }
 
 fn has_debug<'a, R: ReadRef<'a>>(file: &object::File<'a, R>) -> bool {
@@ -159,7 +195,7 @@ pub(crate) fn plan(
                 path,
                 owner: file_owner,
                 group: file_group,
-                variants,
+                architecture,
                 ..
             } = action
             else {
@@ -209,7 +245,7 @@ pub(crate) fn plan(
                     group: file_group.clone(),
                     preserve: false,
                     facet: Some(DEBUG_FACET.into()),
-                    variants: variants.clone(),
+                    architecture: architecture.clone(),
                     sha256: None,
                     size: None,
                     capabilities: None,
@@ -413,6 +449,27 @@ mod tests {
             inspect(&archive, arch, "libplain.a")?,
             Some(Symbols::Linkable)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_native_code_ties_a_package_to_its_architecture() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        let ships = |bytes: &[u8]| -> Result<bool> {
+            std::fs::write(dir.path().join("payload"), bytes)?;
+            let manifest = crate::kdl_format::parse_manifest(
+                "schema-version 1 kind=\"package-manifest\"\n\
+                 package \"test/payload\" publisher=\"canopa\" version=\"1.0.0-0\" {\n\
+                 file \"payload\" mode=\"0644\"\n}\n",
+            )?;
+            ships_compiled(&root, &manifest, "x86_64")
+        };
+        assert!(ships(&relocatable_with_debug("x86_64"))?);
+        // Firmware for another processor is data.
+        assert!(!ships(&relocatable_with_debug("aarch64"))?);
+        assert!(!ships(b"#!/bin/sh\n")?);
+        assert!(!ships(b"")?);
         Ok(())
     }
 }

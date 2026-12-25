@@ -602,7 +602,7 @@ fn resolve_toolchain(
         true,
         |installed| {
             select_paths(
-                crate::model::Selection::arch(&recipe.arch, &BTreeMap::new()),
+                crate::model::Selection::image(&recipe.arch, &BTreeMap::new()),
                 &BTreeMap::new(),
                 crate::model::Ownership::Named,
                 installed,
@@ -866,6 +866,16 @@ fn run(
                     .validate(false)
                     .with_context(|| format!("adding debug information to {}", manifest.name))?;
             }
+        }
+    }
+    // Portable packages keep no architecture, so any image can install them.
+    for manifest in &mut manifests {
+        if manifest.architecture.is_none() && strip::ships_compiled(&root, manifest, &recipe.arch)?
+        {
+            manifest.architecture = Some(recipe.arch.clone());
+            manifest
+                .validate(false)
+                .with_context(|| format!("recording the architecture of {}", manifest.name))?;
         }
     }
     let paths: BTreeSet<&str> = manifests.iter().flat_map(Manifest::payload_paths).collect();

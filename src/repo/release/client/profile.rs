@@ -104,7 +104,6 @@ pub(crate) fn sync_profile_with_payloads(
             state.publishers.release_profile() == Some(name)
                 && state.settings.arch == definition.arch
                 && state.settings.facets == definition.policy.facets
-                && state.settings.variants == definition.policy.variants
                 && state
                     .publishers
                     .signed_publishers()
@@ -354,7 +353,7 @@ fn check_composition(
     }
     let installed = candidates.replay(profile)?;
     let paths = profile_paths(
-        crate::model::Selection::image(&profile.architecture, &profile.variants, &profile.facets),
+        crate::model::Selection::image(&profile.architecture, &profile.facets),
         &installed,
     )?;
     if let Some(payloads) = payloads {

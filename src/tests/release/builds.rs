@@ -369,6 +369,16 @@ package "runtime/libcc" publisher="canopa" {
             3
         );
     }
+    // CPS now records the architecture, which this admitted build predates.
+    let rebuilt = work.join("rebuilt");
+    copy_tree(&bundle, &rebuilt)?;
+    let mut recorded = manifests[1].clone();
+    recorded.architecture = Some("x86_64".into());
+    fs::write(
+        rebuilt.join("manifests/runtime/libcc.kdl"),
+        manifest_text(&recorded),
+    )?;
+    crate::verify_rebuild(&f.repo, "canopa", &f.trust, runtime, None, &rebuilt, None)?;
     let error = crate::verify_rebuild(&f.repo, "canopa", &f.trust, runtime, None, &tampered, None)
         .unwrap_err();
     assert!(format!("{error:#}").contains("differs from its template"));

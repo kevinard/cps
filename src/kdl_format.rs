@@ -12,9 +12,9 @@ use crate::{
     boot::kernel::Kernel,
     image::accounts,
     model::{
-        ARCH_VARIANT, Action, Dependency, DependencyTarget, ImagePolicy, MANIFEST_FORMAT, Manifest,
-        NIL_UUID, OptionalDependency, Track, is_uuid, validate_digest, validate_name,
-        validate_package_pattern, validate_publisher, validate_variant,
+        Action, Dependency, DependencyTarget, ImagePolicy, MANIFEST_FORMAT, Manifest, NIL_UUID,
+        OptionalDependency, Track, is_uuid, validate_digest, validate_name,
+        validate_package_pattern, validate_publisher,
     },
     repo::read_limited,
     systemd::Action as SystemdAction,
@@ -98,10 +98,6 @@ impl Kind {
     }
 }
 
-/// Action properties named `variant.NAME` select by variant.
-const VARIANT_PREFIX: &str = "variant.";
-const VARIANT_PROPERTY: &str = "variant.*";
-
 struct Fields<'a> {
     args: Vec<&'a KdlValue>,
     properties: BTreeMap<&'a str, &'a KdlValue>,
@@ -128,12 +124,7 @@ impl<'a> Fields<'a> {
                 "type annotations are unsupported on {name} values"
             );
             if let Some(key) = entry.name().map(|key| key.value()) {
-                ensure!(
-                    properties.contains(&key)
-                        || (key.starts_with(VARIANT_PREFIX)
-                            && properties.contains(&VARIANT_PROPERTY)),
-                    "unknown {name} property {key}"
-                );
+                ensure!(properties.contains(&key), "unknown {name} property {key}");
                 ensure!(
                     fields.properties.insert(key, entry.value()).is_none(),
                     "duplicate {name} property {key}"
@@ -185,27 +176,6 @@ impl<'a> Fields<'a> {
             .transpose()
     }
 
-    /// Read `architecture=` and `variant.NAME=` selectors. Values are strings, and `#true` or
-    /// `#false` stand for "true" or "false".
-    fn variants(&self) -> Result<BTreeMap<String, String>> {
-        let mut variants = BTreeMap::new();
-        for (&key, value) in &self.properties {
-            let name = if key == "architecture" {
-                ARCH_VARIANT
-            } else if let Some(name) = key.strip_prefix(VARIANT_PREFIX) {
-                name
-            } else {
-                continue;
-            };
-            let value = variant_value(value).with_context(|| format!("invalid {key}"))?;
-            ensure!(
-                variants.insert(name.to_owned(), value).is_none(),
-                "architecture and variant.architecture select the same variant"
-            );
-        }
-        Ok(variants)
-    }
-
     /// An owner or group name, `root` unless the node names another.
     fn account(&self, key: &str) -> Result<String> {
         Ok(self
@@ -217,16 +187,6 @@ impl<'a> Fields<'a> {
 /// Whether a facet rule key carries more package scopes than its node declares.
 fn name_has_scope(key: &str, package: bool) -> bool {
     key.matches(':').count() > usize::from(package)
-}
-
-fn variant_value(value: &KdlValue) -> Result<String> {
-    if let Some(value) = value.as_bool() {
-        return Ok(value.to_string());
-    }
-    value
-        .as_string()
-        .map(str::to_owned)
-        .context("variant values must be strings, #true, or #false")
 }
 
 fn schema(doc: &KdlDocument, kind: Kind) -> Result<()> {
@@ -420,7 +380,7 @@ fn parse_trigger(node: &KdlNode) -> Result<Trigger> {
         for key in node.entries().iter().filter_map(|entry| entry.name()) {
             let key = key.value();
             ensure!(
-                !matches!(key, "facet" | "architecture") && !key.starts_with(VARIANT_PREFIX),
+                !matches!(key, "facet" | "architecture"),
                 "triggers cannot carry {key} selectors: a trigger follows the selection of its handler file"
             );
         }
@@ -483,7 +443,7 @@ fn parse_target(node: &KdlNode) -> Result<DependencyTarget> {
     })
 }
 
-/// Refuse facet and variant selectors on dependencies with an explanation.
+/// Refuse facet and architecture selectors on dependencies with an explanation.
 fn reject_selectors(node: &KdlNode) -> Result<()> {
     let nodes =
         std::iter::once(node).chain(node.children().into_iter().flat_map(KdlDocument::nodes));
@@ -491,8 +451,8 @@ fn reject_selectors(node: &KdlNode) -> Result<()> {
         for key in node.entries().iter().filter_map(|entry| entry.name()) {
             let key = key.value();
             ensure!(
-                !matches!(key, "facet" | "architecture") && !key.starts_with(VARIANT_PREFIX),
-                "dependencies cannot carry {key} selectors: facets and variants select files within installed packages and never change which packages are installed"
+                !matches!(key, "facet" | "architecture"),
+                "dependencies cannot carry {key} selectors: facets and architectures select files within installed packages and never change which packages are installed"
             );
         }
     }
@@ -551,40 +511,25 @@ fn parse_action(node: &KdlNode) -> Result<Action> {
             "group",
             "architecture",
             "facet",
-            VARIANT_PROPERTY,
             "preserve",
             "original-name",
             "sha256",
             "size",
             "capabilities",
         ],
-        "dir" => &[
-            "mode",
-            "owner",
-            "group",
-            "architecture",
-            "facet",
-            VARIANT_PROPERTY,
-        ],
-        "hardlink" => &["target", "architecture", "facet", VARIANT_PROPERTY],
-        _ => &[
-            "target",
-            "owner",
-            "group",
-            "architecture",
-            "facet",
-            VARIANT_PROPERTY,
-        ],
+        "dir" => &["mode", "owner", "group", "architecture", "facet"],
+        "hardlink" => &["target", "architecture", "facet"],
+        _ => &["target", "owner", "group", "architecture", "facet"],
     };
     let fields = Fields::read(node, 1, props, false)?;
     let path = fields.string_arg(0)?;
-    let variants = fields.variants()?;
+    let architecture = fields.string("architecture")?;
     let facet = fields.string("facet")?;
     if name == "hardlink" {
         return Ok(Action::Hardlink {
             path,
             target: fields.required_string("target")?,
-            variants,
+            architecture,
             facet,
         });
     }
@@ -595,7 +540,7 @@ fn parse_action(node: &KdlNode) -> Result<Action> {
             path,
             owner,
             group,
-            variants,
+            architecture,
             facet,
             mode: fields.required_string("mode")?,
             preserve: fields
@@ -617,7 +562,7 @@ fn parse_action(node: &KdlNode) -> Result<Action> {
             path,
             owner,
             group,
-            variants,
+            architecture,
             facet,
             mode: fields.required_string("mode")?,
         },
@@ -625,7 +570,7 @@ fn parse_action(node: &KdlNode) -> Result<Action> {
             path,
             owner,
             group,
-            variants,
+            architecture,
             facet,
             target: fields.required_string("target")?,
         },
@@ -815,12 +760,8 @@ pub(crate) fn manifest_text(manifest: &Manifest) -> String {
         if let Some(facet) = selectors.facet {
             node.insert("facet", facet);
         }
-        for (name, value) in selectors.variants {
-            if name == ARCH_VARIANT {
-                node.insert("architecture", value.as_str());
-            } else {
-                node.insert(format!("{VARIANT_PREFIX}{name}").as_str(), value.as_str());
-            }
+        if let Some(arch) = selectors.arch {
+            node.insert("architecture", arch);
         }
         children.push(node);
     }
@@ -1512,20 +1453,6 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                 ensure!(!has_unattended_upgrade, "duplicate unattended-upgrade node");
                 has_unattended_upgrade = true;
                 config.unattended_upgrade = parse_unattended_upgrade(node)?;
-            }
-            "variant" => {
-                let fields = Fields::read(node, 2, &[], false)?;
-                let name = fields.string_arg(0)?;
-                let value = variant_value(fields.args[1])?;
-                validate_variant(&name, &value)?;
-                ensure!(
-                    name != ARCH_VARIANT,
-                    "set the architecture variant with the architecture node"
-                );
-                ensure!(
-                    config.policy.variants.insert(name.clone(), value).is_none(),
-                    "duplicate variant {name}"
-                );
             }
             name => bail!("unknown image configuration node {name}"),
         }

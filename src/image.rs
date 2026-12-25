@@ -106,8 +106,6 @@ pub(crate) struct Settings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub package_facets: PackageFacets,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub variants: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) mediators: BTreeMap<String, String>,
     /// The user and group that own the image state. A user other than root
     /// owns every file of its image; see [`Settings::ownership`]. An opened
@@ -204,11 +202,10 @@ impl Settings {
         }
     }
 
-    /// The facet and variant policy that selects package actions.
+    /// The facet policy that selects package actions.
     pub(crate) fn selection(&self) -> Selection<'_> {
         Selection {
             arch: &self.arch,
-            variants: &self.variants,
             facets: &self.facets,
             packages: &self.package_facets,
         }
@@ -218,14 +215,12 @@ impl Settings {
         ImagePolicy {
             facets: self.facets.clone(),
             package_facets: self.package_facets.clone(),
-            variants: self.variants.clone(),
         }
     }
 
     pub(crate) fn set_policy(&mut self, policy: ImagePolicy) {
         self.facets = policy.facets;
         self.package_facets = policy.package_facets;
-        self.variants = policy.variants;
     }
 
     pub(crate) fn next_revision(&self) -> Result<u64> {
@@ -945,7 +940,6 @@ fn initialize(
         arch: arch.to_owned(),
         facets: policy.facets,
         package_facets: policy.package_facets,
-        variants: policy.variants,
         mediators: BTreeMap::new(),
         uid: geteuid().as_raw(),
         gid: getegid().as_raw(),

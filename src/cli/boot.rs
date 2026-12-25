@@ -26,10 +26,10 @@ pub(super) enum ImageCommand {
         /// Directory to initialize
         #[arg(long, value_name = "IMAGE")]
         root: PathBuf,
-        /// Image configuration with publishers, architecture, facets, and variants
+        /// Image configuration with publishers, architecture, and facets
         #[arg(
             long,
-            conflicts_with_all = ["repo", "trust_root", "arch", "facet", "variant"]
+            conflicts_with_all = ["repo", "trust_root", "arch", "facet"]
         )]
         config: Option<PathBuf>,
         /// Initialize with the publisher layout and bootstrap catalog of this lock
@@ -60,9 +60,6 @@ pub(super) enum ImageCommand {
         /// Apply the per-package --facet rules to each package's installed dependencies too
         #[arg(long, requires = "facet")]
         with_dependencies: bool,
-        /// Set a variant other than arch, such as container=true
-        #[arg(long, value_name = "NAME=VALUE")]
-        variant: Vec<String>,
     },
     /// Hand an image that an unprivileged user built to root
     Adopt {
@@ -524,11 +521,6 @@ fn print_image_diff(diff: &crate::ImageDiff, json: bool) -> Result<()> {
         package_rules(&diff.after.package_facets),
     )?;
     changed(
-        "Variants",
-        rules(&diff.before.variants),
-        rules(&diff.after.variants),
-    )?;
-    changed(
         "Mediator preferences",
         rules(&diff.before.mediators),
         rules(&diff.after.mediators),
@@ -603,7 +595,6 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
             arch,
             facet,
             with_dependencies,
-            variant,
         } => {
             let id = match (config, lock, bundle) {
                 (Some(config), None, Some(bundle)) => {
@@ -626,7 +617,7 @@ pub(super) fn run_image(command: ImageCommand) -> Result<Exit> {
                         &pinned_publisher(&trust_root)?,
                         &trust_root,
                         arch.as_deref().unwrap_or(std::env::consts::ARCH),
-                        parse_policy(facet, with_dependencies, variant)?,
+                        parse_policy(facet, with_dependencies)?,
                     )?
                 }
                 _ => anyhow::bail!("select either --lock or --bundle with --config"),
@@ -1093,11 +1084,7 @@ pub(super) fn run_boot(command: BootCommand) -> Result<Exit> {
     Ok(Exit::Ok)
 }
 
-fn parse_policy(
-    facets: Vec<String>,
-    with_dependencies: bool,
-    variants: Vec<String>,
-) -> Result<crate::ImagePolicy> {
+fn parse_policy(facets: Vec<String>, with_dependencies: bool) -> Result<crate::ImagePolicy> {
     let mut policy = crate::ImagePolicy::default();
     for entry in facets {
         let (name, value) = entry
@@ -1110,8 +1097,5 @@ fn parse_policy(
         !with_dependencies || !policy.package_facets.is_empty(),
         "--with-dependencies requires a --facet PACKAGE:FACET=BOOL rule"
     );
-    for entry in variants {
-        policy.insert_variant(&entry)?;
-    }
     Ok(policy)
 }

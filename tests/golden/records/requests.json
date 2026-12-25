@@ -9,7 +9,6 @@
 {"kind":"remove","packages":["a"]}
 {"kind":"autoremove"}
 {"kind":"change_facet","facets":{"devel":null,"doc":true},"with_dependencies":true}
-{"kind":"change_variant","variants":{"gpu":"amd"}}
 {"kind":"set_mediator","group":"sh","provider":"system/bash"}
 {"kind":"repair","packages":["a"]}
 {"kind":"repair_paths","paths":["usr/bin/a"]}

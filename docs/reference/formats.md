@@ -74,10 +74,7 @@ these properties in this order, each only when set: `publisher`, `version`,
    `size`, and `capabilities`; for `dir`, `mode`; for `symlink` and
    `hardlink`, `target`. Then `owner` and `group`, each only when it names
    an account other than `root` and never on `hardlink`, then `facet`, then
-   all variant selectors in alphabetical order of variant name (with
-   `architecture` written bare and every other variant written as
-   `variant.NAME`, so a variant sorting before `architecture` such as
-   `variant.abi` precedes `architecture`).
+   `architecture`.
 6. `sysusers`, `tmpfiles`, and `preset` nodes in the order declared.
 7. `trigger` nodes in the order declared, with `timeout` when set and a block
    holding `run` with the handler and its arguments, then `watch`, `output`,

@@ -707,13 +707,28 @@ impl RebuildEvidence {
     /// Check a rebuilt bundle's expanded manifests against the admitted build,
     /// and return the admitted payload digests of every output.
     pub(crate) fn check_outputs(&self, bundle: &Root) -> Result<BTreeMap<String, FileDigest>> {
-        let manifests = expanded_outputs(bundle, &self.recipe, &self.templates, &self.packages)?;
-        let claimed = self
-            .subjects
-            .iter()
-            .map(|subject| Subject::new(subject.name.clone(), &subject.file()))
-            .collect();
-        Ok(claimed_artifacts(&manifests, claimed, &bundle.subdir("proto")?)?.0)
+        let mut manifests =
+            expanded_outputs(bundle, &self.recipe, &self.templates, &self.packages)?;
+        let check = |manifests: &[Manifest]| {
+            let claimed = self
+                .subjects
+                .iter()
+                .map(|subject| Subject::new(subject.name.clone(), &subject.file()))
+                .collect();
+            Ok(claimed_artifacts(manifests, claimed, &bundle.subdir("proto")?)?.0)
+        };
+        let result = check(&manifests);
+        if result.is_ok() {
+            return result;
+        }
+        // Builds made before CPS recorded the architecture admitted manifests
+        // without it.
+        for (manifest, input) in manifests.iter_mut().zip(&self.templates) {
+            manifest
+                .architecture
+                .clone_from(&input.template.manifest.architecture);
+        }
+        check(&manifests).or(result)
     }
 
     pub(crate) fn check_witness(&self, envelope: &[u8], key: &PublicKey) -> Result<()> {

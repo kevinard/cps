@@ -99,55 +99,6 @@ pub(super) fn run_facet(command: FacetCommand) -> Result<Exit> {
 }
 
 #[derive(Subcommand)]
-pub(super) enum VariantCommand {
-    /// List the image's variant values, including arch
-    List {
-        #[command(flatten)]
-        image: Image,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Change variants other than arch for installed package actions
-    Set {
-        #[command(flatten)]
-        change: ChangeOptions,
-        /// Unset a variant
-        #[arg(long, value_name = "NAME")]
-        unset: Vec<String>,
-        #[arg(value_name = "NAME=VALUE", required_unless_present = "unset")]
-        variants: Vec<String>,
-    },
-}
-
-pub(super) fn run_variant(command: VariantCommand) -> Result<Exit> {
-    match command {
-        VariantCommand::Set {
-            change: options,
-            unset,
-            variants,
-        } => {
-            let request = Request::ChangeVariant {
-                variants: parse_variant_changes(variants, unset)?,
-            };
-            change(options, request)?;
-        }
-        VariantCommand::List { image, json } => {
-            let variants = crate::query::list_variants(&image.root)?;
-            if json {
-                print_json(&variants)?;
-            } else {
-                let mut out = io::stdout().lock();
-                writeln!(out, "VARIANT\tVALUE")?;
-                for (name, value) in variants {
-                    writeln!(out, "{name}\t{value}")?;
-                }
-            }
-        }
-    }
-    Ok(Exit::Ok)
-}
-
-#[derive(Subcommand)]
 pub(super) enum MediatorCommand {
     /// Show preferred and active providers for mediated links
     List {
@@ -422,29 +373,6 @@ pub(super) fn run_config(command: ConfigCommand) -> Result<Exit> {
         }
     }
     Ok(Exit::Ok)
-}
-
-fn parse_variant_changes(
-    entries: Vec<String>,
-    unset: Vec<String>,
-) -> Result<BTreeMap<String, Option<String>>> {
-    let mut variants = BTreeMap::new();
-    let changes = entries
-        .iter()
-        .map(|entry| {
-            let (name, value) = entry.split_once('=').context("expected NAME=VALUE")?;
-            anyhow::Ok((name.to_owned(), Some(value.to_owned())))
-        })
-        .chain(unset.into_iter().map(|name| Ok((name, None))));
-    for change in changes {
-        let (name, value) = change?;
-        ensure!(
-            variants.insert(name.clone(), value).is_none(),
-            "duplicate variant {name}"
-        );
-    }
-    ensure!(!variants.is_empty(), "specify at least one variant change");
-    Ok(variants)
 }
 
 fn parse_facet_changes(entries: Vec<String>) -> Result<BTreeMap<String, Option<bool>>> {

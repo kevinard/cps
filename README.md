@@ -31,7 +31,7 @@ sudo cps boot rollback
   attestations.
 
 See the complete [Features](docs/features.md) list for everything CPS supports,
-including signed release profiles, facets and variants, kernel livepatches,
+including signed release profiles, facets, kernel livepatches,
 offline GPT disk images, and direct Git installs.
 
 ## Documentation

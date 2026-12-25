@@ -99,10 +99,6 @@ pub(crate) enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         with_dependencies: bool,
     },
-    /// Set or unset non-architecture variants, reusing the installed manifests.
-    ChangeVariant {
-        variants: BTreeMap<String, Option<String>>,
-    },
     SetMediator {
         group: String,
         provider: Option<String>,
@@ -146,7 +142,6 @@ impl Request {
             | Self::Remove { .. }
             | Self::Autoremove
             | Self::ChangeFacet { .. }
-            | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::Repair { .. }
             | Self::RepairPaths { .. }
@@ -174,7 +169,6 @@ impl Request {
             | Self::Remove { .. }
             | Self::Autoremove
             | Self::ChangeFacet { .. }
-            | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::ResolveConfig { .. }
             | Self::RunTriggers { .. }
@@ -203,7 +197,6 @@ impl Request {
             | Self::Remove { .. }
             | Self::Autoremove
             | Self::ChangeFacet { .. }
-            | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::RunTriggers { .. }
             | Self::Update
@@ -227,7 +220,6 @@ impl Request {
             | Self::Unfreeze { .. }
             | Self::Remove { .. }
             | Self::ChangeFacet { .. }
-            | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::Repair { .. }
             | Self::RepairPaths { .. }
@@ -241,9 +233,7 @@ impl Request {
     /// apply, so the image changes even with the same packages.
     pub(crate) fn changes_selection(&self) -> bool {
         match self {
-            Self::ChangeFacet { .. } | Self::ChangeVariant { .. } | Self::SetMediator { .. } => {
-                true
-            }
+            Self::ChangeFacet { .. } | Self::SetMediator { .. } => true,
             Self::Install { .. }
             | Self::InstallBuildDeps { .. }
             | Self::ExactInstall { .. }
@@ -274,7 +264,6 @@ impl Request {
             | Self::Remove { .. }
             | Self::Autoremove
             | Self::ChangeFacet { .. }
-            | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::Update
             | Self::UpdateProfile => true,
@@ -293,7 +282,7 @@ impl Request {
         }
     }
 
-    /// The mediator preferences and facet and variant policy that this
+    /// The mediator preferences and facet policy that this
     /// request leaves, starting from `settings`. Planning and the check of a
     /// resumed plan both use it, so they cannot disagree.
     pub(crate) fn requested_selection(
@@ -316,7 +305,6 @@ impl Request {
                 facets,
                 with_dependencies,
             } => policy.change_facets(facets, *with_dependencies)?,
-            Self::ChangeVariant { variants } => policy.change_variants(variants)?,
             Self::Install { .. }
             | Self::InstallBuildDeps { .. }
             | Self::ExactInstall { .. }
@@ -353,7 +341,6 @@ impl Request {
             | Self::Remove { .. }
             | Self::Autoremove
             | Self::ChangeFacet { .. }
-            | Self::ChangeVariant { .. }
             | Self::SetMediator { .. }
             | Self::Repair { .. }
             | Self::RepairPaths { .. }
@@ -378,7 +365,6 @@ impl Request {
             Self::Remove { .. } => "remove",
             Self::Autoremove => "autoremove",
             Self::ChangeFacet { .. } => "facet set",
-            Self::ChangeVariant { .. } => "variant set",
             Self::SetMediator { .. } => "mediator set",
             Self::Repair { .. } => "repair",
             Self::RepairPaths { .. } => "repair --path",
@@ -479,7 +465,7 @@ pub(crate) struct Plan {
     pub(crate) intent_changes: Vec<IntentChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) freeze_changes: Vec<FreezeChange>,
-    /// Installed packages whose selected actions a facet or variant change alters.
+    /// Installed packages whose selected actions a facet change alters.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     recomposed: BTreeSet<String>,
     transfers: Vec<Transfer>,
@@ -755,15 +741,6 @@ impl Plan {
                 }
                 true
             }
-            Request::ChangeVariant { variants } => {
-                for (name, value) in variants {
-                    lines.push(match value {
-                        Some(value) => format!("Set variant {name}={value}"),
-                        None => format!("Unset variant {name}"),
-                    });
-                }
-                true
-            }
             _ => false,
         };
         if composition {
@@ -954,7 +931,7 @@ impl Plan {
         );
         ensure!(
             after.policy() == policy,
-            "pending facet or variant policy differs from the verified plan"
+            "pending facet policy differs from the verified plan"
         );
         Ok(())
     }
@@ -1456,7 +1433,7 @@ struct Composition<'c> {
     profile: Option<&'c ReleaseProfile>,
     /// The signed release the selection applies, when its identity changes.
     release: Option<ReleaseIdentity>,
-    /// The facet and variant policy a recomposition moves to.
+    /// The facet policy a recomposition moves to.
     next_policy: Option<crate::model::ImagePolicy>,
     recomposed: BTreeSet<String>,
 }
@@ -1520,14 +1497,6 @@ impl<'a> Planner<'a> {
                 ensure!(
                     !release_profile || facets.keys().all(|key| key.contains(':')),
                     "the signed release profile fixes this image's image-wide facets; change PACKAGE:FACET rules instead"
-                );
-                self.recompose(&state, &request)?
-            }
-            Request::ChangeVariant { variants } => {
-                ensure!(!variants.is_empty(), "specify at least one variant change");
-                ensure!(
-                    !release_profile,
-                    "the signed release profile fixes this image's variants"
                 );
                 self.recompose(&state, &request)?
             }
@@ -1612,7 +1581,7 @@ impl<'a> Planner<'a> {
         Ok((plan, state, Vec::new()))
     }
 
-    /// Keep the installed packages under a new facet or variant policy.
+    /// Keep the installed packages under a new facet policy.
     fn recompose(&self, state: &State, request: &Request) -> Result<Composition<'static>> {
         let (_, policy) = request.requested_selection(&state.settings)?;
         check_committed(self.image, state)?;
@@ -2508,7 +2477,6 @@ fn recovery_writes(
         | Request::Remove { .. }
         | Request::Autoremove
         | Request::ChangeFacet { .. }
-        | Request::ChangeVariant { .. }
         | Request::SetMediator { .. }
         | Request::RunTriggers { .. }
         | Request::Update

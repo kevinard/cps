@@ -86,7 +86,6 @@ fn identity(publisher: &str, track: &str, name: &str, profile: &ReleaseProfile) 
     let ReleaseProfile {
         architecture,
         facets,
-        variants,
         facet_overrides,
         companions,
         roots,
@@ -104,7 +103,8 @@ fn identity(publisher: &str, track: &str, name: &str, profile: &ReleaseProfile) 
         name,
         architecture,
         facets,
-        variants,
+        // Profiles once had variants. The empty map keeps their identities stable.
+        BTreeMap::<(), ()>::new(),
         facet_overrides,
         companions,
         roots,
@@ -127,7 +127,6 @@ mod tests {
         ReleaseProfile {
             architecture: "x86_64".into(),
             facets: BTreeMap::new(),
-            variants: BTreeMap::new(),
             facet_overrides: Default::default(),
             companions: vec![CatalogPin::primary("seed".into(), "a".repeat(64))],
             roots: [("desktop/base".into(), "1.0.0-0".parse().unwrap())].into(),

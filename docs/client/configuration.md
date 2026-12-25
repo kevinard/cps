@@ -15,11 +15,10 @@ pass `-y` to skip the prompt or `-n --save-plan PLAN` to save a plan (see
 ## On this page
 
 - [Freezing package versions](#freezing-package-versions)
-- [Facets and variants on an existing image](#facets-and-variants-on-an-existing-image)
+- [Facets on an existing image](#facets-on-an-existing-image)
   - [Facet rules and precedence](#facet-rules-and-precedence)
   - [Per-package facet rules](#per-package-facet-rules)
   - [Restoring debug symbols for static archives](#restoring-debug-symbols-for-static-archives)
-  - [Changing variants](#changing-variants)
 - [Reviewing configuration updates](#reviewing-configuration-updates)
 - [Choose the provider of a mediated link](#choose-the-provider-of-a-mediated-link)
 
@@ -45,19 +44,14 @@ explicit version on an installed package must match the installed release and
 records its installed spelling; see
 [package selectors](queries.md#package-selectors-and-versions)).
 
-## Facets and variants on an existing image
+## Facets on an existing image
 
 Instead of splitting packages into `-dev`, `-doc`, and `-dbg` subpackages, CPS
-filters optional files inside installed packages using **facets** and
-**variants** (content that needs its own dependencies is still a separate
-package; see
-[facets, packages, and variants](../concepts.md#facets-separate-packages-and-variants)):
-
-- A **facet** toggles optional files such as headers (`devel`), man pages
-  (`doc.man`), locales (`locale.fr`), debug symbols (`debug.symbols`), or
-  32-bit multilib libraries (`isa.i686`).
-- A **variant** is an image-wide property, like `architecture` or `container`,
-  selecting between mutually exclusive files.
+filters optional files inside installed packages using **facets**: headers
+(`devel`), man pages (`doc.man`), locales (`locale.fr`), debug symbols
+(`debug.symbols`), or 32-bit multilib libraries (`isa.i686`). Content that needs
+its own dependencies is still a separate package; see
+[facets and separate packages](../concepts.md#facets-and-separate-packages).
 
 Inspect active rules and change them on the fly:
 
@@ -71,7 +65,7 @@ sudo cps facet set doc.man=true 'locale.*=false' locale.fr=true
 `facet list` prints active rules (or the effective value for named facets;
 `--json` supported). `facet set` plans offline from installed manifests,
 recomposes only affected packages, runs matching triggers, and fetches newly
-enabled payloads. On a running system, `facet set` and `variant set` apply live
+enabled payloads. On a running system, `facet set` applies live
 unless a changed path requires a reboot (pass `--stage` to force staging). If
 disabling a facet leaves behind an edited config file, CPS tracks it and
 reclaims it if you re-enable the facet later (stopping with a conflict if it
@@ -92,14 +86,13 @@ shorter one:
 
 Because `debug.*` and `isa.*` default to off, opt in explicitly when needed
 (`sudo cps facet set 'debug.*=true'` or `isa.i686=true`). You can also set
-initial rules with `cps image create --facet` / `--variant` or in `image.kdl`:
+initial rules with `cps image create --facet` or in `image.kdl`:
 
 ```kdl
 facet "devel" #false
 facet "locale.*" #false
 facet "locale.fr" #true
 facet "devel" #true package="library/sqlite" with-dependencies=#true
-variant "container" #true
 ```
 
 ### Per-package facet rules
@@ -145,21 +138,6 @@ If your publisher serves a debuginfod tree, gdb and other debuginfod clients
 fetch debug files by build ID without this facet: set `DEBUGINFOD_URLS` to the
 URL the publisher gives (see
 [Serve debug symbols over debuginfod](../publisher/debuginfod.md)).
-
-### Changing variants
-
-Check active variants (`architecture` is fixed at image creation) or toggle
-custom variants such as `container`:
-
-```sh
-cps variant list
-sudo cps variant set container=true
-sudo cps variant set --unset container
-```
-
-`variant set` recomposes affected packages like `facet set`. Trying to install
-a package that requires a variant your image has not set stops and names the
-missing variant.
 
 ## Reviewing configuration updates
 

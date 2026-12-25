@@ -45,11 +45,11 @@ package "desktop/glib" publisher="canopa" version="2.86.0-0" {
 | `output PATTERN` | Paths the handler generates (matching a directory covers everything inside it). |
 | `reload UNIT`, `restart UNIT` | Services to reload or restart after a live run, if active. |
 
-A trigger inherits the facet and variant selection of its handler file, cannot carry its own facet or variant selectors, and never adds package dependencies. Omit `run` and `output` for a trigger that only [reloads or restarts services](#reload-services).
+A trigger follows the facet and architecture of its handler file, cannot carry its own selectors, and never adds package dependencies. Omit `run` and `output` for a trigger that only [reloads or restarts services](#reload-services).
 
 ## When triggers run
 
-After writing all package files in a transaction, CPS runs a trigger once if a package added, changed, or removed a watched path (including via facet or variant changes), if the trigger's own package was installed or upgraded, or if another trigger in the same transaction generated a watched path. Local edits under `/etc` do not fire triggers; after one, rerun the trigger that reads it with [`cps trigger run`](#reruns-resume-and-abort).
+After writing all package files in a transaction, CPS runs a trigger once if a package added, changed, or removed a watched path (including via facet changes), if the trigger's own package was installed or upgraded, or if another trigger in the same transaction generated a watched path. Local edits under `/etc` do not fire triggers; after one, rerun the trigger that reads it with [`cps trigger run`](#reruns-resume-and-abort).
 
 Every transaction runs in a fixed order:
 

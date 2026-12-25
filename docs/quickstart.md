@@ -80,7 +80,7 @@ back further, pick an environment from `cps boot list` with
 
 - [Manage a running system](client/system.md) — Held packages, staged reboots, kernel handover, livepatches, and repairs.
 - [Find and inspect packages](client/queries.md) — File search, package ownership, and dependency tracing.
-- [Configure an image](client/configuration.md) — Freezes, facets, variants, and `/etc` config updates.
+- [Configure an image](client/configuration.md) — Freezes, facets, and `/etc` config updates.
 - [Concepts and vocabulary](concepts.md) — How images, facets, boot environments, and trust roots fit together.
 
 ---

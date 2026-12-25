@@ -34,11 +34,6 @@ enum Command {
         #[command(subcommand)]
         command: config::FacetCommand,
     },
-    /// List or change variants other than arch
-    Variant {
-        #[command(subcommand)]
-        command: config::VariantCommand,
-    },
     /// List or select providers for mediated links
     Mediator {
         #[command(subcommand)]
@@ -105,7 +100,6 @@ fn run(command: Command) -> Result<Exit> {
         Command::Build(command) => build::run(command),
         Command::Tree { command } => tree::run(command),
         Command::Facet { command } => config::run_facet(command),
-        Command::Variant { command } => config::run_variant(command),
         Command::Mediator { command } => config::run_mediator(command),
         Command::Config { command } => config::run_config(command),
         Command::Trigger { command } => config::run_trigger(command),
@@ -152,14 +146,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Configure an image",
-        &[
-            "facet",
-            "variant",
-            "mediator",
-            "config",
-            "trigger",
-            "publisher",
-        ],
+        &["facet", "mediator", "config", "trigger", "publisher"],
     ),
     (
         "Transactions and recovery",
@@ -277,9 +264,6 @@ impl Command {
                 )
                 | Self::Facet {
                     command: config::FacetCommand::List { .. }
-                }
-                | Self::Variant {
-                    command: config::VariantCommand::List { .. }
                 }
                 | Self::Mediator {
                     command: config::MediatorCommand::List { .. }
