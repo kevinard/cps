@@ -103,16 +103,14 @@ pub(crate) enum SourceLayout {
     Cache,
 }
 
-/// Build a recipe with its pinned toolchain, overriding named recipe options and
-/// recording their effective values in the bundle. Returns the IDs of the
-/// packages that the build produced.
+/// Build a recipe with its pinned toolchain and return the IDs of the packages
+/// that it produced.
 pub(crate) fn build(
     recipe_path: &Path,
     location: BuildToolchain<'_>,
     settings: BuildSettings<'_>,
     layout: SourceLayout,
     worker: &BuildWorker,
-    overrides: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
     let BuildSettings {
         sources,
@@ -120,7 +118,7 @@ pub(crate) fn build(
         check_reproducible,
         builder_signing_key,
     } = settings;
-    let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker, overrides)?;
+    let (recipe_bytes, recipe, templates) = checked_recipe(recipe_path, worker)?;
 
     let destination = fs::canonicalize(parent(output))
         .with_context(|| format!("opening the parent of {}", output.display()))?;
@@ -281,9 +279,8 @@ pub(crate) fn develop(
     workspace: Option<&Path>,
     command: &[OsString],
     worker: &BuildWorker,
-    overrides: &BTreeMap<String, String>,
 ) -> Result<ExitStatus> {
-    let (_, recipe, _) = checked_recipe(recipe_path, worker, overrides)?;
+    let (_, recipe, _) = checked_recipe(recipe_path, worker)?;
     let workspace = workspace.map(fs::canonicalize).transpose()?;
     let work = sandbox::WorkTree::new()?;
     if let Some(workspace) = &workspace {
@@ -314,7 +311,6 @@ pub(crate) fn develop(
 fn checked_recipe(
     recipe_path: &Path,
     worker: &BuildWorker,
-    overrides: &BTreeMap<String, String>,
 ) -> Result<(Vec<u8>, BuildRecipe, Vec<TemplateInput>)> {
     ensure!(
         !geteuid().is_root(),
@@ -324,8 +320,7 @@ fn checked_recipe(
         matches!(std::env::consts::ARCH, "x86_64" | "aarch64"),
         "the build sandbox supports x86_64 and aarch64"
     );
-    let (recipe_bytes, recipe) =
-        read_effective(recipe_path, overrides, worker.environment.as_deref())?;
+    let (recipe_bytes, recipe) = read_effective(recipe_path, worker.environment.as_deref())?;
     ensure!(
         recipe.arch == std::env::consts::ARCH,
         "toolchain architecture {} does not match this build worker",
@@ -653,7 +648,7 @@ pub(crate) fn fetch_toolchain(
     config: &Path,
     worker: &BuildWorker,
 ) -> Result<usize> {
-    let (_, recipe) = read_effective(recipe_path, &BTreeMap::new(), worker.environment.as_deref())?;
+    let (_, recipe) = read_effective(recipe_path, worker.environment.as_deref())?;
     let selection = resolve_toolchain(BuildToolchain::Config(config), &recipe)?;
     let mut required = BTreeMap::<_, BTreeMap<_, u64>>::new();
     for managed in selection.paths.values() {

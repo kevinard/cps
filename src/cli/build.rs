@@ -16,7 +16,6 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use std::os::unix::process::ExitStatusExt;
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
@@ -127,7 +126,6 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
                 },
                 inputs.sources.1,
                 &inputs.worker,
-                &inputs.overrides,
             )?;
             for id in ids {
                 println!("Built {id} at {}", output.display());
@@ -166,7 +164,6 @@ pub(super) fn run(command: BuildCommand) -> Result<Exit> {
                 workspace.as_deref(),
                 &command,
                 &inputs.worker,
-                &inputs.overrides,
             )?;
             let code = status
                 .code()
@@ -267,9 +264,6 @@ pub(super) struct BuildInputs {
     /// [default: $CPS_WORKER_CONFIG]
     #[arg(long)]
     worker_config: Option<PathBuf>,
-    /// Override a build option declared in the recipe
-    #[arg(long = "option", value_name = "NAME=VALUE")]
-    recipe_options: Vec<String>,
     /// The toolchain publisher, read from --trust-root
     #[arg(skip)]
     publisher: String,
@@ -279,7 +273,6 @@ struct PreparedBuildInputs<'a> {
     sources: (&'a Path, SourceLayout),
     toolchain: BuildToolchain<'a>,
     worker: crate::BuildWorker,
-    overrides: BTreeMap<String, String>,
 }
 
 impl BuildInputs {
@@ -337,23 +330,10 @@ impl BuildInputs {
                     .context("missing toolchain trust root")?,
             }
         };
-        let mut overrides = BTreeMap::new();
-        for option in &self.recipe_options {
-            let (name, value) = option
-                .split_once('=')
-                .context("expected --option NAME=VALUE")?;
-            ensure!(
-                overrides
-                    .insert(name.to_owned(), value.to_owned())
-                    .is_none(),
-                "duplicate --option {name}"
-            );
-        }
         Ok(PreparedBuildInputs {
             sources: (input, layout),
             toolchain,
             worker,
-            overrides,
         })
     }
 }

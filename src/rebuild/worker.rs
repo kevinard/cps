@@ -39,7 +39,6 @@ pub(super) fn build(work: &Path, recipe: &Path, config: &Path, sources: &Path) -
             },
             SourceLayout::Cache,
             &BuildWorker::default(),
-            &std::collections::BTreeMap::new(),
         )?;
         return Ok(bundle);
     }
