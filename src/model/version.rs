@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, fmt, str::FromStr, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -25,21 +25,6 @@ impl FromStr for Version {
 }
 
 impl Version {
-    pub(crate) fn next_source_revision(&self) -> Result<Self> {
-        let (_, release, revision) = self.parts();
-        let (prefix, tail) = revision.rsplit_once('.').unwrap_or(("", revision));
-        let next = tail
-            .parse::<u64>()?
-            .checked_add(1)
-            .context("Git package revision exhausted")?;
-        let epoch = self
-            .0
-            .split_once(':')
-            .map_or(String::new(), |(epoch, _)| format!("{epoch}:"));
-        let dot = if prefix.is_empty() { "" } else { "." };
-        format!("{epoch}{release}-{prefix}{dot}{next}").parse()
-    }
-
     /// Compare by release semantics, ignoring spelling.
     ///
     /// Use this view for every newer, older, or same-release decision: version
@@ -372,24 +357,6 @@ mod tests {
         let exact = VersionConstraint::exact("2.0.0-0".parse()?);
         assert!(exact.matches(&"2.0.0-0".parse()?));
         assert!(!exact.matches(&"2.0.0".parse()?));
-        Ok(())
-    }
-
-    #[test]
-    fn source_revisions_advance_semantically() -> Result<()> {
-        for (current, next) in [
-            ("1.0.0", "1.0.0-1"),
-            ("1.0.0-0", "1.0.0-1"),
-            ("1.0.0-00", "1.0.0-1"),
-            ("2:1.0-1.9", "2:1.0-1.10"),
-            ("7.1.1-15-0", "7.1.1-15-1"),
-            ("1.0.0-rc1", "1.0.0-rc1-1"),
-        ] {
-            let [current, expected] = versions([current, next])?;
-            let next = current.next_source_revision()?;
-            assert_eq!(next, expected);
-            assert!(next.semantic() > current.semantic(), "{next} > {current}");
-        }
         Ok(())
     }
 

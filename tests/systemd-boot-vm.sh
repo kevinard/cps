@@ -86,7 +86,6 @@ if $health_failure || [[ $mode == bless || $mode == rollback || $mode == capabil
 fi
 fixture_publisher=canopa
 boot_trust_dependency=
-boot_git_build_dependency=
 if [[ -n $cps_fixture ]]; then
     $systemd_guest || { echo 'CPS_VM_CPS_FIXTURE requires a systemd guest' >&2; exit 2; }
     cps_fixture=$(realpath -- "$cps_fixture")
@@ -103,16 +102,6 @@ if [[ -n $cps_fixture ]]; then
         }
         cps_packages+=("system/canopa-trust@$trust_version")
         boot_trust_dependency="    require \"system/canopa-trust\" version=\"=$trust_version\""
-    fi
-    if [[ -f "$cps_fixture/git-build.kdl" ]]; then
-        git_build_version=$(sed -n 's/^package "system\/git-build" .* version="\([^"]*\)".*/\1/p' \
-            "$cps_fixture/git-build.kdl")
-        [[ $git_build_version =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] || {
-            echo 'Could not determine the Git build package version' >&2
-            exit 2
-        }
-        cps_packages+=("system/git-build@$git_build_version")
-        boot_git_build_dependency="    require \"system/git-build\" version=\"=$git_build_version\""
     fi
     for package in "${cps_packages[@]}"; do
         "$cps" repo attestation --repo "$cps_fixture/repo" \
@@ -540,7 +529,6 @@ $boot_kernel_dependency
 $boot_systemd_dependency
     require "system/cps" version="=$cps_version"
 $boot_trust_dependency
-$boot_git_build_dependency
     require "system/sqlite" version="=$sqlite_version"
     require "system/libseccomp" version="=$seccomp_version"
     require "system/busybox" version="=$busybox_version"
@@ -667,9 +655,6 @@ if [[ -n $cps_fixture ]]; then
     done
     if [[ -n $boot_trust_dependency ]]; then
         cmp base/etc/cps/tuf-root.json "$cps_fixture/image/etc/cps/tuf-root.json"
-    fi
-    if [[ -n $boot_git_build_dependency ]]; then
-        diff -r "$cps_fixture/image/usr/share/cps/git-build" base/usr/share/cps/git-build
     fi
     for path in "${elf_runtime_paths[@]}"; do
         cmp "base/$path" "$elf_runtime/image/$path"

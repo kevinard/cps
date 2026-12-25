@@ -3,7 +3,7 @@ use super::{Canceled, args::parse_repository, output::confirm};
 use super::{Exit, args::Image, args::Target, output::print_json};
 use crate::image::publishers::{MirrorSource, PublisherTarget, TrackSwitch};
 use crate::model::Track;
-use crate::system::{self, System};
+use crate::system::System;
 use crate::{
     add_publisher_from_url, add_publisher_with_build_trust, audit_publisher_builds,
     list_publishers, prefer_publisher, release, remove_publisher, set_publisher_build_trust,
@@ -482,19 +482,5 @@ fn edit_publishers<T>(
             let held = system.lock()?;
             edit(&system.running(&held))
         }
-    }
-}
-
-/// Remove the publisher a Git install registered when the install does not
-/// go ahead.
-pub(super) fn forget_git_publisher(
-    system: &System,
-    held: &system::EnvironmentsLock,
-    name: Option<&str>,
-) {
-    if let Some(name) = name
-        && let Err(error) = remove_publisher(&system.running(held), name)
-    {
-        eprintln!("Warning: could not remove the Git publisher {name}: {error:#}");
     }
 }

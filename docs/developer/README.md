@@ -101,7 +101,7 @@ sit behind `cfg(test)` so dead-code checks stay strict. The one exception is
 | Build attestations and catalog admission | [`src/attestation.rs`](../../src/attestation.rs), [`src/repo/evidence.rs`](../../src/repo/evidence.rs) |
 | Mirror clients, bootstrap, sync, cache, failover | [`src/repo/release/client.rs`](../../src/repo/release/client.rs), [`src/repo/release/client/`](../../src/repo/release/client) |
 | Mirror servers, export, signing, deployment, replicas | [`src/repo/release/server.rs`](../../src/repo/release/server.rs), [`src/repo/release/server/`](../../src/repo/release/server) |
-| Pinned builds, sandboxing, debug info, Git installs, orchestration | [`src/build/`](../../src/build), [`src/debug.rs`](../../src/debug.rs), [`src/git_install.rs`](../../src/git_install.rs), [`src/orchestrate.rs`](../../src/orchestrate.rs) |
+| Pinned builds, sandboxing, debug info, orchestration | [`src/build/`](../../src/build), [`src/debug.rs`](../../src/debug.rs), [`src/orchestrate.rs`](../../src/orchestrate.rs) |
 | Boot environments, Btrfs images, `systemd-boot`, UEFI, UKIs | [`src/boot/`](../../src/boot), [`src/boot/systemd_boot.rs`](../../src/boot/systemd_boot.rs) |
 | Kernel livepatches and Kexec Handover (KHO/LUO) | [`src/kernel/`](../../src/kernel) |
 | Bounded HTTPS transport and file capabilities | [`src/transport.rs`](../../src/transport.rs), [`src/file_caps.rs`](../../src/file_caps.rs) |
@@ -155,9 +155,9 @@ tests that otherwise skip:
 | Tool | Tests exercised |
 | --- | --- |
 | `/usr/bin/bwrap` | Trigger handlers in `src/tests/triggers.rs` (needs unprivileged user namespaces and `--overlay-src`) |
-| `openssl`, `ssh-keygen` | External signer and Git signature tests |
+| `openssl`, `ssh-keygen` | External signer tests |
 | `sfdisk` | GPT reader tests with 512-byte and 4096-byte sectors |
-| `git`, `ldd` | Git install and trigger fixtures |
+| `git`, `ldd` | Git snapshot and trigger fixtures |
 
 > **Note:** On hosts that restrict unprivileged user namespaces (such as Ubuntu
 > with AppArmor), `bwrap` fails unless you run

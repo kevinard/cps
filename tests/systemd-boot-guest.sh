@@ -221,7 +221,7 @@ setup_systemd_guest() {
     done
     # The runtime package ships the account databases, so they already hold
     # the account that system/cps declares in sysusers.d.
-    printf 'root:x:0:0:root:/root:/bin/sh\ncps-build:x:999:999:CPS Git package builds:/:/usr/bin/nologin\n' \
+    printf 'root:x:0:0:root:/root:/bin/sh\ncps-build:x:999:999:CPS package builds:/:/usr/bin/nologin\n' \
         > "$root/etc/passwd"
     printf 'root:x:0:\ncps-build:x:999:\n' > "$root/etc/group"
     printf 'ID=canopa\nPRETTY_NAME="Canopa CPS VM"\n' > "$root/etc/os-release"

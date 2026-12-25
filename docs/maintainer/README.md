@@ -15,10 +15,9 @@ catalog.
 - [Declare systemd and kernel actions](systemd.md) — Provision users, `/var` paths, unit presets, and `kernel-install` artifacts.
 - [Regenerate shared caches with triggers](triggers.md) — Replace package scripts with confined Bubblewrap triggers.
 
-## Multi-recipe trees and Git installs
+## Multi-recipe trees
 
 - [Plan builds across recipes](orchestration.md) — Compute build order, list soname rebuilds, and repin hashes across a repo.
-- [Package for direct Git installation](git.md) — Drop a single `cps.kdl` in a Git repo so users can install commits or branches directly.
 
 ## Quick lookups
 

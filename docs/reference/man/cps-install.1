@@ -42,7 +42,7 @@
 \&Install the build dependencies from each package's verified archived recipe
 .TP
 .B \&\-h, \-\-help
-\&Print help (see a summary with '\-h')
+\&Print help
 .SH IMAGE PROVISIONING
 .TP
 .B \&\-\-profile
@@ -50,22 +50,6 @@
 .TP
 .B \&\-\-lock <LOCK>
 \&Install the exact composition of this image lock into a newly created image
-.SH GIT SOURCE
-.TP
-.B \&\-\-git <URL>
-\&Build and install the package described by cps.kdl in this Git repository
-.TP
-.B \&\-\-commit <COMMIT>
-\&Pin the Git install to a full commit ID
-.TP
-.B \&\-\-track\-branch <TRACK_BRANCH>
-\&Follow this branch when running cps upgrade
-.TP
-.B \&\-\-allowed\-signers <FORMAT:PATH>
-\&Require Git signatures from the signers in ssh:PATH or openpgp:PATH
-.TP
-.B \&\-\-require\-signed <REQUIRE_SIGNED>
-\&Which Git object must carry the allowed signature Possible values: \- commit: The installed commit itself \- tag:    An annotated tag that points at the installed commit [default: commit]
 .SH EXAMPLES
 .TP
 .B \&cps install apps/htop
@@ -82,8 +66,6 @@
 .TP
 .B \&cps install \-\-root image \-n \-\-save\-plan plan.json apps/htop
 \&Save the plan for cps fetch and cps apply
-.PP
-.B \&cps install \-\-git https://example.org/tool.git \-\-track\-branch main
 .SH EXIT STATUS
 .TP
 .B \&0

@@ -48,8 +48,7 @@ triggers, and whether a reboot is needed). Pass `--dry-run` to preview only or
 apps so they pick up updated binaries. Installing a package that excludes an
 installed automatic dependency, or that one excludes, replaces it: the plan
 lists the removal. A conflict with a package you requested yourself fails
-instead; `cps mark automatic` it first to let it go. (To build from Git, see
-[Install and track a branch](../maintainer/git.md#install-and-track-a-branch).)
+instead; `cps mark automatic` it first to let it go.
 
 `cps upgrade` and `upgrade --check` refresh all configured mirrors before
 planning, whereas `cps install` reuses `image.kdl` mirrors refreshed within the
@@ -281,7 +280,7 @@ set `live-backup=#false` in `boot-btrfs` to disable them (see
 ## Stage changes for the next boot
 
 Whenever a change touches the kernel, initramfs, bootloader, systemd, dynamic
-loaders, a tracked Git package, a package marked
+loaders, a package marked
 [`requires-reboot`](../maintainer/manifests.md#require-a-trial-boot), or a
 boot-path trigger, CPS leaves `/` untouched. It clones your running root into a
 fresh Btrfs snapshot, applies the update there, and selects it as a **trial**
@@ -489,7 +488,7 @@ build attestation, then installs the recipe's toolchain requests as explicit
 packages against your current catalogs, freezes, facets, and policies (leaving
 out the recipe's [build environment](../maintainer/builds.md#the-build-environment)
 and any absent bootstrap requests; cannot be combined with `--exact`,
-`--profile`, `--lock`, or `--git`; see
+`--profile`, or `--lock`; see
 [cps-install(1)](../reference/man/cps-install.1)). To reproduce a historical
 build environment verbatim, use
 [`cps develop`](../maintainer/builds.md#debugging-a-recipe-in-its-build-environment)

@@ -182,8 +182,7 @@ fn expired_trust_roots_stop_new_current_catalogs_until_renewed() -> Result<()> {
     read_catalog(&repo, &first, "canopa", &pin)?;
     let error = resign_catalog(&repo, "canopa", &key, &first).unwrap_err();
     assert!(format!("{error:#}").contains("expired"), "{error:#}");
-    assert!(renew_trust(&repo, &key, 30)?);
-    assert!(!renew_trust(&repo, &key, 30)?);
+    rotate_trust(&repo, &TrustDraft::default(), &key)?;
     resign_catalog(&repo, "canopa", &key, &first)?;
     let (catalog, _) = read_current_catalog(&repo, "canopa", &pin)?;
     assert_eq!(catalog.sequence, 2);

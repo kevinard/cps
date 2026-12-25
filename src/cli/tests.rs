@@ -3,8 +3,7 @@ use clap::{CommandFactory, Parser, error::ErrorKind};
 use super::Cli;
 
 fn parse(args: &[&str]) -> Result<(), clap::Error> {
-    let cli = Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied()))?;
-    super::check_usage(&cli.command)
+    Cli::try_parse_from(std::iter::once("cps").chain(args.iter().copied())).map(|_| ())
 }
 
 #[test]
@@ -130,12 +129,6 @@ fn build_dependency_install_requires_packages_and_conflicts_with_other_modes() {
         vec!["--exact"],
         vec!["--root", "image", "--profile"],
         vec!["--root", "image", "--lock", "lock.json"],
-        vec![
-            "--git",
-            "https://example.org/tool.git",
-            "--track-branch",
-            "main",
-        ],
     ] {
         let mut args = vec!["install", "--build-deps", "apps/tool"];
         args.extend(extra);
@@ -306,15 +299,6 @@ fn boot_activate_takes_one_artifact_mode() {
 }
 
 #[test]
-fn a_git_dry_run_cannot_save_a_plan() {
-    let git = ["--git", "u", "--commit", "c"];
-    let error = parse(&[&["install", "-n", "--save-plan", "p"], &git[..]].concat());
-    assert_eq!(error.unwrap_err().kind(), ErrorKind::ArgumentConflict);
-    parse(&[&["install", "-n"], &git[..]].concat()).unwrap();
-    parse(&[&["install", "--save-plan", "p"], &git[..]].concat()).unwrap();
-}
-
-#[test]
 fn live_only_options_reject_an_offline_image() {
     for args in [
         ["install", "--root", "img", "--stage", "pkg"].as_slice(),
@@ -322,7 +306,6 @@ fn live_only_options_reject_an_offline_image() {
         &["upgrade", "--root", "img", "--base-only"],
         &["upgrade", "--root", "img", "--check"],
         &["install", "--root", "img", "--config", "c.kdl", "pkg"],
-        &["install", "--root", "img", "--git", "u", "--commit", "c"],
     ] {
         let error = parse(args).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{args:?}");

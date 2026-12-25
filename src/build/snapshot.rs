@@ -18,7 +18,7 @@ use crate::{
 
 use super::{parent, read_templates};
 
-pub(crate) const ARCHIVE: &str = "git.tar";
+const ARCHIVE: &str = "git.tar";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum GitSnapshotRef<'a> {
@@ -111,7 +111,7 @@ pub(crate) fn prepare_git_snapshot_ref(
 /// so the same commit always yields the same archive. System and global
 /// config could add `filter.*` drivers (`git lfs install` sets one), line-ending
 /// conversion or URL rewrites; repository variables could redirect it.
-pub(crate) fn git() -> Command {
+fn git() -> Command {
     let mut command = Command::new("git");
     command
         .env("GIT_ALLOW_PROTOCOL", "file:https:ssh")
@@ -147,34 +147,28 @@ fn archive_revision(
 ) -> Result<(String, FileDigest)> {
     let work = TempDir::new_in(parent(archive))?;
     let clone = work.path().join("repo");
-    let commit = checkout(repo, source, &clone, false, git)?;
-    let digest = archive_commit(&clone, &commit, archive, git)?;
+    let commit = checkout(repo, source, &clone)?;
+    let digest = archive_commit(&clone, &commit, archive)?;
     Ok((commit, digest))
 }
 
-pub(crate) fn checkout(
-    repo: &OsStr,
-    source: GitSnapshotRef<'_>,
-    clone: &Path,
-    full_history: bool,
-    command: fn() -> Command,
-) -> Result<String> {
+fn checkout(repo: &OsStr, source: GitSnapshotRef<'_>, clone: &Path) -> Result<String> {
     let reference = match source {
-        GitSnapshotRef::Branch(branch) => clone_branch(repo, branch, clone, full_history, command)?,
+        GitSnapshotRef::Branch(branch) => clone_branch(repo, branch, clone)?,
         GitSnapshotRef::Tag(tag) => {
-            let reference = checked_ref("tags", tag, command)?;
-            let format = tag_object_format(repo, &reference, command)?;
-            fetch_revision(repo, clone, &reference, format, command)?;
+            let reference = checked_ref("tags", tag)?;
+            let format = tag_object_format(repo, &reference)?;
+            fetch_revision(repo, clone, &reference, format)?;
             "FETCH_HEAD".to_owned()
         }
         GitSnapshotRef::Commit(sha) => {
             let format = object_format(sha)
                 .context("expected a full Git commit SHA (40 or 64 hex digits)")?;
-            fetch_revision(repo, clone, &sha.to_ascii_lowercase(), format, command)?;
+            fetch_revision(repo, clone, &sha.to_ascii_lowercase(), format)?;
             "FETCH_HEAD".to_owned()
         }
     };
-    let result = command()
+    let result = git()
         .arg("-C")
         .arg(clone)
         .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
@@ -200,13 +194,8 @@ pub(crate) fn checkout(
     Ok(commit)
 }
 
-pub(crate) fn archive_commit(
-    clone: &Path,
-    commit: &str,
-    archive: &Path,
-    command: fn() -> Command,
-) -> Result<FileDigest> {
-    let status = command()
+fn archive_commit(clone: &Path, commit: &str, archive: &Path) -> Result<FileDigest> {
+    let status = git()
         .arg("-C")
         .arg(clone)
         .args([
@@ -232,11 +221,11 @@ pub(crate) fn archive_commit(
     Ok(FileDigest { size, sha256 })
 }
 
-fn checked_ref(namespace: &str, name: &str, command: fn() -> Command) -> Result<String> {
+fn checked_ref(namespace: &str, name: &str) -> Result<String> {
     let reference = format!("refs/{namespace}/{name}");
     ensure!(
         !name.starts_with('-')
-            && command()
+            && git()
                 .args(["check-ref-format", &reference])
                 .status()
                 .context("running git check-ref-format")?
@@ -246,22 +235,12 @@ fn checked_ref(namespace: &str, name: &str, command: fn() -> Command) -> Result<
     Ok(reference)
 }
 
-fn clone_branch(
-    repo: &OsStr,
-    branch: &str,
-    clone: &Path,
-    full_history: bool,
-    command: fn() -> Command,
-) -> Result<String> {
-    let reference = checked_ref("heads", branch, command)?;
-    let mut git = command();
-    if !full_history {
-        git.args(["clone", "--depth=1"]);
-    } else {
-        git.arg("clone");
-    }
-    let status = git
+fn clone_branch(repo: &OsStr, branch: &str, clone: &Path) -> Result<String> {
+    let reference = checked_ref("heads", branch)?;
+    let status = git()
         .args([
+            "clone",
+            "--depth=1",
             "--quiet",
             "--bare",
             "--single-branch",
@@ -280,7 +259,7 @@ fn clone_branch(
     Ok(reference)
 }
 
-pub(crate) fn object_format(oid: &str) -> Option<&'static str> {
+fn object_format(oid: &str) -> Option<&'static str> {
     if !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
@@ -291,13 +270,9 @@ pub(crate) fn object_format(oid: &str) -> Option<&'static str> {
     }
 }
 
-fn tag_object_format(
-    repo: &OsStr,
-    reference: &str,
-    command: fn() -> Command,
-) -> Result<&'static str> {
+fn tag_object_format(repo: &OsStr, reference: &str) -> Result<&'static str> {
     // Initialize the temporary repository with the tag's object format.
-    let result = command()
+    let result = git()
         .args(["ls-remote", "--refs", "--exit-code", "--"])
         .arg(repo)
         .arg(reference)
@@ -316,14 +291,8 @@ fn tag_object_format(
         .with_context(|| format!("Git did not return a valid object ID for {reference:?}"))
 }
 
-fn fetch_revision(
-    repo: &OsStr,
-    clone: &Path,
-    reference: &str,
-    format: &str,
-    command: fn() -> Command,
-) -> Result<()> {
-    let status = command()
+fn fetch_revision(repo: &OsStr, clone: &Path, reference: &str, format: &str) -> Result<()> {
+    let status = git()
         .args([
             "init",
             "--quiet",
@@ -339,7 +308,7 @@ fn fetch_revision(
         "initializing temporary Git repository failed"
     );
 
-    let status = command()
+    let status = git()
         // Keep the caller's working directory so relative Git repository paths resolve correctly.
         .arg("--git-dir")
         .arg(clone)

@@ -1,13 +1,10 @@
-use super::{
-    Canceled, Exit, args::Target, output::confirm, output::print_package_changes,
-    publisher::forget_git_publisher,
-};
+use super::{Canceled, Exit, args::Target, output::confirm, output::print_package_changes};
 use crate::kdl_format::{UnattendedMode, UnattendedReboot, UnattendedUpgradeConfig};
 use crate::plan::ReleaseEligibility;
 use crate::system::{self, System, UpdateStatus};
 use crate::{
-    GitSnapshotRef, MarkChoice, PhasedUpdateDeferred, Plan, PlanOptions, Request, apply,
-    fetch_plan_with_archives, release,
+    MarkChoice, PhasedUpdateDeferred, Plan, PlanOptions, Request, apply, fetch_plan_with_archives,
+    release,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -69,8 +66,7 @@ Examples:
   cps install --build-deps apps/htop       Install the package's build dependencies
   cps install --root image -y apps/htop    Install into an offline image
   cps install --root image -n --save-plan plan.json apps/htop
-                                           Save the plan for cps fetch and cps apply
-  cps install --git https://example.org/tool.git --track-branch main";
+                                           Save the plan for cps fetch and cps apply";
 
 const UPGRADE_EXAMPLES: &str = "\
 Examples:
@@ -83,14 +79,6 @@ Examples:
   cps upgrade --stage                      Stage the upgrade in a trial boot environment
   cps upgrade --root image -y              Upgrade an offline image";
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub(super) enum GitSignedArg {
-    /// The installed commit itself
-    Commit,
-    /// An annotated tag that points at the installed commit
-    Tag,
-}
-
 #[derive(Subcommand)]
 pub(super) enum ChangeCommand {
     /// Install packages
@@ -102,16 +90,16 @@ pub(super) enum ChangeCommand {
         #[arg(long, conflicts_with = "root")]
         no_refresh: bool,
         /// Reconcile the image to exactly these packages and their dependencies
-        #[arg(long, conflicts_with_all = ["profile", "lock", "git"])]
+        #[arg(long, conflicts_with_all = ["profile", "lock"])]
         exact: bool,
         /// Install the build dependencies from each package's verified archived recipe
-        #[arg(long, conflicts_with_all = ["exact", "profile", "lock", "git"])]
+        #[arg(long, conflicts_with_all = ["exact", "profile", "lock"])]
         build_deps: bool,
         /// Install the configured signed release profile into an image with no packages
         #[arg(
             long,
             requires = "root",
-            conflicts_with_all = ["packages", "lock", "git"],
+            conflicts_with_all = ["packages", "lock"],
             help_heading = "Image provisioning"
         )]
         profile: bool,
@@ -120,45 +108,13 @@ pub(super) enum ChangeCommand {
             long,
             value_name = "LOCK",
             requires = "root",
-            conflicts_with_all = ["packages", "git"],
+            conflicts_with = "packages",
             help_heading = "Image provisioning"
         )]
         lock: Option<PathBuf>,
-        /// Build and install the package described by cps.kdl in this Git repository
-        #[arg(
-            long,
-            value_name = "URL",
-            requires = "git_ref",
-            conflicts_with_all = ["packages", "root"],
-            help_heading = "Git source"
-        )]
-        git: Option<String>,
-        /// Pin the Git install to a full commit ID
-        #[arg(long, requires = "git", group = "git_ref", help_heading = "Git source")]
-        commit: Option<String>,
-        /// Follow this branch when running cps upgrade
-        #[arg(long, requires = "git", group = "git_ref", help_heading = "Git source")]
-        track_branch: Option<String>,
-        /// Require Git signatures from the signers in ssh:PATH or openpgp:PATH
-        #[arg(
-            long,
-            requires = "git",
-            value_name = "FORMAT:PATH",
-            help_heading = "Git source"
-        )]
-        allowed_signers: Option<String>,
-        /// Which Git object must carry the allowed signature
-        #[arg(
-            long,
-            requires = "allowed_signers",
-            value_enum,
-            default_value = "commit",
-            help_heading = "Git source"
-        )]
-        require_signed: GitSignedArg,
         /// Packages to install, optionally with a publisher and version
         #[arg(
-            required_unless_present_any = ["git", "profile", "lock"],
+            required_unless_present_any = ["profile", "lock"],
             value_name = "PACKAGE"
         )]
         packages: Vec<String>,
@@ -273,35 +229,9 @@ pub(super) fn run(command: ChangeCommand) -> Result<Exit> {
             build_deps,
             profile,
             lock,
-            git,
-            commit,
-            track_branch,
-            allowed_signers,
-            require_signed,
             packages,
         } => {
             options.no_refresh = no_refresh;
-            let signatures = allowed_signers
-                .map(|signers| {
-                    system::GitSignatures::new(
-                        &signers,
-                        match require_signed {
-                            GitSignedArg::Commit => system::GitSignedObject::Commit,
-                            GitSignedArg::Tag => system::GitSignedObject::Tag,
-                        },
-                    )
-                })
-                .transpose()?;
-            let source = match (git.as_deref(), commit.as_deref(), track_branch.as_deref()) {
-                (Some(url), Some(commit), None) => {
-                    Some((url, GitSnapshotRef::Commit(commit), signatures))
-                }
-                (Some(url), None, Some(branch)) => {
-                    Some((url, GitSnapshotRef::Branch(branch), signatures))
-                }
-                (None, None, None) => None,
-                _ => unreachable!("clap validates Git install arguments"),
-            };
             let request = if let Some(lock) = lock {
                 Request::InstallLock {
                     lock: Box::new(crate::read_image_lock(&lock)?),
@@ -315,7 +245,7 @@ pub(super) fn run(command: ChangeCommand) -> Result<Exit> {
             } else {
                 Request::Install { packages }
             };
-            change_with_flags(options, request, ChangeFlags::default(), source)?;
+            change(options, request)?;
         }
         ChangeCommand::Upgrade {
             change: mut options,
@@ -354,7 +284,6 @@ pub(super) fn run(command: ChangeCommand) -> Result<Exit> {
                     live_only,
                     fetch_only,
                 },
-                None,
             )?;
         }
         ChangeCommand::Remove {
@@ -436,8 +365,6 @@ fn choose_install_source(package: &str, sources: &[crate::query::InstallSource])
     }
 }
 
-type GitSource<'a> = (&'a str, GitSnapshotRef<'a>, Option<system::GitSignatures>);
-
 #[derive(Clone, Copy, Default)]
 struct ChangeFlags {
     force_rollout: bool,
@@ -448,18 +375,13 @@ struct ChangeFlags {
 
 /// Plan and apply a change on the running system, or on the image `--root` names.
 pub(super) fn change(options: ChangeOptions, request: Request) -> Result<()> {
-    change_with_flags(options, request, ChangeFlags::default(), None)
+    change_with_flags(options, request, ChangeFlags::default())
 }
 
-fn change_with_flags(
-    options: ChangeOptions,
-    request: Request,
-    flags: ChangeFlags,
-    git: Option<GitSource<'_>>,
-) -> Result<()> {
+fn change_with_flags(options: ChangeOptions, request: Request, flags: ChangeFlags) -> Result<()> {
     match &options.plan.target.root {
         Some(root) => change_image(root, &options, request, flags),
-        None => change_system(options, request, flags, git),
+        None => change_system(options, request, flags),
     }
 }
 
@@ -522,12 +444,7 @@ fn change_image(
     Ok(())
 }
 
-fn change_system(
-    options: ChangeOptions,
-    mut request: Request,
-    flags: ChangeFlags,
-    git: Option<GitSource<'_>>,
-) -> Result<()> {
+fn change_system(options: ChangeOptions, request: Request, flags: ChangeFlags) -> Result<()> {
     let recovery = request.is_recovery();
     let system = System::load(&options.plan.target.config)?
         .with_install_recommends(!options.no_recommends)
@@ -536,55 +453,7 @@ fn change_system(
         .with_live_only(flags.live_only);
     let held = system.lock()?;
     let refresh = !options.no_refresh;
-    let mut git_preview = false;
-    let mut approve_git = |change: &system::GitChange| -> Result<bool> {
-        let branch = change
-            .branch
-            .as_ref()
-            .map_or(String::new(), |branch| format!(" (tracking {branch})"));
-        let revision = change.previous.as_ref().map_or_else(
-            || change.commit.clone(),
-            |previous| format!("{previous} → {}", change.commit),
-        );
-        println!(
-            "Git {}{branch}\n  {}\n  {revision}",
-            change.package, change.url
-        );
-        if let Some(signature) = &change.signature {
-            println!("  {signature}");
-        }
-        if options.plan.dry_run {
-            git_preview = true;
-            return Ok(false);
-        }
-        confirm(options.plan.yes, "Build this Git commit?")
-    };
-    let mut added_publisher = None;
-    if let Some((url, reference, signatures)) = git {
-        let Some(install) =
-            system.prepare_git_install(&held, url, reference, signatures, &mut approve_git)?
-        else {
-            return Ok(());
-        };
-        added_publisher = install.added_publisher;
-        request = Request::Install {
-            packages: vec![install.package],
-        };
-    }
-    let added_publisher = added_publisher.as_deref();
-    let git_updates = if refresh
-        && !flags.base_only
-        && !flags.live_only
-        && !flags.fetch_only
-        && matches!(request, Request::Update)
-    {
-        system.prepare_git_updates(approve_git)?
-    } else {
-        Vec::new()
-    };
-    let result = if !git_updates.is_empty() {
-        system.plan_git_upgrade(&git_updates, refresh)
-    } else if !options.plan.yes
+    let result = if !options.plan.yes
         && !options.plan.dry_run
         && !flags.fetch_only
         && io::stdin().is_terminal()
@@ -596,7 +465,6 @@ fn change_system(
     let mut change = match result {
         Ok(change) => change,
         Err(error) => {
-            forget_git_publisher(&system, &held, added_publisher);
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
                 return Ok(());
@@ -639,9 +507,7 @@ fn change_system(
         {
             system::clear_prefetched_upgrade();
         }
-        if !git_preview {
-            println!("Nothing to do.");
-        }
+        println!("Nothing to do.");
         return Ok(());
     }
     if !options.stage
@@ -720,7 +586,6 @@ fn change_system(
                         base_only: true,
                         ..flags
                     },
-                    None,
                 );
             }
             Err(error) => return Err(error),
@@ -731,9 +596,6 @@ fn change_system(
     // the plan is still current once the lock is held again.
     drop(held);
     if !confirm(options.plan.yes, "Proceed?")? {
-        if added_publisher.is_some() {
-            forget_git_publisher(&system, &system.lock()?, added_publisher);
-        }
         return Err(Canceled.into());
     }
     let held = system.lock()?;
@@ -753,7 +615,6 @@ fn change_system(
                         base_only: true,
                         ..flags
                     },
-                    None,
                 );
             }
             Err(error) => return Err(error),

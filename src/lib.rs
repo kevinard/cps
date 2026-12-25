@@ -16,7 +16,6 @@ mod file_caps;
 #[doc(hidden)]
 pub mod fuzz;
 mod generate;
-mod git_install;
 mod image;
 mod kdl_format;
 mod kernel;

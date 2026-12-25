@@ -18,7 +18,6 @@ destroy_failed=${CPS_VM_BTRFS_DESTROY_FAILED:-0}
 discard_failed=${CPS_VM_BTRFS_DISCARD_FAILED:-0}
 staged_transactions=${CPS_VM_STAGED_TRANSACTIONS:-0}
 system_commands=${CPS_VM_SYSTEM_COMMANDS:-0}
-git_installs=${CPS_VM_GIT_INSTALLS:-0}
 handover=${CPS_VM_STAGED_HANDOVER:-off}
 case $handover in
     off) vm_memory=768 ;;
@@ -29,10 +28,6 @@ case $handover in
         ;;
     *) echo 'CPS_VM_STAGED_HANDOVER must be off, success, or health-fail' >&2; exit 2 ;;
 esac
-if [[ $git_installs == 1 && $system_commands != 1 ]]; then
-    echo 'CPS_VM_GIT_INSTALLS requires CPS_VM_SYSTEM_COMMANDS=1' >&2
-    exit 2
-fi
 if [[ $health_fail != 0 && $health_fail != 1 && $health_fail != readiness ]]; then
     echo 'CPS_VM_BTRFS_HEALTH_FAIL must be 0, 1, or readiness' >&2
     exit 2
@@ -98,14 +93,6 @@ publish() {
     "$cps" publish manifests --repo repo --proto proto --key private.der manifest.kdl
 }
 base_packages=(test/live-root)
-if [[ $git_installs == 1 ]]; then
-    CPS_GIT_BUILD_BUSYBOX="$busybox" bash "$project/tests/seed-git-build.sh" "$cps" \
-        "$work/git-build" "$work/private.der"
-    "$cps" manifest generate --proto git-build --publisher test --version 1.0.0-0 \
-        system/git-build > git-build.kdl
-    "$cps" publish manifests --repo repo --proto git-build --key private.der git-build.kdl
-    base_packages+=(system/git-build)
-fi
 publish 1.0.0-0
 mkdir files
 root="$work/files/@"
@@ -250,19 +237,6 @@ publisher "test" {
 }
 boot-btrfs volume="/volume" environments="/volume/@captures" esp="/efi" root-partuuid="$root_uuid"$handover_initrd options="rw console=ttyS0 loglevel=3 init=/init-systemd$handover_options"
 CONFIG
-        if [[ $git_installs == 1 ]]; then
-            for tool in git bwrap; do
-                binary=$(command -v "$tool")
-                cp "$binary" "$root/usr/bin/$tool"
-                copy_runtime_deps "$root" "$binary"
-            done
-            ln -s git "$root/usr/bin/git-upload-pack"
-            # Root fetches and builds Git packages as this account, which
-            # the cps package's sysusers.d would create.
-            printf 'cps-build:x:990:990:CPS Git package builds:/:/usr/bin/nologin\n' >> "$root/etc/passwd"
-            printf 'cps-build:x:990:\n' >> "$root/etc/group"
-            install -m755 "$project/tests/git-install-guest.sh" "$root/usr/local/libexec/cps-system-workflow"
-        fi
     fi
     if [[ $destroy == 1 ]]; then
         touch "$root/etc/cps-btrfs-destroy"
@@ -831,9 +805,6 @@ if [[ $native_boot == 1 ]]; then
         if [[ $discard_failed == 1 ]]; then
             grep -Fx 'CPS_VM_BTRFS_DISCARD: failed trial discarded, nothing left to prune' uefi.log.clean
         fi
-    elif [[ $git_installs == 1 ]]; then
-        grep -Fx 'CPS_VM_GIT: tracked package advanced and pinned package stayed at its commit' uefi.log.clean
-        grep -Fx 'CPS_VM_GIT: rollback restored the tracked commit and payload' uefi.log.clean
     elif [[ $handover == health-fail ]]; then
         grep -Fx 'CPS_VM_HANDOVER: booted the staged root through kexec' uefi.log.clean
         grep -Fx 'CPS_VM_HANDOVER: firmware booted the fallback after failed health' uefi.log.clean

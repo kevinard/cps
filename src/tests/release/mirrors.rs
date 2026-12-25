@@ -1783,7 +1783,6 @@ fn expired_trust_roots_stop_mirror_sync_and_deferral() -> Result<()> {
         key: fs::read(&f.trust)?,
         track: Default::default(),
         build_trust: None,
-        git: None,
     };
     let state = mirror_release::check_deferral(&publisher, defer, "unavailable")?;
     assert_eq!(state.trust_root_expires, Some(expires.to_string()));

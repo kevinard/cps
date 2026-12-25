@@ -39,8 +39,6 @@ pub(crate) mod worker;
 pub(crate) enum Kind {
     PackageManifest,
     BuildRecipe,
-    GitPackage,
-    GitToolchain,
     ToolchainConfig,
     BuildTrust,
     BuildWorker,
@@ -60,8 +58,6 @@ impl Kind {
         match self {
             Self::PackageManifest => "package-manifest",
             Self::BuildRecipe => "build-recipe",
-            Self::GitPackage => "git-package",
-            Self::GitToolchain => "git-toolchain",
             Self::ToolchainConfig => "toolchain-config",
             Self::BuildTrust => "build-trust",
             Self::BuildWorker => "build-worker",
@@ -81,8 +77,6 @@ impl Kind {
         match self {
             Self::PackageManifest => MANIFEST_FORMAT,
             Self::BuildRecipe
-            | Self::GitPackage
-            | Self::GitToolchain
             | Self::ToolchainConfig
             | Self::BuildTrust
             | Self::BuildWorker
@@ -921,11 +915,6 @@ pub(crate) struct ImageDefinition {
     pub boot_btrfs: Option<BtrfsConfig>,
     pub stage_packages: BTreeSet<String>,
     pub cache_keep_versions: Option<usize>,
-    pub git_toolchain_config: Option<PathBuf>,
-    /// The pins a Git recipe's `toolchain "default"` stands for.
-    pub git_default_toolchain: Option<PathBuf>,
-    /// Worker limits for Git package builds.
-    pub git_worker_config: Option<PathBuf>,
     pub refresh_policies: BTreeMap<String, crate::repo::release::RefreshPolicy>,
     pub unattended_upgrade: UnattendedUpgradeConfig,
 }
@@ -1156,9 +1145,6 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
         boot_btrfs: None,
         stage_packages: BTreeSet::new(),
         cache_keep_versions: None,
-        git_toolchain_config: None,
-        git_default_toolchain: None,
-        git_worker_config: None,
         refresh_policies: BTreeMap::new(),
         unattended_upgrade: UnattendedUpgradeConfig::default(),
     };
@@ -1351,24 +1337,6 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                         pcr_key,
                     },
                 });
-            }
-            "git-toolchain-config" => {
-                ensure!(
-                    config.git_toolchain_config.is_none(),
-                    "duplicate git-toolchain-config node"
-                );
-                let fields = Fields::read(node, 1, &["default"], false)?;
-                config.git_toolchain_config = Some(parent.join(fields.string_arg(0)?));
-                config.git_default_toolchain =
-                    fields.string("default")?.map(|path| parent.join(path));
-            }
-            "git-worker-config" => {
-                ensure!(
-                    config.git_worker_config.is_none(),
-                    "duplicate git-worker-config node"
-                );
-                let path = Fields::read(node, 1, &[], false)?.string_arg(0)?;
-                config.git_worker_config = Some(parent.join(path));
             }
             "keep-cache-versions" => {
                 ensure!(
