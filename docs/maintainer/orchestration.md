@@ -2,13 +2,15 @@
 
 [Documentation](../README.md) · [Package maintainers](README.md)
 
-Once you maintain more than a handful of [build recipes](builds.md), packages depend on each other and a toolchain update or shared-library soname bump can ripple across your tree. CPS includes three planning commands for working with recipe trees at scale (see [`cps-recipe(1)`](../reference/man/cps-recipe.1)):
+Once you maintain more than a handful of [build recipes](builds.md), packages depend on each other and a toolchain update or shared-library soname bump can ripple across your tree. CPS includes these commands for working with recipe trees at scale (see [`cps-recipe(1)`](../reference/man/cps-recipe.1)):
 
 | Command | Question it answers |
 | --- | --- |
 | `cps recipe order` | In what order should I build these recipes so dependencies exist first? |
 | `cps recipe rebuilds` | Which packages break or need rebuilding after a library or package changes? |
 | `cps recipe repin` | How do I refresh pinned catalog, trust-root, manifest, and source digests in place? |
+| `cps recipe show` | What version is each recipe at, and which packages and sources does it have? |
+| `cps recipe compare-versions` | Which of two versions do upgrades prefer? |
 
 > **Note:** These commands only plan and edit recipe files; none of them runs builds or publishes packages. Feed their output into `cps build`, `cps publish bundle`, or your CI pipeline.
 

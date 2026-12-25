@@ -13,6 +13,12 @@
 .B \&order
 \&Print recipes in dependency order for building
 .TP
+.B \&show
+\&Print each recipe's version, packages, and sources
+.TP
+.B \&compare\-versions
+\&Print <, =, or > for the order in which upgrades take two versions
+.TP
 .B \&rebuilds
 \&List the packages and recipes to rebuild after packages change
 .TP
@@ -78,6 +84,38 @@
 .TP
 .B \&\-\-json
 \&Print JSON instead of text, with each recipe's packages and predecessors
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps recipe show"
+\&Print each recipe's version, packages, and sources
+.PP
+.B \&cps recipe show [OPTIONS] <PATH>...
+.PP
+.B Arguments
+.TP
+.B \&<PATH>...
+\&Recipe files or directories to search for recipes
+.PP
+.B Options
+.TP
+.B \&\-\-json
+\&Print JSON instead of text, with source pins and package links
+.TP
+.B \&\-h, \-\-help
+\&Print help
+.SS "\&cps recipe compare\-versions"
+\&Print <, =, or > for the order in which upgrades take two versions
+.PP
+.B \&cps recipe compare\-versions <LEFT> <RIGHT>
+.PP
+.B Arguments
+.PP
+.B \&<LEFT>
+.PP
+.B \&<RIGHT>
+.PP
+.B Options
 .TP
 .B \&\-h, \-\-help
 \&Print help
