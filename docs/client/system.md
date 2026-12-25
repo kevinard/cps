@@ -269,8 +269,8 @@ environment titled `Canopa backup` without changing what boots next. If a live
 update causes trouble, switch back and reboot:
 
 ```sh
-cps boot list
-sudo cps boot activate "$backup_id"
+sudo cps boot rollback
+sudo systemctl reboot
 ```
 
 Backups count toward your

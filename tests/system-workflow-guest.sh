@@ -240,7 +240,9 @@ if [ -f /volume/@captures/cli-upgrade ]; then
     # Undo the configuration edits on this root; the autoremove phase repeats them.
     $bb cp /run/cps-image.kdl /etc/cps/image.kdl
     $bb mv /repository/offline-current /repository/current
-    cps boot activate --esp /efi --btrfs-volume /volume "$backup"
+    cps boot rollback --esp /efi --btrfs-volume /volume > /run/cps-rollback
+    $bb grep -Fx "Selected $backup for the next boot" /run/cps-rollback
+    $bb grep -E '^  remove \(revision [0-9]+, 1 package\)$' /run/cps-rollback
     echo 'CPS_VM_SYSTEM: removed a package live after saving a backup environment'
     $bb sync
     exec $bb reboot -f
@@ -331,6 +333,12 @@ echo 'CPS_VM_SYSTEM: resumed a failed live restart after reboot'
 test "$(cps-demo)" = 2.0.0-0
 verify_service 2.0.0-0
 test "$(environments)" = "$before"
+# The root was never staged, so only the backup can undo the live upgrade.
+cps boot rollback --dry-run > /run/cps-rollback-preview
+$bb grep -Fx "Would select $(newest_backup) for the next boot" /run/cps-rollback-preview
+$bb grep -E '^  upgrade \(revision [0-9]+, 2 packages\)$' /run/cps-rollback-preview
+test "$($bb grep -c '^  .*(revision ' /run/cps-rollback-preview)" = 1
+echo 'CPS_VM_SYSTEM: a rollback undoes a live upgrade'
 
 $bb cp /repository/catalog-base-upgrade /repository/current
 code=0

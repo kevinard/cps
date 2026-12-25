@@ -27,6 +27,7 @@ use rustix::fs::fstatfs;
 use crate::{
     apply::apply,
     image::{BootParent, Image, root::Root},
+    model::is_uuid,
     plan::{Plan, Request},
     verify::verify_image,
 };
@@ -45,7 +46,7 @@ pub(crate) use etc_merge::last_report as last_etc_merge;
 pub(crate) use etc_merge::{EtcMergeReport, saved_versions as saved_etc_versions};
 pub(crate) use offline::{BootImage, ExtraSubvolume, create_boot_image};
 pub(crate) use systemd_boot::{
-    Activation, BootEnvironment, BootPruneReport, BootRemoval, TrialDiscard, TrialPolicy,
+    Activation, BootEnvironment, BootPruneReport, BootRemoval, Rollback, TrialDiscard, TrialPolicy,
     boot_measurements, destroy_btrfs_boot_environment, list_boot_environments,
     mount_boot_environment, rename_boot_environment, unmount_boot_environment,
 };
@@ -89,6 +90,18 @@ pub(crate) fn mib(bytes: u64) -> String {
 
 pub(crate) fn entry_id(image: &str, revision: u64) -> String {
     format!("cps-{image}-{revision}")
+}
+
+/// The directory name of the backup of `image` at `revision`.
+pub(crate) fn backup_directory(image: &str, revision: u64) -> String {
+    format!("backup-{image}-{revision}")
+}
+
+/// The image and revision that a [`backup_directory`] name records.
+fn backup_source(directory: &str) -> Option<(&str, u64)> {
+    let (image, revision) = directory.strip_prefix("backup-")?.rsplit_once('-')?;
+    let revision = revision.parse().ok()?;
+    is_uuid(image).then_some((image, revision))
 }
 
 fn source_date_epoch() -> Result<Option<u32>> {

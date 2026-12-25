@@ -287,14 +287,16 @@ If you boot the fallback manually while a trial is still pending, run
 
 Before applying a live change to `/`, CPS snapshots the running root into an
 unselected known-good entry titled `Canopa backup` (unless `live-backup=#false`).
-If a live update misbehaves, activate the backup and reboot:
+If a live update misbehaves, return to the backup and reboot:
 
 ```sh
-cps boot list
-sudo cps boot activate "$backup_id"
+sudo cps boot rollback
+sudo systemctl reboot
 ```
 
 Backups count toward `keep-environments` and each keeps its own ESP boot files.
+CPS never prunes the backup from before the last change, nor the one from before
+the latest upgrade, so small changes made after an upgrade don't push it out.
 If ESP space runs low, run `sudo cps boot prune`, reduce `keep-environments`,
 or set `live-backup=#false`.
 
@@ -357,8 +359,9 @@ simply re-run `boot destroy`.
 Run `sudo cps boot prune` (with `--dry-run` to preview, or `--keep N`, 1–99, to
 override `keep-environments`) to clean up interrupted `.cps-destroy` records,
 failed or abandoned trials, and unnamed known-good environments older than
-`keep-environments`. Protected environments and
-[named environments](boot-operations.md#manage-named-environments) are never
+`keep-environments`. The running and selected environments, their fallbacks,
+the [backups](#backups-before-live-changes) from before the last change and the
+latest upgrade, and [named environments](boot-operations.md#manage-named-environments) are never
 removed automatically.
 
 With `auto-prune=#true` (the default), system commands prune automatically

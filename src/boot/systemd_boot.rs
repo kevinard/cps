@@ -9,6 +9,7 @@ mod prepared;
 mod prune;
 mod session;
 mod uefi;
+mod undo;
 pub(crate) use destroy::destroy_btrfs_boot_environment;
 pub(crate) use manage::validate_name as validate_environment_name;
 pub(crate) use manage::{
@@ -40,6 +41,7 @@ use crate::{
     image::{
         Image, State,
         diff::{ImageDiff, diff_open_images},
+        history::HistoryEntry,
         root::Root,
     },
     model::{digest, digest_reader, is_uuid, validate_digest},
@@ -219,7 +221,18 @@ pub(crate) fn boot_measurements(esp: &Path) -> Result<Vec<BootMeasurement>> {
     Ok(measurements)
 }
 
-pub(super) fn rollback(esp: &Path, id: Option<&str>, volume: &BtrfsVolume) -> Result<String> {
+/// The environment that a rollback selects.
+#[derive(Debug)]
+pub(crate) struct Rollback {
+    pub id: String,
+    /// The transactions it undoes, newest first. Only a rollback that names
+    /// no environment reports them.
+    pub undone: Vec<HistoryEntry>,
+}
+
+/// Select environment `id` for the next boot, or without one the environment
+/// from before the last change.
+pub(super) fn rollback(esp: &Path, id: Option<&str>, volume: &BtrfsVolume) -> Result<Rollback> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
     let mut session = EspSession::lock(&esp, FlockOperation::LockExclusive)?;
     let Inventory {
@@ -240,19 +253,48 @@ pub(super) fn rollback(esp: &Path, id: Option<&str>, volume: &BtrfsVolume) -> Re
             None
         }
     };
-    let target = rollback_target(current, &entries, id)?;
+    let (target, before) = match id {
+        Some(id) => (find_known_good(&entries, id)?, None),
+        None => {
+            let current = current.context("no configured default CPS boot environment")?;
+            // Rolling back is also the way out of a root that is damaged.
+            let before = session
+                .open_entry(volume, current, Verify::Identity)
+                .and_then(|image| Ok((image.settings()?.revision, image)))
+                .inspect_err(|error| {
+                    eprintln!(
+                        "Warning: could not read what {} changed: {error:#}",
+                        current.id
+                    );
+                })
+                .ok();
+            let revision = before.as_ref().map(|(revision, _)| *revision);
+            let target = undo::undo_target(current, revision, &entries)?;
+            (target, before.map(|(_, image)| image))
+        }
+    };
     verify_fallback_artifacts(&esp, target)?;
-    let _root_lock = session
+    let image = session
         .open_entry(volume, target, Verify::Quick)
         .context("checking the Btrfs rollback root")?;
+    let undone = match before {
+        Some(before) => before.changes_since(&image).unwrap_or_else(|error| {
+            eprintln!("Warning: could not read what the rollback undoes: {error:#}");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
     // A backup stays read-only until it is selected to boot.
-    super::btrfs::make_writable(&_root_lock.root)?;
+    super::btrfs::make_writable(&image.root)?;
     if let Some(firmware) = firmware {
         firmware.rollback(&esp, &target.id, &entries)?;
     } else {
         LoaderPolicy::pinned(&target.id).write(&esp.join("loader/loader.conf"))?;
     }
-    Ok(target.id.clone())
+    Ok(Rollback {
+        id: target.id.clone(),
+        undone,
+    })
 }
 
 pub(super) fn with_registered_images<T>(
@@ -292,7 +334,7 @@ pub(super) fn preview_btrfs_rollback(
     volume: &BtrfsVolume,
     id: Option<&str>,
     paths: bool,
-) -> Result<(String, ImageDiff)> {
+) -> Result<(Rollback, ImageDiff)> {
     let esp = fs::canonicalize(esp).context("opening the EFI system partition")?;
     let mut session = EspSession::lock(&esp, FlockOperation::LockShared)?;
     let Inventory {
@@ -307,15 +349,25 @@ pub(super) fn preview_btrfs_rollback(
     let policy = policy.context(NO_SELECTION)?;
     let current = rollback_source(&policy, &entries, firmware.as_ref())?
         .context("no configured default CPS boot environment")?;
-    let target = rollback_target(Some(current), &entries, id)?;
-    verify_fallback_artifacts(&esp, target)?;
     let before = session
         .open_entry(volume, current, Verify::Identity)
         .context("opening the configured default root")?;
+    let target = match id {
+        Some(id) => find_known_good(&entries, id)?,
+        None => undo::undo_target(current, Some(before.settings()?.revision), &entries)?,
+    };
+    verify_fallback_artifacts(&esp, target)?;
     let after = session
         .open_entry(volume, target, Verify::Full)
         .context("checking the rollback root")?;
-    Ok((target.id.clone(), diff_open_images(&before, &after, paths)?))
+    let rollback = Rollback {
+        id: target.id.clone(),
+        undone: match id {
+            Some(_) => Vec::new(),
+            None => before.changes_since(&after)?,
+        },
+    };
+    Ok((rollback, diff_open_images(&before, &after, paths)?))
 }
 
 fn rollback_source<'a>(
@@ -324,28 +376,12 @@ fn rollback_source<'a>(
     firmware: Option<&uefi::Firmware>,
 ) -> Result<Option<&'a BootEntry>> {
     // Firmware has already consumed BootNext while the trial is running.
-    // Its recorded parent is still the rollback target for that boot.
+    // A rollback still starts from it for that boot.
     let trial = firmware
         .map(|fw| fw.running_trial(entries))
         .transpose()?
         .flatten();
     Ok(trial.or_else(|| policy.selected(entries)))
-}
-
-fn rollback_target<'a>(
-    current: Option<&'a BootEntry>,
-    entries: &'a [BootEntry],
-    id: Option<&str>,
-) -> Result<&'a BootEntry> {
-    if let Some(id) = id {
-        return find_known_good(entries, id);
-    }
-    let current = current.context("no configured default CPS boot environment")?;
-    let parent = current
-        .parent
-        .as_deref()
-        .context("no recorded parent boot environment")?;
-    find_known_good(entries, parent).context("the recorded parent is unavailable")
 }
 
 fn find_known_good<'a>(entries: &'a [BootEntry], id: &str) -> Result<&'a BootEntry> {

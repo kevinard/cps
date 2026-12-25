@@ -26,7 +26,7 @@
 \&Unmount an environment's inspection mount
 .TP
 .B \&rollback
-\&Activate the recorded fallback of the configured default for the next boot
+\&Undo the last change by selecting the environment from before it for the next boot
 .TP
 .B \&stage
 \&Stage a saved plan in a writable Btrfs snapshot of a read\-only baseline
@@ -188,7 +188,7 @@
 .B \&\-h, \-\-help
 \&Print help
 .SS "\&cps boot rollback"
-\&Activate the recorded fallback of the configured default for the next boot
+\&Undo the last change by selecting the environment from before it for the next boot
 .PP
 .B \&cps boot rollback [OPTIONS]
 .PP
@@ -204,7 +204,7 @@
 \&Mounted Btrfs top\-level volume holding the roots (default: from \-\-config)
 .TP
 .B \&\-n, \-\-dry\-run
-\&Compare the configured default with the fallback without changing boot selection
+\&Show what would be selected and what it undoes without changing boot selection
 .TP
 .B \&\-\-paths
 \&Include managed file actions and ownership in the preview. Requires \-\-dry\-run

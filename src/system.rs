@@ -24,10 +24,11 @@ use crate::{
         repair_pending_live, resume_live,
     },
     boot::{
-        TrialPolicy, backup_running_btrfs, cancel_prepared_trial, discard_auto_staged_btrfs_trial,
-        discard_btrfs_trial, entry_id, etc_merge, is_read_only, is_registered_btrfs, make_writable,
-        pending_trial, prune_btrfs_boot_environments, rollback_btrfs_boot_environment,
-        stage_running_btrfs, validate_environment_name, with_running_environment,
+        TrialPolicy, backup_directory, backup_running_btrfs, cancel_prepared_trial,
+        discard_auto_staged_btrfs_trial, discard_btrfs_trial, entry_id, etc_merge, is_read_only,
+        is_registered_btrfs, make_writable, pending_trial, prune_btrfs_boot_environments,
+        rollback_btrfs_boot_environment, stage_running_btrfs, validate_environment_name,
+        with_running_environment,
     },
     fetch_plan,
     git_install::{GitBuild, GitBuildConfig, GitSource, GitStore},
@@ -1305,7 +1306,7 @@ impl System {
         let settings = Image::open_query(Path::new(ROOT))?.settings()?;
         let output = boot
             .environments
-            .join(format!("backup-{}-{}", settings.id, settings.revision));
+            .join(backup_directory(&settings.id, settings.revision));
         let root = output.join("root");
         if root.try_exists()? {
             let backup = Image::open_query(&root)?.settings()?;
