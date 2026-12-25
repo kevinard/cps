@@ -68,7 +68,7 @@ jobs:
             export CPS_TUF_FIXTURE="$PWD/target/debug/examples/tuf-fixture"
             for test in package-identity manifest-dependencies elf-transactions elf-profile systemd-actions \
                 hwdb-trigger triggers mediators package-freezes git-snapshots sources build build-outputs \
-                release-ci release-notes sharded-mirror deploy-mirror repository-infrastructure boot-image \
+                sharded-mirror deploy-mirror repository-infrastructure boot-image \
                 recipe-orchestration rebuild exit-status json-output; do
               bash "tests/$test.sh"
             done

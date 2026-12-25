@@ -137,7 +137,7 @@ To also test installing a packaged livepatch from a signed repo, pass
 > **Warning:** A timed-out livepatch `apply` or `disable` may still be
 > transitioning—always check `status` before retrying, and remember patches do
 > not persist across reboot (see
-> [Build and publish a kernel livepatch](../publisher/publishing.md#build-and-publish-a-kernel-livepatch)).
+> [Publish a kernel livepatch](../publisher/publishing.md#publish-a-kernel-livepatch)).
 
 ## Staged kernel handover
 

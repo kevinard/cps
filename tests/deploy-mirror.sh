@@ -9,9 +9,8 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 
 mkdir -p keys public proto/usr/share
-export CPS_MIRROR_DIR=$work/public CPS_MIRROR_TUF_ROOT=$work/root.json
-export CPS_MIRROR_TUF_KEYS=$work/keys CPS_MIRROR_TRUST_ROOT=$work/trust-root.json
-unset CPS_MIRROR_TUF_ACTIVE_ROOT
+# What deploy and refresh sign with. The active root is empty until a rotation.
+tuf_keys=$work/keys trust_root=$work/trust-root.json active_root=
 openssl genpkey -algorithm ED25519 -outform DER -out publisher-private.der
 "$CPS_BIN" repo trust init --repo repo --publisher canopa --key publisher-private.der >/dev/null
 cp repo/trust/1.json trust-root.json
@@ -32,7 +31,14 @@ publish() {
     "$CPS_BIN" publish manifests --repo repo --proto proto --key "$signing_key" manifest.kdl
 }
 
-deploy() { "$project/ci/deploy-mirror.sh" repo canopa "$1"; }
+# mirror deploy|refresh CATALOG [OPTION...]
+mirror() {
+    local command=$1 catalog=$2
+    shift 2
+    "$CPS_BIN" repo "$command" --repo repo --output public --tuf-root root.json --trust-root "$trust_root" \
+        --key-dir "$tuf_keys" ${active_root:+--active-tuf-root "$active_root"} --catalog "$catalog" "$@"
+}
+deploy() { mirror deploy "$@"; }
 exec {mirror_fd}< public
 mirror_url=file:///proc/self/fd/$mirror_fd
 sync_mirror() {
@@ -42,11 +48,6 @@ sync_mirror() {
 
 publish 1
 first=$(cat repo/current)
-if "$project/ci/deploy-mirror.sh" repo runtime "$first" 2> publisher.log; then
-    echo 'A deployment for another publisher was accepted' >&2
-    exit 1
-fi
-rg -F 'The trust root is for publisher canopa, not runtime' publisher.log
 deploy "$first"
 sync_mirror "$first"
 # The trust-root.json target is the newest trust root of the deployed catalog.
@@ -92,9 +93,7 @@ sync_mirror "$second"
 cmp public/metadata/{1,2}.targets.json
 cmp original-descriptor.json public/publisher.json
 
-CPS_RELEASE_DEPLOY="$project/ci/deploy-mirror.sh" CPS_RELEASE_REPO="$work/repo" \
-    CPS_RELEASE_PUBLISHER=canopa bash "$project/ci/release.sh" deploy-current "$second"
-[[ $(cat repo/.ci-deployed-catalog) == "$second" ]]
+deploy "$second"
 jq -e '.signed.version == 4' public/metadata/timestamp.json
 sync_mirror "$second"
 
@@ -104,7 +103,7 @@ if deploy "$second"; then
     echo 'An existing origin was deployed without a trusted version floor' >&2
     exit 1
 fi
-CPS_MIRROR_INITIAL_VERSION=4 deploy "$second"
+deploy "$second" --initial-version 4
 jq -e '.signed.version == 5' public/metadata/timestamp.json
 sync_mirror "$second"
 cp public/metadata/timestamp.json before-rotation.json
@@ -120,7 +119,7 @@ for role in root targets snapshot timestamp; do
     tuftool root gen-rsa-key root-v2.json "$key" --role "$role"
 done
 tuftool root sign root-v2.json --key "$work/next-offline-root.pem"
-export CPS_MIRROR_TUF_ACTIVE_ROOT=$work/root-v2.json CPS_MIRROR_TUF_KEYS=$work/next-keys
+active_root=$work/root-v2.json tuf_keys=$work/next-keys
 if deploy "$second"; then
     echo 'A root without the previous root signature was published' >&2
     exit 1
@@ -138,7 +137,7 @@ for member in b c; do
     tuftool root gen-rsa-key root-v3.json "$work/quorum-keys/$member.pem" --role root
 done
 tuftool root sign root-v3.json --key "$work/next-offline-root.pem" --key "$work/quorum-keys/b.pem"
-if CPS_MIRROR_TUF_ACTIVE_ROOT=$work/root-v3.json deploy "$second"; then
+if active_root=$work/root-v3.json deploy "$second"; then
     echo 'A root rotation skipped a version' >&2
     exit 1
 fi
@@ -148,12 +147,12 @@ cmp root.json public/metadata/1.root.json
 cmp root-v2.json public/metadata/2.root.json
 sync_mirror "$second"
 jq -e '.signed.version == 2' cache/.tuf/trusted/root.json
-if CPS_MIRROR_TUF_ACTIVE_ROOT= CPS_MIRROR_TUF_KEYS=$work/keys deploy "$second"; then
+if active_root= tuf_keys=$work/keys deploy "$second"; then
     echo 'A previous root was accepted as active' >&2
     exit 1
 fi
 
-CPS_MIRROR_TUF_ACTIVE_ROOT=$work/root-v3.json deploy "$second"
+active_root=$work/root-v3.json deploy "$second"
 cmp root.json public/metadata/1.root.json
 cmp root-v2.json public/metadata/2.root.json
 cmp root-v3.json public/metadata/3.root.json
@@ -170,7 +169,7 @@ tuftool root bump-version root-v4.json
 tuftool root remove-key root-v4.json "$revoked"
 replacement=$(tuftool root gen-rsa-key root-v4.json "$work/quorum-keys/d.pem" --role root)
 tuftool root sign root-v4.json --key "$work/quorum-keys/b.pem" --key "$work/quorum-keys/d.pem"
-if CPS_MIRROR_TUF_ACTIVE_ROOT=$work/root-v4.json deploy "$second" > revocation.log 2>&1; then
+if active_root=$work/root-v4.json deploy "$second" > revocation.log 2>&1; then
     echo 'A revocation with only one signature from the old root quorum was published' >&2
     exit 1
 fi
@@ -179,7 +178,7 @@ rg -F 'Signature threshold of 2 not met for role root (1 valid signatures)' revo
 cmp before-revocation.json public/metadata/timestamp.json
 
 tuftool root sign root-v4.json --cross-sign root-v3.json --key "$work/quorum-keys/c.pem"
-CPS_MIRROR_TUF_ACTIVE_ROOT=$work/root-v4.json deploy "$second"
+active_root=$work/root-v4.json deploy "$second"
 cmp root.json public/metadata/1.root.json
 for root_version in 2 3 4; do
     cmp "root-v$root_version.json" "public/metadata/$root_version.root.json"
@@ -196,11 +195,11 @@ jq -e --arg revoked "$revoked" --arg replacement "$replacement" '
 jq -e '.signed.version == 4' new-cache/.tuf/trusted/root.json
 
 # Routine refreshes need only the timestamp key. Take the other release keys offline.
-export CPS_MIRROR_TUF_ACTIVE_ROOT=$work/root-v4.json
+active_root=$work/root-v4.json
 mkdir offline-keys
 mv -- next-keys/targets.pem next-keys/snapshot.pem offline-keys/
 # Like the refresh timer, a refresh finds the active root on the web root.
-refresh() { CPS_MIRROR_TUF_ACTIVE_ROOT= "$project/ci/deploy-mirror.sh" repo canopa "$1" refresh; }
+refresh() { active_root= mirror refresh "$@"; }
 before=$(jq -er '.signed.version' public/metadata/timestamp.json)
 snapshot=$(jq -er '.signed.meta["snapshot.json"].version' public/metadata/timestamp.json)
 if deploy "$second"; then
@@ -242,13 +241,13 @@ cat saved-snapshot.json > "$snapshot_file"
 cmp before-forgery.json public/metadata/timestamp.json
 
 # A snapshot that would expire before the next timestamp needs the snapshot key.
-if CPS_MIRROR_TIMESTAMP_LIFETIME='40 days' refresh "$second" > snapshot.log 2>&1; then
+if refresh "$second" --timestamp-lifetime '40 days' > snapshot.log 2>&1; then
     echo 'A refresh outlived its snapshot without the snapshot key' >&2
     exit 1
 fi
 rg -F 'Supply a snapshot key source' snapshot.log
 cp -- offline-keys/snapshot.pem next-keys/
-CPS_MIRROR_TIMESTAMP_LIFETIME='40 days' refresh "$second"
+refresh "$second" --timestamp-lifetime '40 days'
 jq -e --argjson version "$((before + 3))" \
     '.signed.version == $version and .signed.meta["snapshot.json"].version == $version' \
     public/metadata/timestamp.json
@@ -283,7 +282,7 @@ sync_mirror "$third"
 # The descriptor advances to a later trust root of the catalog's history, so
 # new clients bootstrap from the newest version.
 cp repo/trust/2.json newest-trust-root.json
-CPS_MIRROR_TRUST_ROOT=$work/newest-trust-root.json deploy "$third"
+trust_root=$work/newest-trust-root.json deploy "$third"
 cmp newest-trust-root.json <(jq -er '.trust_root' public/publisher.json | base64 -d)
 cmp <(jq -S 'del(.trust_root)' original-descriptor.json) <(jq -S 'del(.trust_root)' public/publisher.json)
 cp public/publisher.json newest-descriptor.json
@@ -302,7 +301,7 @@ openssl genpkey -algorithm ED25519 -outform DER -out foreign-private.der
 "$CPS_BIN" repo trust init --repo foreign --publisher canopa --key foreign-private.der >/dev/null
 jq --arg trust_root "$(base64 -w0 foreign/trust/1.json)" '.trust_root = $trust_root' \
     newest-descriptor.json > public/publisher.json
-if CPS_MIRROR_TRUST_ROOT=$work/newest-trust-root.json deploy "$third" 2>deploy.err; then
+if trust_root=$work/newest-trust-root.json deploy "$third" 2>deploy.err; then
     echo 'A foreign advertised trust root was replaced' >&2
     exit 1
 fi

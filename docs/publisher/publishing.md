@@ -14,7 +14,7 @@ evidence enforced before anything enters the catalog. See
 - [Keys and where they live](#keys-and-where-they-live)
 - [Create the trust root](#create-the-trust-root)
 - [Publish packages](#publish-packages)
-  - [Build and publish a kernel livepatch](#build-and-publish-a-kernel-livepatch)
+  - [Publish a kernel livepatch](#publish-a-kernel-livepatch)
   - [Enable catalog file indexes](#enable-catalog-file-indexes)
   - [Sign with several catalog keys or an external signer](#sign-with-several-catalog-keys-or-an-external-signer)
 - [Publishing policy](#publishing-policy)
@@ -114,50 +114,24 @@ or `usr/lib/sysimage/cps`. For a protected repository, install your
 [publishing policy](#publishing-policy) before the first publication; to serve
 packages over HTTPS, [export and sign a mirror](mirrors.md).
 
-### Build and publish a kernel livepatch
+### Publish a kernel livepatch
 
-A livepatch targets one exact deployed x86-64 kernel build. Start from a fresh
-copy of that release's configured kernel build tree (`CONFIG_LIVEPATCH` and
-`CONFIG_KLP_BUILD` enabled, `vmlinux` and `scripts/sign-file` built, and
-`patchutils` installed—`klp-build` modifies `--kernel-tree` in place):
+A livepatch package ships one signed module for each exact kernel build it
+patches, as `usr/lib/livepatch/<kernel-build-id>/<module>.ko`. The build ID is
+the GNU build ID of that kernel's `vmlinux`. canopa-tools has a script that
+builds the module with the kernel's `klp-build`, signs it, and
+[prepares the package](https://github.com/kevinard/canopa-tools/blob/main/docs/livepatches.md):
 
 ```sh
-cps kernel livepatch build \
-    --kernel-tree /build/linux --vmlinux /releases/linux/vmlinux \
-    --module canopa_livepatch_2026_01 \
-    --signing-key /secure/kernel-signing.pem \
-    --signing-cert /secure/kernel-signing.x509 \
-    --publisher canopa --package livepatch/server-2026-01 --version 1.0-0 \
-    --output prepared-livepatch fixes/*.patch
-
 cps publish manifests --repo repo --proto prepared-livepatch/proto \
     --key private.der prepared-livepatch/manifest.kdl
 ```
 
-List patch files in application order (use `-j N` for parallelism). CPS verifies
-that the tree's `vmlinux` GNU build ID matches `--vmlinux`, signs the module
-with the digest the tree is configured for (`CONFIG_MODULE_SIG_HASH`), and
-places it under `usr/lib/livepatch/<kernel-build-id>/`. Each new cumulative
-livepatch for the same kernel must include earlier fixes and use a new
-`--module` name. When a new package supersedes another one, add an `exclude`
-dependency on it; when two packages stack, add a `require` from the later one
-to the earlier one. Clients report candidates that relate neither way as
-ambiguous.
-
-To keep the module signing key inside an HSM or KMS instead of on disk, pass a
-`pkcs11:` URI to `--signing-key` (forwarded directly to `scripts/sign-file`) or
-pass `--signer PROGRAM` instead of `--signing-key`. An external signer receives
-the unsigned `.ko` bytes on stdin along with `CPS_SIGNER_PROTOCOL=1`,
-`CPS_SIGNER_CONTEXT=kernel-module`, `CPS_SIGNER_ALGORITHM=<digest>` (the
-tree's `CONFIG_MODULE_SIG_HASH`, such as `sha512`), and
-`CPS_SIGNER_CERT=<path>` in its environment, and writes the raw detached
-PKCS#7/CMS signature to stdout for `scripts/sign-file -s` to attach. The
-certificate's public key tells the signer which key type to use (RSA, ECDSA,
-or ML-DSA).
-
-> **Warning:** Keep the kernel module signing key outside both the source tree
-> and the published package, and preserve the signed module's exact bytes
-> through packaging.
+Each new cumulative livepatch for the same kernel must include earlier fixes and
+use a new module name. When a new package supersedes another one, add an
+`exclude` dependency on it; when two packages stack, add a `require` from the
+later one to the earlier one. Clients report candidates that relate neither way
+as ambiguous.
 
 For a [protected repository](#publishing-policy), pass the signed module as a
 digest-pinned input to an approved recipe and publish with `cps publish bundle`
@@ -275,7 +249,8 @@ only release profiles changed in `publish-policy.kdl`, set
 `refresh-profiles=#true` on the `release` node to publish a profile-only update.
 To stage and test a candidate before advancing `repo/current`, run with
 `--prepare` and later promote with `--expect-catalog SHA256`. See
-[Rehearse and promote releases](release-process.md) and
+[Releases](https://github.com/kevinard/canopa-tools/blob/main/docs/releases.md) in canopa-tools, which stages, tests, and promotes
+candidates from separate hosts, and
 [Checking release composition](profiles.md#checking-release-composition).
 
 ## Publisher trust root

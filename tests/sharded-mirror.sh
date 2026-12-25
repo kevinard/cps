@@ -10,9 +10,6 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 
 mkdir -p keys public proto
-export CPS_MIRROR_DIR=$work/public CPS_MIRROR_TUF_ROOT=$work/seed/root.json
-export CPS_MIRROR_TUF_KEYS=$work/keys CPS_MIRROR_TRUST_ROOT=$work/trust-root.json
-unset CPS_MIRROR_TUF_ACTIVE_ROOT CPS_MIRROR_INITIAL_VERSION
 openssl genpkey -algorithm ED25519 -outform DER -out publisher-private.der
 "$CPS_BIN" repo trust init --repo repo --publisher canopa --key publisher-private.der >/dev/null
 cp repo/trust/1.json trust-root.json
@@ -34,9 +31,13 @@ sync_mirror() {
         --metadata "file://$work/public/metadata/" --targets "file://$work/public/targets/" \
         --require-catalog "$(cat repo/current)"
 }
+deploy() {
+    "$CPS_BIN" repo deploy --repo repo --output public --tuf-root seed/root.json \
+        --trust-root trust-root.json --key-dir keys --catalog "$(cat repo/current)"
+}
 for version in 1 2 3; do
     if [[ $version != 1 ]]; then publish "$version"; fi
-    "$project/ci/deploy-mirror.sh" repo canopa "$(cat repo/current)"
+    deploy
     sync_mirror
     jq -e '.signed.targets | keys == ["current", "publisher", "trust-root.json"]' \
         "public/metadata/$version.targets.json"
@@ -48,7 +49,7 @@ cp "$state" signer-state.json
 cp public/metadata/timestamp.json timestamp.json
 for filter in 'del(.format)' '.format = 2'; do
     jq "$filter" signer-state.json > "$state"
-    if "$project/ci/deploy-mirror.sh" repo canopa "$(cat repo/current)" > deploy.log 2>&1; then
+    if deploy > deploy.log 2>&1; then
         echo 'The mirror signer accepted an unsupported state format' >&2
         exit 1
     fi

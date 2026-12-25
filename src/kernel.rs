@@ -2,7 +2,6 @@
 
 pub(crate) mod handover;
 mod livepatch;
-mod livepatch_build;
 
 use std::{
     fs::{File, OpenOptions},

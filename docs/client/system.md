@@ -380,7 +380,7 @@ same build need a `require` between them to set their order, or the report is
 
 Undo an active patch with `sudo cps kernel livepatch disable MODULE` (see
 [cps-kernel(1)](../reference/man/cps-kernel.1) and
-[Build and publish a kernel livepatch](../publisher/publishing.md#build-and-publish-a-kernel-livepatch)).
+[Publish a kernel livepatch](../publisher/publishing.md#publish-a-kernel-livepatch)).
 
 ## Recover an interrupted change
 

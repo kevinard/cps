@@ -60,7 +60,7 @@ man -M "$man_dir" cps
 | Export, sign, sync, or refresh a mirror by hand | [repo](man/cps-repo.1) (`repo export`, `repo sign-export`, `repo refresh-metadata`, `repo sync`) | [Serve a mirror](../publisher/mirrors.md) · [Mirror clients](../client/mirrors.md) |
 | Choose and rank the mirrors a client uses | [publisher](man/cps-publisher.1) (`publisher mirror list`, `publisher mirror rank`) | [Mirror lists](../client/publishers.md#mirror-lists) |
 | Create, name, inspect, or switch boot environments | [boot](man/cps-boot.1) | [Boot operations](../setups/boot-operations.md) |
-| Build, apply, and inspect kernel livepatches | [kernel](man/cps-kernel.1) | [Apply a livepatch](../client/system.md#apply-a-livepatch) |
+| Apply and inspect kernel livepatches | [kernel](man/cps-kernel.1) | [Apply a livepatch](../client/system.md#apply-a-livepatch) |
 
 ## Configuration and data formats
 
@@ -88,7 +88,7 @@ layouts and golden fixtures, see [Format specifications](formats.md).
 | Payload delta, version 1 | [Sharded targets and delta payloads](../publisher/mirrors.md#sharded-targets-and-delta-payloads) |
 | Image lock in JSON, version 1 | [Reproduce a package composition](../client/profiles.md#provisioning-the-same-composition-on-another-machine) |
 | CPS boot entry metadata, version 1 | [Inspect and roll back boot environments](../setups/boot-operations.md) |
-| Publisher bootstrap descriptor in JSON, version 1 | [Signed mirror release notes](../publisher/mirrors.md#publishing-and-verifying-signed-mirror-release-notes) |
+| Publisher bootstrap descriptor in JSON, version 1 | [Deploying and refreshing](../publisher/mirrors.md#deploying-and-refreshing) |
 
 ## Regenerate the man pages
 
