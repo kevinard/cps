@@ -293,77 +293,42 @@ pub(crate) fn read(path: &Path) -> Result<(Vec<u8>, BuildRecipe)> {
     Ok((bytes, recipe))
 }
 
-/// Read the recipe that a build runs: `path` with its options overridden and,
-/// when the recipe names no environment, the worker's default `environment`
-/// added. The sandbox and the attestation both use this effective document,
-/// so the published recipe states everything that shaped the build.
+/// Read the recipe that a build runs: `path` and, when the recipe names no
+/// environment, the worker's default `environment` added. The sandbox and the
+/// attestation both use this effective document, so the published recipe
+/// states everything that shaped the build.
 pub(crate) fn read_effective(
     path: &Path,
-    overrides: &BTreeMap<String, String>,
     environment: Option<&str>,
 ) -> Result<(Vec<u8>, BuildRecipe)> {
     let (bytes, recipe) = read(path)?;
-    for (name, value) in overrides {
-        ensure!(
-            recipe.options.contains_key(name),
-            "build option {name:?} is not declared in the recipe"
-        );
-        check_option(name, value)?;
-    }
-    let environment = environment.filter(|_| recipe.environment.is_none());
-    if environment.is_none()
-        && overrides
-            .iter()
-            .all(|(name, value)| recipe.options.get(name) == Some(value))
-    {
+    let Some(environment) = environment.filter(|_| recipe.environment.is_none()) else {
         return Ok((bytes, recipe));
-    }
+    };
 
     let mut doc = document(std::str::from_utf8(&bytes)?)?;
     let build = doc.get_mut("build").context("missing build node")?;
-    for node in build
+    let toolchain = build
         .iter_children_mut()
-        .filter(|node| node.name().value() == "option")
-    {
-        let name = node
-            .get(0)
-            .and_then(KdlValue::as_string)
-            .context("missing build option name")?;
-        if let Some(value) = overrides
-            .get(name)
-            .filter(|value| recipe.options.get(name) != Some(value))
-        {
-            let entry = &mut node.entries_mut()[1];
-            let value = KdlValue::String(value.clone());
-            if let Some(format) = entry.format_mut() {
-                format.value_repr = value.to_string();
-            }
-            entry.set_value(value);
-        }
+        .find(|node| node.name().value() == "toolchain")
+        .context("missing toolchain node")?;
+    let nodes = toolchain.ensure_children().nodes_mut();
+    // Place it after the last package request, indented like that request.
+    let at = nodes
+        .iter()
+        .rposition(|node| node.name().value() == "package")
+        .map_or(nodes.len(), |index| index + 1);
+    let mut node = KdlNode::new("environment");
+    node.push(environment);
+    if let Some(format) = at.checked_sub(1).and_then(|index| nodes[index].format()) {
+        let indent = format.leading.rsplit('\n').next().unwrap_or_default();
+        node.set_format(KdlNodeFormat {
+            leading: indent.to_owned(),
+            terminator: "\n".to_owned(),
+            ..Default::default()
+        });
     }
-    if let Some(environment) = environment {
-        let toolchain = build
-            .iter_children_mut()
-            .find(|node| node.name().value() == "toolchain")
-            .context("missing toolchain node")?;
-        let nodes = toolchain.ensure_children().nodes_mut();
-        // Place it after the last package request, indented like that request.
-        let at = nodes
-            .iter()
-            .rposition(|node| node.name().value() == "package")
-            .map_or(nodes.len(), |index| index + 1);
-        let mut node = KdlNode::new("environment");
-        node.push(environment);
-        if let Some(format) = at.checked_sub(1).and_then(|index| nodes[index].format()) {
-            let indent = format.leading.rsplit('\n').next().unwrap_or_default();
-            node.set_format(KdlNodeFormat {
-                leading: indent.to_owned(),
-                terminator: "\n".to_owned(),
-                ..Default::default()
-            });
-        }
-        nodes.insert(at, node);
-    }
+    nodes.insert(at, node);
     let text = doc.to_string();
     ensure!(
         text.len() as u64 <= RECIPE_LIMIT,
@@ -426,6 +391,48 @@ pub(crate) fn set_template_version(
     let text = doc.to_string();
     parse_template(&text, recipe).context("validating the snapshot manifest")?;
     Ok(text)
+}
+
+/// Turn a copy of a recipe into a local build: set the `version` node, if it
+/// has one, to `version` of its value.
+pub(crate) fn localize_recipe(
+    text: &str,
+    version: impl Fn(&Version) -> Result<Version>,
+) -> Result<String> {
+    let mut doc = document(text)?;
+    let build = doc.get_mut("build").context("missing build node")?;
+    if let Some(node) = build.ensure_children().get_mut("version") {
+        localize_version(node, 0, version)?;
+    }
+    Ok(doc.to_string())
+}
+
+/// Turn a copy of a template into a local build: move it to `publisher`, and
+/// set its own version, if it has one, to `version` of its value.
+pub(crate) fn localize_template(
+    text: &str,
+    publisher: &str,
+    version: impl Fn(&Version) -> Result<Version>,
+) -> Result<String> {
+    let mut doc = document(text)?;
+    let package = doc.get_mut("package").context("missing package node")?;
+    package.insert("publisher", publisher);
+    if package.get("version").is_some() {
+        localize_version(package, "version", version)?;
+    }
+    Ok(doc.to_string())
+}
+
+fn localize_version(
+    node: &mut KdlNode,
+    key: impl Into<kdl::NodeKey>,
+    version: impl Fn(&Version) -> Result<Version>,
+) -> Result<()> {
+    let entry = node.entry_mut(key).context("missing version")?;
+    let old = entry.value().as_string().context("expected a version")?;
+    entry.set_value(version(&old.parse()?)?.to_string());
+    entry.clear_format();
+    Ok(())
 }
 
 pub(crate) fn read_toolchain_config(path: &Path) -> Result<BTreeMap<String, PublisherConfig>> {
@@ -757,46 +764,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn effective_recipe_pins_option_overrides_and_preserves_default_bytes() -> Result<()> {
-        let work = tempfile::tempdir()?;
-        let path = work.path().join("example.build.kdl");
-        let recipe = format!(
-            r#"schema-version 1 kind="build-recipe"
+    fn options_have_valid_unique_names() -> Result<()> {
+        let recipe = |options: &str| {
+            format!(
+                r#"schema-version 1 kind="build-recipe"
 build architecture="x86_64" epoch=1700000000 {{
     toolchain solver="sat-v2" {{
         publisher "seed" catalog-sha256="{digest}" key-sha256="{digest}"
         package "devel/base"
     }}
-    manifest "nested/hello.kdl" sha256="{digest}"
-    option "CFLAGS" "-O2" // compiler flags
+    manifest "hello.kdl" sha256="{digest}"
+    {options}
     script "true"
 }}
 "#,
-            digest = "0".repeat(64),
+                digest = "0".repeat(64),
+            )
+        };
+        let valid = recipe(r#"option "CFLAGS" "-O2 -DKEY=x=y""#);
+        assert_eq!(parse(&valid)?.options["CFLAGS"], "-O2 -DKEY=x=y");
+        assert!(parse(&valid.replace("sat-v2", "sat-v1")).is_err());
+        assert!(parse(&valid.replace(" solver=\"sat-v2\"", "")).is_err());
+        assert!(parse(&recipe(r#"option "CFLAGS=PATH" "-O2""#)).is_err());
+        assert!(
+            parse(&recipe(
+                "option \"CFLAGS\" \"-O2\"\n    option \"CFLAGS\" \"-O0\""
+            ))
+            .is_err()
         );
-        assert!(parse(&recipe.replace("sat-v2", "sat-v1")).is_err());
-        assert!(parse(&recipe.replace(" solver=\"sat-v2\"", "")).is_err());
-        std::fs::write(&path, &recipe)?;
-        let options = |name: &str, value: &str| BTreeMap::from([(name.into(), value.into())]);
-        let (bytes, parsed) = read_effective(&path, &options("CFLAGS", "-O2"), None)?;
-        assert_eq!(bytes, recipe.as_bytes());
-        assert_eq!(parsed.options["CFLAGS"], "-O2");
-
-        let flags = "-O3 -DNAME=\"a b\" -DKEY=x=y\n\\literal";
-        let (bytes, effective) = read_effective(&path, &options("CFLAGS", flags), None)?;
-        assert_eq!(effective.options["CFLAGS"], flags);
-        assert_eq!(effective.manifests[0].path, "nested/hello.kdl");
-        assert!(std::str::from_utf8(&bytes)?.contains("// compiler flags"));
-        assert_eq!(std::fs::read(&path)?, recipe.as_bytes());
-        assert_eq!(
-            parse(std::str::from_utf8(&bytes)?)?.options,
-            effective.options
-        );
-
-        assert!(read_effective(&path, &options("RUSTFLAGS", "-g"), None).is_err());
-        assert!(read_effective(&path, &options("CFLAGS", "\0"), None).is_err());
-        assert!(parse(&recipe.replace("CFLAGS", "CFLAGS=PATH")).is_err());
-        assert!(parse(&recipe.replace("script", "option \"CFLAGS\" \"-O0\"; script")).is_err());
         Ok(())
     }
 
@@ -820,13 +815,12 @@ build architecture="x86_64" epoch=1700000000 {{
                 digest = "0".repeat(64),
             )
         };
-        let none = BTreeMap::new();
         std::fs::write(&path, recipe(""))?;
-        let (bytes, effective) = read_effective(&path, &none, None)?;
+        let (bytes, effective) = read_effective(&path, None)?;
         assert_eq!(bytes, recipe("").as_bytes());
         assert_eq!(effective.environment, None);
 
-        let (bytes, effective) = read_effective(&path, &none, Some("build/sandbox"))?;
+        let (bytes, effective) = read_effective(&path, Some("build/sandbox"))?;
         assert_eq!(effective.environment.as_deref(), Some("build/sandbox"));
         assert!(effective.requested()?.contains_key("build/sandbox"));
         assert!(!effective.packages.contains("build/sandbox"));
@@ -837,7 +831,7 @@ build architecture="x86_64" epoch=1700000000 {{
         // The recipe's own environment wins over the worker's default.
         let own = recipe(r#"environment "build/other""#);
         std::fs::write(&path, &own)?;
-        let (bytes, effective) = read_effective(&path, &none, Some("build/sandbox"))?;
+        let (bytes, effective) = read_effective(&path, Some("build/sandbox"))?;
         assert_eq!(bytes, own.as_bytes());
         assert_eq!(effective.environment.as_deref(), Some("build/other"));
 

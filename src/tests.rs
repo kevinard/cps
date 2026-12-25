@@ -1025,6 +1025,50 @@ fn verification_findings_name_their_check_path_and_packages() -> Result<()> {
     Ok(())
 }
 
+/// Naming another publisher in an install moves the package to it, in either
+/// version direction, and upgrades then follow that publisher.
+#[test]
+fn a_qualified_install_switches_publishers() -> Result<()> {
+    let primary = Fixture::new()?;
+    let extra = Fixture::new()?;
+    primary.package(
+        "desktop/plugin",
+        "1.0.0-0",
+        primary.file(PLUGIN, "base plugin", "0644", "")?,
+    )?;
+    extra.package_as(
+        "extras",
+        "desktop/plugin",
+        "1.0.0-0.1",
+        extra.file(PLUGIN, "extra plugin", "0644", "")?,
+    )?;
+    let config = primary.dir.path().join("image.kdl");
+    fs::write(
+        &config,
+        format!(
+            "schema-version 1 kind=\"image-config\"\npublisher \"canopa\" {{\n    repository \"repo\"\n    trust-root \"trust.json\"\n}}\n\
+             publisher \"extras\" {{\n    repository {:?}\n    trust-root {:?}\n}}\n",
+            extra.repo, extra.trust,
+        ),
+    )?;
+    crate::create_configured_image(&primary.root, &config)?;
+    let run = |request| apply(&primary.root, &plan(&primary.root, request)?);
+    let install = |package: &str| Request::Install {
+        packages: vec![package.to_owned()],
+    };
+    let content = || fs::read_to_string(primary.root.join(PLUGIN));
+
+    run(install("desktop/plugin"))?;
+    assert_eq!(content()?, "base plugin");
+    assert!(!plan(&primary.root, Request::Update)?.changes_image());
+    run(install("cps://extras/desktop/plugin"))?;
+    assert_eq!(content()?, "extra plugin");
+    assert!(!plan(&primary.root, Request::Update)?.changes_image());
+    run(install("cps://canopa/desktop/plugin"))?;
+    assert_eq!(content()?, "base plugin");
+    Ok(())
+}
+
 #[test]
 fn plans_pin_ordered_publishers_and_keep_installed_sources() -> Result<()> {
     use crate::kdl_format::parse_manifest;
@@ -1176,12 +1220,6 @@ fn plans_pin_ordered_publishers_and_keep_installed_sources() -> Result<()> {
     );
     assert!(!primary.root.join(COMPOSITOR).exists());
     assert_eq!(apply(&primary.root, &saved)?, 1);
-    assert!(
-        plan_for(install("cps://extras/desktop/compositor"))
-            .unwrap_err()
-            .to_string()
-            .contains("sticky publisher canopa")
-    );
     assert_eq!(
         fs::read_to_string(primary.root.join(COMPOSITOR))?,
         "base compositor 1"

@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, fmt, str::FromStr, sync::Arc};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -25,6 +25,24 @@ impl FromStr for Version {
 }
 
 impl Version {
+    /// The `build`th local build of this version, such as `1.0.0-1.2` for
+    /// `1.0.0-1`. It sorts between this version and its next revision.
+    pub(crate) fn local_build(&self, build: u64) -> Result<Self> {
+        let (_, release, revision) = self.parts();
+        let epoch = self
+            .0
+            .split_once(':')
+            .map_or(String::new(), |(epoch, _)| format!("{epoch}:"));
+        format!("{epoch}{release}-{revision}.{build}").parse()
+    }
+
+    /// The number that [`Version::local_build`] put at the end.
+    pub(crate) fn build_number(&self) -> Result<u64> {
+        let (_, _, revision) = self.parts();
+        let (_, build) = revision.rsplit_once('.').context("not a local build")?;
+        Ok(build.parse()?)
+    }
+
     /// Compare by release semantics, ignoring spelling.
     ///
     /// Use this view for every newer, older, or same-release decision: version
@@ -357,6 +375,24 @@ mod tests {
         let exact = VersionConstraint::exact("2.0.0-0".parse()?);
         assert!(exact.matches(&"2.0.0-0".parse()?));
         assert!(!exact.matches(&"2.0.0".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn local_builds_sort_between_revisions() -> Result<()> {
+        for (base, local, next) in [
+            ("1.0.0", "1.0.0-0.1", "1.0.0-1"),
+            ("1.0.0-1", "1.0.0-1.1", "1.0.0-2"),
+            ("2:1.0-1.9", "2:1.0-1.9.1", "2:1.0-1.10"),
+            ("1.0.0-rc1", "1.0.0-rc1-0.1", "1.0.0-rc1-1"),
+        ] {
+            let [base, local, next] = versions([base, local, next])?;
+            assert_eq!(base.local_build(1)?, local);
+            assert_eq!(local.build_number()?, 1);
+            assert!(base.semantic() < local.semantic(), "{base} < {local}");
+            assert!(local.semantic() < base.local_build(2)?.semantic());
+            assert!(local.semantic() < next.semantic(), "{local} < {next}");
+        }
         Ok(())
     }
 

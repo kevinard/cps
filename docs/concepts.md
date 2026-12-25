@@ -141,7 +141,8 @@ live on disk or behind an **external signer** (HSM, PKCS#11, or KMS).
 Public **mirrors** add a second security layer using **TUF** for transport
 integrity and freshness. Clients sync mirrors locally (or index-only, fetching
 payloads on demand). **Publisher order** picks which publisher supplies a new
-package, while installed packages stay **sticky** to their publisher.
+package, while installed packages stay **sticky** to their publisher until you
+name another one.
 
 A publisher can keep several **release tracks**, such as `rolling` and a
 supported release `2027`. Each track is its own repository and catalog

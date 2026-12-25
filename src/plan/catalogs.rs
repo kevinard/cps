@@ -281,14 +281,6 @@ pub(super) fn requested<'a>(
                 state.publishers.get(publisher).is_some(),
                 "publisher {publisher} is not configured in this image"
             );
-            if let Some(installed) = state.installed.get(spec.name) {
-                let current = &installed.published.manifest.publisher;
-                ensure!(
-                    current == publisher,
-                    "{} is installed from sticky publisher {current}; remove it before selecting {publisher}",
-                    spec.name
-                );
-            }
         }
         let previous = requested.insert(spec.name, spec.clone());
         ensure!(
@@ -298,6 +290,24 @@ pub(super) fn requested<'a>(
         );
     }
     Ok(requested)
+}
+
+/// Refuse requests that would move an installed package to another publisher.
+/// Only a request that names the package does that.
+pub(super) fn check_sticky(
+    state: &State,
+    requested: &BTreeMap<&str, PackageSpec<'_>>,
+) -> Result<()> {
+    for (name, spec) in requested {
+        if let (Some(publisher), Some(installed)) = (spec.publisher, state.installed.get(*name)) {
+            let current = &installed.published.manifest.publisher;
+            ensure!(
+                current == publisher,
+                "{name} is installed from sticky publisher {current}; install cps://{publisher}/{name} first to switch"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn build_dependencies(

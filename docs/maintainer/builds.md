@@ -75,7 +75,7 @@ Every recipe begins with `schema-version 1 kind="build-recipe"` and one `build` 
 | `script """..."""` | Required. Runs with `/bin/sh -eu` in `/build`, umask `022`. |
 | `discard PATTERN` | Unclaimed installed paths the build may drop. |
 | `strip #false` | Ship ELF objects unstripped (default `#true`). |
-| `option NAME DEFAULT` | Configurable [build option](#setting-build-options). |
+| `option NAME VALUE` | [Build option](#setting-build-options) that the script reads as `$CPS_BUILD_NAME`. |
 | `sandbox { allow ... }` | Selectively lifts default sandbox restrictions. |
 
 A **template** is an ordinary package manifest that may omit `version` (when the recipe supplies one) and use `collect` rules; `cps build` always writes fully explicit manifests into the bundle.
@@ -210,7 +210,7 @@ CPS passes the worker's job count as `CPS_BUILD_JOBS` and `MAKEFLAGS=-jN`, so pl
 
 ## Setting build options
 
-Declare configurable knobs with defaults inside `build`—an option named `NAME` is exported as `CPS_BUILD_NAME` and overridden with `--option NAME=VALUE`:
+An option gives a value a name. Declare it inside `build`, and the script reads it as `CPS_BUILD_NAME`:
 
 ```kdl
 option "CFLAGS" "-O2"
@@ -219,7 +219,7 @@ make "CFLAGS=$CPS_BUILD_CFLAGS" && make "CFLAGS=$CPS_BUILD_CFLAGS" DESTDIR="$DES
 """
 ```
 
-Both reproducibility runs use the same effective option values, and CPS writes the effective recipe into `OUTPUT/build.kdl` and signs its digest. Because overriding an option changes the recipe digest, review the effective recipe before approving it for publication.
+Options are part of the recipe. To build with another value, edit the recipe, or use [`cps rebuild PACKAGE --edit`](../client/system.md#rebuild-or-customize-a-package) for a published package.
 
 ## Debugging a recipe in its build environment
 
@@ -309,8 +309,7 @@ worker {
 
 CPS adds the default to each recipe that names no environment of its own,
 then builds, signs, and saves that effective recipe in the bundle's
-`build.kdl`, as it does for [option overrides](#setting-build-options).
-Review that file when approving the recipe digest. The published recipe
+`build.kdl`. Review that file when approving the recipe digest. The published recipe
 names its environment, so verifying or rebuilding it needs no worker
 configuration. `cps recipe fetch-toolchain` reads `--worker-config` or
 `CPS_WORKER_CONFIG` to fetch the default's payloads as well.

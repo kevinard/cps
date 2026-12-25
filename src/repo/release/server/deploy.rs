@@ -30,8 +30,8 @@ use tempfile::TempDir;
 
 use super::{
     DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
-    RefreshMetadata, ReleaseKeys, SignExport, SyncRequest, SyncTarget, export, export_mirror_list,
-    refresh_metadata, sign_export, sync_release,
+    RefreshMetadata, ReleaseKeys, SignExport, SyncRequest, SyncTarget, export_mirror_list,
+    export_with_retained, refresh_metadata, sign_export, sync_release,
     web_files::{copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
@@ -109,6 +109,8 @@ pub(crate) struct Publication<'a> {
     pub keys: &'a Path,
     /// The publisher's list of public mirrors to sign for clients.
     pub mirror_list: Option<&'a Path>,
+    /// Earlier catalogs to keep serving next to the deployed one.
+    pub retained: &'a [String],
     pub lifetimes: Lifetimes,
     pub objects_threshold: NonZeroU64,
     /// The highest metadata version already published, for a web root
@@ -584,11 +586,12 @@ pub(crate) fn deploy_mirror(
     let objects = role_keys(&keys, "objects", mirror)?;
 
     let export_dir = session.path("export");
-    let exported = export(
+    let exported = export_with_retained(
         &session.repo,
         &session.publisher,
         &session.path("trust-root.json"),
         &export_dir,
+        publication.retained,
     )?;
     ensure!(exported == session.catalog, "exported a different catalog");
     if let Some(list) = publication.mirror_list {

@@ -76,6 +76,7 @@ impl Descriptor {
 const PAYLOAD_ZSTD_LEVEL: i32 = 3;
 
 /// Export the signed catalog and its reachable objects as a tree of TUF targets.
+#[cfg(test)]
 pub(crate) fn export(
     repo: &Path,
     publisher: &str,

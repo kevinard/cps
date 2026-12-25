@@ -183,9 +183,9 @@ publisher "extras" {
 Following
 [IPS publisher search order and stickiness](https://docs.oracle.com/cd/E53394_01/html/E54739/gijmo.html),
 the solver selects the first publisher offering a newly requested package, and
-once installed that package sticks to its original publisher (remove it first
-to switch). Qualify a new install with `cps://extras/apps/editor` to override
-search order (see [package selectors](queries.md#package-selectors-and-versions)).
+once installed that package sticks to its publisher. Qualify an install with
+`cps://extras/apps/editor` to override search order, or to move an installed
+package to another publisher, even at a lower version (see [package selectors](queries.md#package-selectors-and-versions)).
 
 ## Move publisher repositories
 

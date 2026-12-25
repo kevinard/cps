@@ -347,7 +347,6 @@ pub(crate) fn list_publishers(root: &Path) -> Result<Vec<PublisherInfo>> {
         .collect())
 }
 
-#[cfg(test)]
 pub(crate) fn add_publisher(
     target: &(impl PublisherTarget + ?Sized),
     name: &str,

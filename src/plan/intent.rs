@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::catalogs::requested;
+use super::catalogs::{check_sticky, requested};
 use crate::image::{Image, Installed, State};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
@@ -34,7 +34,9 @@ pub(super) fn mark(
     let mut intent = Image::profile_intent(state);
     let mut installed = state.installed.clone();
     let mut changes = Vec::new();
-    for (name, spec) in requested(state, packages)? {
+    let requested = requested(state, packages)?;
+    check_sticky(state, &requested)?;
+    for (name, spec) in requested {
         let entry = installed
             .get_mut(name)
             .with_context(|| format!("package is not installed: {name}"))?;

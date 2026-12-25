@@ -161,6 +161,9 @@
 .B \&\-\-mirror\-list <FILE>
 \&Sign this list of public mirrors for clients (default: WORKSPACE/mirrors.kdl, if present)
 .TP
+.B \&\-\-retain\-catalog <SHA256>
+\&Also serve this earlier catalog and its packages, such as one that published recipes pin as their toolchain (repeatable)
+.TP
 .B \&\-\-targets\-lifetime <LIFETIME>
 \&How long the targets and snapshot metadata are valid [default: 30d]
 .TP

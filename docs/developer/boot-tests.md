@@ -167,6 +167,7 @@ native boot).
 | `CPS_VM_BTRFS_DESTROY=1` | Rejects destroying protected/mounted roots and finishes interrupted destruction |
 | `CPS_VM_STAGED_TRANSACTIONS=1` | Freezes, unfreezes, and upgrades the private staged root; rejects a stale plan |
 | `CPS_VM_SYSTEM_COMMANDS=1` | Live install/upgrade/remove, backup environment boot, staged `/etc` carryover (`cps-finalize-trial.service`), offline removal |
+| `CPS_VM_REBUILD=1` | With `CPS_VM_SYSTEM_COMMANDS=1`, verifies a package and installs edited builds as `cps-build` *(needs user/PID/net/UTS/IPC namespaces, disabled in `packaging/kernel-qemu/vm.config`)* |
 | `CPS_VM_KERNEL_FIXTURE` | With native boot, stages the signed Btrfs kernel from `tests/build-kernel.sh` and verifies builder trust and running release |
 
 </details>

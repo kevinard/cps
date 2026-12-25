@@ -351,6 +351,41 @@ pub(crate) fn sync_release(request: SyncRequest<'_>) -> Result<String> {
     sync_current_locked(repo, &source, !index_only, &pins, guard.as_ref())
 }
 
+/// Sync the catalogs a rebuild needs into a cache of its own at `repo`, from
+/// the mirrors and with the trust of an image's publisher. With `pin`, the
+/// mirror must still serve that catalog. Returns the current catalog.
+pub(crate) fn sync_rebuild_cache(
+    repo: &Path,
+    root: &Path,
+    publisher: &Publisher,
+    pin: Option<&str>,
+) -> Result<String> {
+    let configured = open_state(&publisher.repo)?;
+    let _lock = lock_repo(repo)?;
+    // A cache keeps the TUF root it started from, which rotations replace in
+    // the publisher's own cache.
+    let started = repo.join(".tuf").join(REFRESH_ROOT);
+    let anchor = if path_present(&started)? {
+        open_state(repo)?.file(REFRESH_ROOT)?
+    } else {
+        configured.file("trusted/root.json")?
+    };
+    let source = SyncSource {
+        publisher: &publisher.name,
+        key: publisher.key.clone(),
+        anchor: read_limited(anchor, ROOT_LIMIT)?,
+        sources: MirrorSources::publisher(
+            Mirror::read_configured(&configured)?,
+            &image_config_dir(root),
+            &publisher.name,
+        ),
+    };
+    let pin = pin.map(|hash| CatalogPin::primary(publisher.name.clone(), hash.to_owned()));
+    let current = sync_current_locked(repo, &source, false, pin.as_ref().as_slice(), None)?;
+    write_atomic(&started, &source.anchor, true)?;
+    Ok(current)
+}
+
 fn sync_current_locked(
     repo: &Path,
     source: &SyncSource<'_>,

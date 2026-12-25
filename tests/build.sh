@@ -22,7 +22,7 @@ openssl pkey -inform DER -in other.der -pubout -outform DER -out other-public.de
 cp repo/trust/1.json canopa.trust.json
 "$cps" repo trust init --repo tools-repo --publisher tools --key other.der >/dev/null
 cp tools-repo/trust/1.json tools.trust.json
-for shared in options-repo environment-repo multi-output release witnessed profile-companion; do
+for shared in environment-repo multi-output release witnessed profile-companion; do
     mkdir -p "$shared/trust"
     cp canopa.trust.json "$shared/trust/1.json"
 done
@@ -297,23 +297,11 @@ test ! -e unpackaged
 test "$(stat -c '%Y %a' first/proto/hello)" = "1700000000 644"
 test "$(stat -c '%Y %a' second/proto/hello)" = "1700000000 644"
 
-# Both sandbox runs and the signed recipe must use the selected build flags.
+# The recipe sets its options, not the environment of the build command.
 recipe '    printf "%s\n" "$CPS_BUILD_CFLAGS" > "$DESTDIR/hello"' |
     sed '/    script /i\    option "CFLAGS" "-O2"' > options.build.kdl
 CPS_BUILD_CFLAGS=from-host build_package --sources sources --output default-flags options.build.kdl
 test "$(cat default-flags/proto/hello)" = '-O2'
-flags='-O3 -g -DNAME=x=y'
-build_package --sources sources --option "CFLAGS=$flags" --check-reproducible \
-    --key builder.der --output custom-flags options.build.kdl
-test "$(cat custom-flags/proto/hello)" = "$flags"
-if "$cps" publish bundle --repo options-repo --key signing.der --builder-key builder-public.der \
-    --recipe-sha256 "$(sha options.build.kdl)" custom-flags > options.log 2>&1; then
-    echo 'The default recipe digest accepted a build with overridden flags' >&2
-    exit 1
-fi
-grep -F 'build recipe differs from the reviewed digest' options.log
-"$cps" publish bundle --repo options-repo --key signing.der --builder-key builder-public.der \
-    --recipe-sha256 "$(sha custom-flags/build.kdl)" custom-flags
 
 # The worker's default environment joins the toolchain, and the bundle's
 # recipe names it, so the published recipe alone resolves the same toolchain.

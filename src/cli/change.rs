@@ -31,6 +31,17 @@ pub(super) struct PlanArgs {
     pub(super) save_plan: Option<PathBuf>,
 }
 
+impl PlanArgs {
+    pub(super) fn new(target: Target, yes: bool) -> Self {
+        Self {
+            target,
+            yes,
+            dry_run: false,
+            save_plan: None,
+        }
+    }
+}
+
 /// The options of a command that changes packages or what they install.
 #[derive(Args)]
 pub(super) struct ChangeOptions {
@@ -485,6 +496,11 @@ fn change_system(options: ChangeOptions, request: Request, flags: ChangeFlags) -
     }
     if let Some(path) = &options.plan.save_plan {
         save(path, &change.to_saved())?;
+    }
+    if matches!(change.saved_plan().request, Request::Update) {
+        for outdated in system.outdated_builds()? {
+            eprintln!("{outdated}");
+        }
     }
     if !change.saved_plan().deferred_publishers().is_empty() {
         eprintln!(
@@ -1231,6 +1247,9 @@ fn check_system_updates(
         }
         for ended in &report.end_of_life {
             println!("{ended}");
+        }
+        for outdated in &report.outdated_builds {
+            println!("{outdated}");
         }
         if let Some(target) = &report.release {
             let release = &target.release;

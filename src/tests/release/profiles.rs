@@ -625,9 +625,6 @@ fn independent_packages_and_profile_upgrades_change_only_what_the_plan_lists() -
     assert!(format!("{error:#}").contains("freezes: fleet/agent@2.0.0-0"));
     assert_eq!((revision()?, agent_version()?), (before, "2.0.0-0".into()));
 
-    // Installed packages stay with their publisher, frozen or not.
-    let error = plan(&f.root, install("cps://canopa/fleet/agent@2.0.0-0")).unwrap_err();
-    assert!(format!("{error:#}").contains("installed from sticky publisher fleet"));
     Ok(())
 }
 
@@ -1578,7 +1575,6 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     apply(&main.root, &install(requests.into())?)?;
     let locked = crate::capture_image_lock(&main.root)?;
     assert!(crate::remove_publisher(&main.root, "extras").is_err());
-    assert!(install(vec![format!("cps://canopa/{editor}")]).is_err());
 
     extras.package_as(
         "extras",

@@ -14,7 +14,7 @@ publisher's admission policy. See
 - [Archive build inputs](#archive-build-inputs)
 - [Archive build sources](#archive-build-sources)
 - [Rebuilding a published package](#rebuilding-a-published-package)
-- [Archive mirrors for older pins](#archive-mirrors-for-older-pins)
+- [Keep older toolchains available](#keep-older-toolchains-available)
 - [Verifying a rebuild](#verifying-a-rebuild)
 - [Reproducibility registry](#reproducibility-registry)
 - [Verifying builds on images and workers](#verifying-builds-on-images-and-workers)
@@ -78,10 +78,17 @@ to an explicit `cps source fetch-archived`.
 
 ## Rebuilding a published package
 
-> **Note:** To install build dependencies onto a live system using current
-> catalogs, run
-> [`cps install --build-deps PACKAGE`](../client/system.md#install-a-packages-build-dependencies).
-> Use the steps below to reproduce the exact historical pinned build.
+On a machine or image that trusts the publishers, one command fetches the
+inputs, rebuilds the package, and compares it with the signed one:
+
+```sh
+sudo cps rebuild cps://canopa/demo/hello@1.0.0-0
+cps rebuild --root image cps://canopa/demo/hello@1.0.0-0
+```
+
+See [Rebuild or customize a package](../client/system.md#rebuild-or-customize-a-package).
+On a build worker without an image, or to sign the result as an independent
+witness, run the steps yourself:
 
 1. **Sync the pinned toolchain catalogs.** Each archived recipe pins the exact
    toolchain catalog digests from the original build. Sync each toolchain cache
@@ -124,10 +131,20 @@ Pass `--catalog SHA256` to `rebuild-inputs`, `source fetch-archived`, or
 [Plan builds across recipes](../maintainer/orchestration.md) to compute rebuild
 order across dependent packages.
 
-## Archive mirrors for older pins
+## Keep older toolchains available
 
-When a recipe pins a toolchain catalog that has aged out of your live mirror,
-export and sign it as a dedicated TUF archive mirror:
+A recipe pins the toolchain catalogs it was built with, and a mirror serves only
+the current one unless you say otherwise. Pass the catalogs your published
+recipes still pin, up to 32, on every deployment:
+
+```sh
+cps repo deploy --workspace /srv/cps-signing/tools -o /srv/cps-www/tools \
+    --retain-catalog "$catalog_sha256"
+```
+
+`cps rebuild` uses only catalogs that the publisher's own mirror serves. To keep
+more of them off your live mirror, export and sign each one as a dedicated TUF
+archive mirror:
 
 ```sh
 cps repo export --repo toolchain-repo --trust-root tools.trust.json \
