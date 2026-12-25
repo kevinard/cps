@@ -344,6 +344,93 @@ fn live_remove_recovers_offline_and_allows_autoremove() -> Result<()> {
 }
 
 #[test]
+fn configuration_updates_resolve_on_the_running_system() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    use crate::{
+        ConfigChoice,
+        apply::apply_live,
+        image::{Image, root::Root},
+        list_config_updates,
+    };
+
+    const KEPT: &str = "etc/canopa/kept.conf";
+    const BOOT: &str = "etc/crypttab";
+    let f = Fixture::new()?;
+    let package = |version: &str| {
+        let mut actions = String::new();
+        for path in [CONFIG, KEPT, BOOT] {
+            actions += &f.file(path, version, "0644", "preserve=#true")?;
+        }
+        f.package("desktop/settings", version, actions)
+    };
+    package("1.0.0-0")?;
+    f.create()?;
+    let install = Request::Install {
+        packages: vec!["desktop/settings".into()],
+    };
+    apply(&f.root, &plan(&f.root, install)?)?;
+    for path in [CONFIG, KEPT, BOOT] {
+        fs::write(f.root.join(path), "local")?;
+    }
+    package("2.0.0-0")?;
+    let policy = BTreeSet::new();
+    let live = |plan: &Plan| -> Result<u64> {
+        let settings = Image::open_query(&f.root)?.settings()?;
+        let root = Root::open(&f.root)?;
+        let image = Image::open_for_live_apply(root, &settings.id, settings.boot_revision())?;
+        apply_live(image, plan, &policy)
+    };
+    let upgrade = plan(&f.root, Request::Update)?;
+    assert_eq!(upgrade.staged_config_updates(), 3);
+    assert!(upgrade.needs_backup());
+    apply(&f.root, &upgrade)?;
+    assert_eq!(
+        crate::transaction_status(&f.root)?.config_updates,
+        [CONFIG, KEPT, BOOT].map(str::to_owned)
+    );
+    // As on a freshly booted trial, the root is still at its boot revision.
+    assert!(
+        Image::open_query(&f.root)?
+            .settings()?
+            .boot_revision
+            .is_none()
+    );
+    let resolve = |path: &str, take| {
+        plan(
+            &f.root,
+            Request::ResolveConfig {
+                path: path.into(),
+                take,
+            },
+        )
+    };
+    // Only a new boot environment can take a file that the boot reads.
+    assert!(
+        resolve(BOOT, ConfigChoice::Vendor)?
+            .boot_reason(&policy)
+            .is_some()
+    );
+    for (path, take, contents) in [
+        (CONFIG, ConfigChoice::Vendor, "2.0.0-0"),
+        (KEPT, ConfigChoice::Local, "local"),
+        (BOOT, ConfigChoice::Local, "local"),
+    ] {
+        let resolution = resolve(path, take)?;
+        assert!(resolution.changes_image() && !resolution.needs_backup());
+        assert_eq!(live(&resolution)?, 2);
+        assert_eq!(fs::read_to_string(f.root.join(path))?, contents);
+    }
+    assert!(list_config_updates(&f.root)?.is_empty());
+    assert!(
+        crate::transaction_status(&f.root)?
+            .config_updates
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn a_plan_that_records_its_system_mode_applies_under_its_own_id() -> Result<()> {
     let f = Fixture::new()?;
     f.package(

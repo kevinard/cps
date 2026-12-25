@@ -328,8 +328,8 @@ cps boot stage --source /var/lib/cps/captures/before-upgrade/root \
     --output /var/lib/cps/captures/trial /scratch/upgrade.json
 ```
 
-You can inspect `trial/root/` or run offline-only commands like
-`cps config resolve --root`, then activate it with `cps boot activate`. Remove
+You can inspect `trial/root/` or change it with commands that take `--root`,
+such as `cps config resolve`, then activate it with `cps boot activate`. Remove
 old captures with `btrfs subvolume delete CAPTURE/root && rmdir CAPTURE`.
 
 ## Reclaiming old Btrfs environments

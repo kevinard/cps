@@ -258,6 +258,16 @@ fn boot_help_describes_every_option() {
 }
 
 #[test]
+fn config_resolve_takes_only_the_options_it_uses() {
+    let resolve = ["config", "resolve", "--take", "vendor", "/etc/a.conf"];
+    parse(&[&resolve[..], &["-n", "--save-plan", "p"]].concat()).unwrap();
+    for option in ["--stage", "--no-recommends"] {
+        let error = parse(&[&resolve[..], &[option]].concat()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+    }
+}
+
+#[test]
 fn rollback_preview_options_require_dry_run() {
     let error = parse(&["boot", "rollback", "--paths"]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);

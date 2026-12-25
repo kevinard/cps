@@ -122,7 +122,7 @@ POLICY
         --trust-root "$kernel_fixture/release.trust.json" --build-trust kernel-builders.kdl canopa-kernel
 fi
 if [[ $system_commands == 1 ]]; then
-    mkdir -p app/usr/bin service/usr/{bin,lib/systemd/system}
+    mkdir -p app/{etc,usr/bin} service/usr/{bin,lib/systemd/system}
     cat > service/usr/lib/systemd/system/cps-demo.service <<'UNIT'
 [Service]
 ExecStartPre=/bin/busybox test ! -e /run/cps-demo-fail
@@ -132,12 +132,15 @@ UNIT
         printf '#!/bin/sh\nprintf "%%s\\n" %s\n' "$version" > app/usr/bin/cps-demo
         printf '#!/bin/sh\nprintf "%%s\\n" %s > /run/cps-demo-version\nexec /bin/busybox sleep 600\n' \
             "$version" > service/usr/bin/cps-demo-service
+        printf '%s\n' "$version" > app/etc/cps-demo.conf
         chmod 755 app/usr/bin/cps-demo service/usr/bin/cps-demo-service
         "$cps" manifest generate --proto service --publisher test --version "$version" \
             test/cps-demo-service > service.kdl
         "$cps" publish manifests --repo repo --proto service --key private.der service.kdl
         "$cps" manifest generate --proto app --publisher test --version "$version" \
             test/cps-demo > app.kdl
+        sed -i '/"etc\/cps-demo.conf"/s/$/ preserve=#true/' app.kdl
+        grep -Fq 'preserve=#true' app.kdl
         sed -i '$i\    require "test/cps-demo-service" version="='"$version"'"' app.kdl
         "$cps" publish manifests --repo repo --proto app --key private.der app.kdl
         cp repo/current "catalog-$version"
@@ -851,6 +854,7 @@ if [[ $native_boot == 1 ]]; then
         grep -Fx 'CPS_VM_SYSTEM: verified staged and live repair of a damaged running image' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: resumed a failed live restart after reboot' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: a rollback undoes a live upgrade' uefi.log.clean
+        grep -Fx 'CPS_VM_SYSTEM: resolved a configuration update on the running system' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: prepared, refused, cancelled, and selected a trial by plan ID' uefi.log.clean
         grep -Fx 'CPS_VM_SYSTEM: installed and upgraded in place, then staged the base upgrade' uefi.log.clean
         grep -E '^Merged /etc into cps-[0-9a-f-]+: [1-9][0-9]* applied' uefi.log.clean

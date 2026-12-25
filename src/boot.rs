@@ -59,7 +59,7 @@ pub(crate) use uki::PcrKey;
 fn check_staging_plan(base: &Image, plan: &Plan) -> Result<()> {
     ensure!(
         !matches!(plan.request, Request::ResolveConfig { .. }),
-        "apply configuration review directly to an inactive root"
+        "resolve a configuration update in place, not in a new boot environment"
     );
     let settings = base.settings()?;
     ensure!(

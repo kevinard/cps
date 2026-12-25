@@ -18,9 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Options shared by every command that plans and applies a transaction.
+/// Options of every command that plans a transaction and asks to apply it.
 #[derive(Args)]
-pub(super) struct ChangeOptions {
+pub(super) struct PlanArgs {
     #[command(flatten)]
     target: Target,
     /// Confirm the displayed transaction without prompting
@@ -32,6 +32,13 @@ pub(super) struct ChangeOptions {
     /// Save the exact transaction plan, for `cps status --plan` or a later `cps apply`
     #[arg(long, value_name = "PLAN")]
     pub(super) save_plan: Option<PathBuf>,
+}
+
+/// The options of a command that changes packages or what they install.
+#[derive(Args)]
+pub(super) struct ChangeOptions {
+    #[command(flatten)]
+    pub(super) plan: PlanArgs,
     /// Skip recommended packages when resolving the transaction
     #[arg(long)]
     no_recommends: bool,
@@ -42,6 +49,17 @@ pub(super) struct ChangeOptions {
     /// Set by install and upgrade, the only changes that refresh catalogs
     #[arg(skip)]
     no_refresh: bool,
+}
+
+impl From<PlanArgs> for ChangeOptions {
+    fn from(plan: PlanArgs) -> Self {
+        Self {
+            plan,
+            no_recommends: false,
+            stage: false,
+            no_refresh: false,
+        }
+    }
 }
 
 const INSTALL_EXAMPLES: &str = "\
@@ -315,7 +333,7 @@ pub(super) fn run(command: ChangeCommand) -> Result<Exit> {
             options.no_refresh = no_refresh;
             if check {
                 return check_system_updates(
-                    &options.target.config,
+                    &options.plan.target.config,
                     !no_refresh,
                     json,
                     base_only,
@@ -439,7 +457,7 @@ fn change_with_flags(
     flags: ChangeFlags,
     git: Option<GitSource<'_>>,
 ) -> Result<()> {
-    match &options.target.root {
+    match &options.plan.target.root {
         Some(root) => change_image(root, &options, request, flags),
         None => change_system(options, request, flags, git),
     }
@@ -475,7 +493,7 @@ fn change_image(
             force_phased_update: flags.force_rollout,
         },
     )?;
-    if let Some(path) = &options.save_plan {
+    if let Some(path) = &options.plan.save_plan {
         save(path, &plan).with_context(|| format!("saving {}", path.display()))?;
     }
     // As on the running system, a plan that changes nothing commits no revision.
@@ -484,7 +502,7 @@ fn change_image(
         return Ok(());
     }
     println!("{}", plan.summary());
-    if options.dry_run {
+    if options.plan.dry_run {
         return Ok(());
     }
     if flags.fetch_only {
@@ -496,7 +514,7 @@ fn change_image(
         }
         return Ok(());
     }
-    if !confirm(options.yes, "Proceed?")? {
+    if !confirm(options.plan.yes, "Proceed?")? {
         return Err(Canceled.into());
     }
     fetch_plan_with_archives(root, &plan, &[])?;
@@ -511,7 +529,7 @@ fn change_system(
     git: Option<GitSource<'_>>,
 ) -> Result<()> {
     let recovery = request.is_recovery();
-    let system = System::load(&options.target.config)?
+    let system = System::load(&options.plan.target.config)?
         .with_install_recommends(!options.no_recommends)
         .with_force_phased_update(flags.force_rollout)
         .with_base_only(flags.base_only)
@@ -535,11 +553,11 @@ fn change_system(
         if let Some(signature) = &change.signature {
             println!("  {signature}");
         }
-        if options.dry_run {
+        if options.plan.dry_run {
             git_preview = true;
             return Ok(false);
         }
-        confirm(options.yes, "Build this Git commit?")
+        confirm(options.plan.yes, "Build this Git commit?")
     };
     let mut added_publisher = None;
     if let Some((url, reference, signatures)) = git {
@@ -566,7 +584,11 @@ fn change_system(
     };
     let result = if !git_updates.is_empty() {
         system.plan_git_upgrade(&git_updates, refresh)
-    } else if !options.yes && !options.dry_run && !flags.fetch_only && io::stdin().is_terminal() {
+    } else if !options.plan.yes
+        && !options.plan.dry_run
+        && !flags.fetch_only
+        && io::stdin().is_terminal()
+    {
         system.plan_with_source_selection(request, refresh, choose_install_source)
     } else {
         system.plan(request, refresh)
@@ -585,7 +607,15 @@ fn change_system(
     if options.stage {
         change = change.with_staging();
     }
-    if let Some(path) = &options.save_plan {
+    if let (Request::ResolveConfig { path, .. }, Some(reason)) =
+        (&change.saved_plan().request, change.boot_reason())
+    {
+        anyhow::bail!(
+            "taking the vendor copy of {path} needs a new boot environment because {reason}; \
+             prepare one with `cps revert /{path}`"
+        );
+    }
+    if let Some(path) = &options.plan.save_plan {
         save(path, &change.to_saved())?;
     }
     if !change.saved_plan().deferred_publishers().is_empty() {
@@ -601,7 +631,7 @@ fn change_system(
         );
     }
     if change.is_empty() {
-        if !options.dry_run
+        if !options.plan.dry_run
             && matches!(
                 change.saved_plan().request,
                 Request::Update | Request::UpdateProfile
@@ -619,7 +649,7 @@ fn change_system(
         && change.boot_reason().is_some()
         && let Some(trial) = system.matching_auto_staged_trial(change.saved_plan())?
     {
-        if !options.dry_run {
+        if !options.plan.dry_run {
             system::clear_prefetched_upgrade();
         }
         println!(
@@ -647,7 +677,11 @@ fn change_system(
     if !flags.fetch_only
         && let Some(trial) = system.pending_auto_staged_trial()?
     {
-        let verb = if options.dry_run { "would" } else { "will" };
+        let verb = if options.plan.dry_run {
+            "would"
+        } else {
+            "will"
+        };
         let action = if change.boot_reason().is_some() {
             "replaced"
         } else {
@@ -655,7 +689,7 @@ fn change_system(
         };
         println!("Pending auto-staged trial {trial} {verb} be {action}.");
     }
-    if options.dry_run {
+    if options.plan.dry_run {
         return Ok(());
     }
     if flags.fetch_only {
@@ -696,7 +730,7 @@ fn change_system(
     // Other CPS commands may run while the prompt waits. Apply checks that
     // the plan is still current once the lock is held again.
     drop(held);
-    if !confirm(options.yes, "Proceed?")? {
+    if !confirm(options.plan.yes, "Proceed?")? {
         if added_publisher.is_some() {
             forget_git_publisher(&system, &system.lock()?, added_publisher);
         }
@@ -708,8 +742,7 @@ fn change_system(
         println!("Prepared recovery root {}", root.display());
     } else {
         match system.apply(&held, &change) {
-            Ok(Some(id)) => println!("Prepared {id}. Reboot when ready to use the new system."),
-            Ok(None) => println!("Changes are available now."),
+            Ok(id) => print_applied(id.as_deref(), change.saved_plan()),
             Err(error) if error.downcast_ref::<system::RetryBaseOnly>().is_some() => {
                 eprintln!("Warning: {error:#}. Replanning with distribution publishers only.");
                 drop(held);
@@ -727,6 +760,29 @@ fn change_system(
         }
     }
     Ok(())
+}
+
+/// Report an applied change, and the configuration updates it leaves to review.
+pub(super) fn print_applied(staged: Option<&str>, plan: &Plan) {
+    match staged {
+        Some(id) => println!("Prepared {id}. Reboot when ready to use the new system."),
+        None => println!("Changes are available now."),
+    }
+    print_config_updates(plan, staged.is_some());
+}
+
+fn print_config_updates(plan: &Plan, staged: bool) {
+    let updates = match plan.staged_config_updates() {
+        0 => return,
+        1 => "1 configuration update".to_owned(),
+        count => format!("{count} configuration updates"),
+    };
+    let when = if staged {
+        "After rebooting, review"
+    } else {
+        "Review"
+    };
+    println!("{when} {updates} with `cps config list`; your local files were kept.");
 }
 
 enum LivePassOutcome {
@@ -748,7 +804,7 @@ fn unattended_upgrade(
     base_only: bool,
     no_stage: bool,
 ) -> Result<()> {
-    let loaded = System::load(&options.target.config)?;
+    let loaded = System::load(&options.plan.target.config)?;
     let policy = loaded.unattended_upgrade().clone();
     let effective_base_only = base_only || policy.base_only;
     let mode = if no_stage && policy.mode == UnattendedMode::Stage {
@@ -777,7 +833,7 @@ fn unattended_upgrade(
     let held = system.lock()?;
     if let Some(reason) = system.pending_boot_switch()? {
         println!("Skipping unattended upgrade: {reason}.");
-        if !options.dry_run {
+        if !options.plan.dry_run {
             system::disarm_restage();
         }
         return Ok(());
@@ -795,7 +851,7 @@ fn unattended_upgrade(
         let advisories = system.matching_advisories()?;
         if advisories.is_empty() {
             println!("Skipping unattended upgrade: no matching signed release advisories.");
-            if !options.dry_run {
+            if !options.plan.dry_run {
                 system::disarm_restage();
             }
             return Ok(());
@@ -824,7 +880,7 @@ fn unattended_upgrade(
     }
 
     if mode == UnattendedMode::LiveOnly {
-        if !options.dry_run {
+        if !options.plan.dry_run {
             system::disarm_restage();
             system::clear_prefetched_upgrade();
         }
@@ -838,7 +894,13 @@ fn unattended_upgrade(
     let outcome = unattended_staged_pass(&mut system, &held, &options, had_live, stage)?;
     if matches!(outcome, StagedPassOutcome::TrialReady) && reboot_policy != UnattendedReboot::Never
     {
-        maybe_trigger_unattended_reboot(&system, &held, &policy, reboot_policy, options.dry_run)?;
+        maybe_trigger_unattended_reboot(
+            &system,
+            &held,
+            &policy,
+            reboot_policy,
+            options.plan.dry_run,
+        )?;
     }
     Ok(())
 }
@@ -853,7 +915,7 @@ fn unattended_fetch_only(
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
-                if !options.dry_run {
+                if !options.plan.dry_run {
                     system::disarm_restage();
                 }
                 return Ok(());
@@ -862,7 +924,7 @@ fn unattended_fetch_only(
         }
     };
     if change.is_empty() {
-        if !options.dry_run {
+        if !options.plan.dry_run {
             system::disarm_restage();
             system::clear_prefetched_upgrade();
         }
@@ -872,7 +934,7 @@ fn unattended_fetch_only(
     if change.boot_reason().is_some()
         && let Some(trial) = system.matching_auto_staged_trial(change.saved_plan())?
     {
-        if !options.dry_run {
+        if !options.plan.dry_run {
             system::disarm_restage();
             system::clear_prefetched_upgrade();
         }
@@ -881,7 +943,7 @@ fn unattended_fetch_only(
         );
         return Ok(());
     }
-    if options.dry_run {
+    if options.plan.dry_run {
         if change.packages().is_empty() {
             println!("{}", change.summary());
         } else {
@@ -940,7 +1002,7 @@ fn unattended_live_pass(
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
-                if !options.dry_run {
+                if !options.plan.dry_run {
                     system::disarm_restage();
                 }
                 return Ok(LivePassOutcome::Done);
@@ -959,7 +1021,7 @@ fn unattended_live_pass(
     for effect in live_change.service_effects() {
         println!("{effect}");
     }
-    if options.dry_run {
+    if options.plan.dry_run {
         if let Some(trial) = system.pending_auto_staged_trial()? {
             println!("Pending auto-staged trial {trial} would be discarded.");
         }
@@ -973,6 +1035,7 @@ fn unattended_live_pass(
     match system.apply_with_options(held, &live_change, live_options) {
         Ok(None) => {
             println!("Live changes are available now.");
+            print_config_updates(live_change.saved_plan(), false);
             Ok(LivePassOutcome::Applied(true))
         }
         Ok(Some(id)) => {
@@ -1008,7 +1071,7 @@ fn unattended_autoremove_pass(
     for effect in cleanup.service_effects() {
         println!("{effect}");
     }
-    if options.dry_run {
+    if options.plan.dry_run {
         println!("Unused automatic packages would be removed on the running system.");
         return Ok(true);
     }
@@ -1034,7 +1097,7 @@ fn unattended_staged_pass(
         Err(error) => {
             if let Some(deferred) = error.downcast_ref::<PhasedUpdateDeferred>() {
                 println!("{deferred}");
-                if !options.dry_run {
+                if !options.plan.dry_run {
                     system::disarm_restage();
                 }
                 return Ok(StagedPassOutcome::None);
@@ -1045,13 +1108,13 @@ fn unattended_staged_pass(
     if !staged_change.is_empty()
         && let Some(reason) = staged_change.boot_reason()
     {
-        let matching = if had_live && !options.dry_run {
+        let matching = if had_live && !options.plan.dry_run {
             None
         } else {
             system.matching_auto_staged_trial(staged_change.saved_plan())?
         };
         if let Some(trial) = matching {
-            if !options.dry_run {
+            if !options.plan.dry_run {
                 system::disarm_restage();
                 system::clear_prefetched_upgrade();
             }
@@ -1065,7 +1128,7 @@ fn unattended_staged_pass(
             });
         }
         if !stage {
-            if options.dry_run {
+            if options.plan.dry_run {
                 if !had_live {
                     print_package_changes(staged_change.packages());
                 }
@@ -1118,7 +1181,7 @@ fn unattended_staged_pass(
             }
             return Ok(StagedPassOutcome::None);
         }
-        if options.dry_run {
+        if options.plan.dry_run {
             if !had_live {
                 print_package_changes(staged_change.packages());
             }
@@ -1187,7 +1250,7 @@ fn unattended_staged_pass(
             (None, _) => println!("Changes are available now."),
         }
     } else {
-        if !options.dry_run {
+        if !options.plan.dry_run {
             if !had_live && staged_change.saved_plan().deferred_publishers().is_empty() {
                 let _ = system.discard_pending_auto_staged(
                     held,

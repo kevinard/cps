@@ -240,8 +240,8 @@ sudo cps unfreeze library/libdisplay
 `freeze`, `unfreeze`, and `mark` update recorded state immediately without a
 backup snapshot. `facet set`, `variant set`, and `mediator set` follow the same
 live-or-staged rules as `install` (pass `--stage` to force a trial reboot).
-`config resolve` is the one exception: it always runs on an inactive root with
-`--root`. See [Configure an image](configuration.md).
+`config resolve` changes one file in place. See
+[Configure an image](configuration.md).
 
 Local edits under `/etc` do not run the [triggers](../maintainer/triggers.md)
 that read them. After changing such a file, for example a dracut drop-in or

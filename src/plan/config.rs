@@ -205,7 +205,6 @@ pub(super) fn resolve(
     path: &str,
     choice: ConfigChoice,
 ) -> Result<(u64, Write)> {
-    root.offline_path()?;
     validate_path(path)?;
     let vendor = paths
         .get(path)

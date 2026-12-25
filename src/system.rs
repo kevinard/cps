@@ -1101,9 +1101,7 @@ impl System {
             if let Err(error) = etc_merge::remove_leftovers(&Root::open(Path::new(ROOT))?) {
                 eprintln!("Warning: could not remove /etc merge leftovers: {error:#}");
             }
-            // A repair or revert restores package files on a root that fails
-            // verification, so its snapshot could not boot as known-good.
-            if boot.live_backup && change.plan.has_changes() && !change.plan.is_recovery() {
+            if boot.live_backup && change.plan.needs_backup() {
                 // Refuse a live change that cannot run before saving a backup for it.
                 with_running_environment(
                     &boot.volume,

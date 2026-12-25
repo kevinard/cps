@@ -249,8 +249,8 @@ fn check_usage(command: &Command) -> Result<(), clap::Error> {
         git: Some(_),
         ..
     }) = command
-        && change.dry_run
-        && change.save_plan.is_some()
+        && change.plan.dry_run
+        && change.plan.save_plan.is_some()
     {
         // A dry run never builds the commit, so there is no plan to save.
         return Err(Cli::command().error(

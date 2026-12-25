@@ -6,7 +6,7 @@ CPS lets you hold back individual package versions, turn optional content like
 documentation or debug symbols on and off, review updated vendor config files,
 and choose default providers for shared commands like `/usr/bin/editor`.
 
-Every command below except `config resolve` runs directly on a running system
+Every command below runs directly on a running system
 (omit `--root`, run with `sudo`) or on an offline directory image (pass
 `--root DIR`). Mutating commands preview their plan and ask for confirmation;
 pass `-y` to skip the prompt or `-n --save-plan PLAN` to save a plan (see
@@ -165,13 +165,23 @@ missing variant.
 
 When an upgrade ships new vendor defaults for a preserved config file you
 edited or deleted locally, CPS keeps your version and stages the new vendor
-copy for review:
+copy for review. The end of the upgrade and `cps status` say how many files
+wait:
 
 ```sh
-cps config list --root staged
-cps config diff --root staged /etc/canopa/session/preferences.conf
-cps config resolve --root staged --take vendor etc/canopa/session/preferences.conf
+cps config list
+cps config diff /etc/canopa/session/preferences.conf
+sudo cps config resolve --take vendor /etc/canopa/session/preferences.conf
 ```
+
+`--take vendor` installs the verified vendor copy, or restores a file you
+deleted. `--take local` keeps your file as it is, for example after merging the
+changes by hand. Both work offline, and neither saves a backup environment, so
+copy local edits you still need before taking the vendor copy.
+
+A few files, such as `/etc/fstab` and `/etc/crypttab`, are read during boot. CPS
+doesn't replace those on the running system: `config resolve --take vendor`
+refuses and points to `cps revert`, which prepares a new root.
 
 To check every preserved config file against its packaged default, whether
 or not an upgrade staged a vendor copy, run `config status`. It lists each
@@ -184,16 +194,14 @@ no package marks as preserved configuration are not listed:
 cps config status --json
 ```
 
-`config list` and `config status` accept `--json`. `config diff` accepts paths with or without a
-leading `/`, compares against the verified vendor copy (or `--saved` for an
-`/etc` merge copy), treats a locally deleted file as empty, and exits with `0`
-when identical, `3` when different, or `1` on error (see
+`config list` and `config status` accept `--json`. `config diff` compares
+against the verified vendor copy, or the copy that an `/etc` merge saved. It
+treats a locally deleted file as empty, and exits with `0` when identical, `3`
+when different, or `1` on error (see
 [exit statuses](../reference/exit-status.md)).
 
-`config resolve` requires an inactive `--root` and a **root-relative path
-without a leading `/`** (such as `etc/canopa/...`). Pass `--take vendor` to
-install or restore the verified vendor copy offline, or `--take local` after
-merging by hand to dismiss the proposal (see
+All of these commands accept `--root` to work on an offline image, such as a
+staged root before you activate it (see
 [cps-config(1)](../reference/man/cps-config.1)). For edited configs inside a
 directory being replaced by a file or symlink, see
 [path transitions](images.md#replace-a-directory-with-a-file-or-symlink).

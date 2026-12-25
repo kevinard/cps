@@ -1,4 +1,9 @@
-use super::{Exit, args::Image, change::ChangeOptions, change::change, output::print_json};
+use super::{
+    Exit,
+    args::Image,
+    change::{ChangeOptions, PlanArgs, change},
+    output::print_json,
+};
 use crate::query::list_facets;
 use crate::{ConfigChoice, Request, list_config_updates};
 use anyhow::{Context, Result, ensure};
@@ -280,21 +285,21 @@ path is not unchanged.")]
     /// Keep the local copy or take the vendor copy of a pending configuration update
     Resolve {
         #[command(flatten)]
-        change: ChangeOptions,
+        plan: PlanArgs,
+        /// Which copy to keep
         #[arg(long, value_enum)]
         take: ConfigChoice,
-        /// Path relative to the image root
+        /// Preserved configuration file, absolute or relative to the image root
         path: String,
     },
 }
 
 pub(super) fn run_config(command: ConfigCommand) -> Result<Exit> {
     match command {
-        ConfigCommand::Resolve {
-            change: options,
-            take,
-            path,
-        } => change(options, Request::ResolveConfig { path, take })?,
+        ConfigCommand::Resolve { plan, take, path } => {
+            let path = path.strip_prefix('/').unwrap_or(&path).to_owned();
+            change(plan.into(), Request::ResolveConfig { path, take })?;
+        }
         ConfigCommand::Diff { image, path } => {
             let root = image.root;
             let relative = path.strip_prefix('/').unwrap_or(&path);
