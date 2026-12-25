@@ -19,7 +19,8 @@ root.
 - [Offline disk images](#offline-disk-images)
 - [systemd-boot scenarios](#systemd-boot-scenarios)
   - [Signed fixtures and release profiles](#signed-fixtures-and-release-profiles)
-- [Kernel livepatch and handover](#kernel-livepatch-and-handover)
+- [Kernel livepatches](#kernel-livepatches)
+- [Staged kernel handover](#staged-kernel-handover)
 - [Btrfs snapshot and boot tests](#btrfs-snapshot-and-boot-tests)
 - [Measured boot and TPM-bound unlock](#measured-boot-and-tpm-bound-unlock)
 - [File modes and boot unit tests](#file-modes-and-boot-unit-tests)
@@ -106,34 +107,25 @@ Pass fixture directories via `CPS_VM_CPS_FIXTURE`, `CPS_VM_KERNEL_FIXTURE`,
 `CPS_VM_BUSYBOX_REPO` + `CPS_VM_BUSYBOX_TRUST_ROOT`, and optional
 `CPS_VM_CPS_VERSION` / `CPS_VM_BUSYBOX_VERSION`.
 
-## Kernel livepatch and handover
+## Kernel livepatches
 
-[`tests/kernel-live-vm.sh`](../../tests/kernel-live-vm.sh) boots two x86-64
-kernels sequentially inside one diskless QEMU VM: it applies and disables the
-upstream `livepatch-sample.ko` (checking digest, build ID, and signature
-enforcement), then switches to the target kernel via Kexec Handover (KHO) and
-recovers a workload `memfd` through Linux's Live Update Orchestrator (LUO).
+[`tests/kernel-live-vm.sh`](../../tests/kernel-live-vm.sh) boots an x86-64
+kernel in a diskless QEMU VM, then applies and disables the upstream
+`livepatch-sample.ko` while a workload runs. It checks digest, build ID, and
+signature enforcement.
 
-Build two kernels with compatible KHO/LUO ABIs and distinct releases (such as
-different `CONFIG_LOCALVERSION` values):
-
-- **Both kernels:** `CONFIG_KEXEC_FILE`, `CONFIG_KEXEC_HANDOVER`,
-  `CONFIG_LIVEUPDATE`, `CONFIG_LIVEUPDATE_MEMFD`, plus built-in `devtmpfs`,
-  `procfs`, `sysfs`, gzip initramfs, and serial console.
-- **Source kernel:** also `CONFIG_LIVEPATCH`, `CONFIG_MODULES`,
-  `CONFIG_MODULE_SIG_FORCE`, `CONFIG_FILE_LOCKING` (with dynamic ftrace and
-  `CONFIG_KALLSYMS_ALL`).
+- **Kernel:** `CONFIG_LIVEPATCH`, `CONFIG_MODULES`, `CONFIG_MODULE_SIG_FORCE`,
+  `CONFIG_FILE_LOCKING` (with dynamic ftrace and `CONFIG_KALLSYMS_ALL`), plus
+  built-in `devtmpfs`, `procfs`, `sysfs`, gzip initramfs, and serial console.
 - **Livepatch module:** build `samples/livepatch/livepatch-sample.c` against
-  the source kernel and sign the uncompressed module (for SHA-256 signing:
+  that kernel and sign the uncompressed module (for SHA-256 signing:
   `scripts/sign-file sha256 certs/signing_key.pem certs/signing_key.x509 /path/to/livepatch-sample.ko`).
 
-Run with `cpio`, `gzip`, and a static C compiler (plus `CPS_VM_BUSYBOX` and
-`CPS_VM_TIMEOUT`):
+Run with `cpio` and `gzip` (plus optional `CPS_VM_BUSYBOX` and `CPS_VM_TIMEOUT`):
 
 ```sh
-CPS_VM_KERNEL=/path/to/source/bzImage \
-CPS_VM_KERNEL_BUILD_ID=$(readelf -n /path/to/source/vmlinux | awk '/Build ID:/ {print $3; exit}') \
-CPS_VM_HANDOVER_KERNEL=/path/to/target/bzImage \
+CPS_VM_KERNEL=/path/to/bzImage \
+CPS_VM_KERNEL_BUILD_ID=$(readelf -n /path/to/vmlinux | awk '/Build ID:/ {print $3; exit}') \
 CPS_VM_LIVEPATCH_MODULE=/path/to/livepatch-sample.ko \
 tests/kernel-live-vm.sh
 ```
@@ -146,11 +138,10 @@ To also test installing a packaged livepatch from a signed repo, pass
 > transitioning—always check `status` before retrying, and remember patches do
 > not persist across reboot (see
 > [Build and publish a kernel livepatch](../publisher/publishing.md#build-and-publish-a-kernel-livepatch)).
-> A handover receiver must `exec` immediately after consuming its session;
-> handover restarts userspace and skips the bootloader trial path with no
-> firmware fallback.
 
-To test **staged handover through systemd** (`cps boot handover`) on the native
+## Staged kernel handover
+
+To test `cps boot handover` on the native
 Btrfs fixture, set `CPS_VM_BTRFS_BOOT=1`, `CPS_VM_SYSTEM_COMMANDS=1`, and
 `CPS_VM_STAGED_HANDOVER=success` (needs static libc and `systemd-notify`) or
 `health-fail`. Both require `systemd` 261+ and a KHO/LUO kernel with built-in

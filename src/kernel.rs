@@ -24,18 +24,12 @@ pub(crate) enum KernelCommand {
         #[command(subcommand)]
         command: livepatch::Command,
     },
-    /// Experiment with kexec handover of one cooperating workload's memfd
-    Handover {
-        #[command(subcommand)]
-        command: handover::Command,
-    },
 }
 
 impl KernelCommand {
     pub(crate) fn run(self) -> Result<()> {
         match self {
             Self::Livepatch { command } => command.run(),
-            Self::Handover { command } => command.run(),
         }
     }
 }

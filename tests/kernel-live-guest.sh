@@ -13,10 +13,6 @@ done
 /bin/mount -n -t proc proc /proc
 /bin/mount -n -t sysfs sysfs /sys
 
-if [ -f /receiving ]; then
-    exec "$cps" kernel handover receive --session cps-vm -- /bin/workload receive
-fi
-
 sum() {
     line=$($bb sha256sum "$1")
     printf '%s\n' "${line%% *}"
@@ -100,8 +96,4 @@ kill -0 "$workload"
 kill "$workload"
 wait "$workload" || :
 echo 'CPS_VM_LIVEPATCH: workload ran through enable and disable'
-
-exec /bin/workload send "$cps" kernel handover start --session cps-vm --state-fd 3 \
-    --kernel /next-kernel --kernel-sha256 "$(sum /next-kernel)" \
-    --initrd /next-initrd --initrd-sha256 "$(sum /next-initrd)" \
-    --cmdline 'console=ttyS0 loglevel=4 rdinit=/init kho=on liveupdate=on kho_scratch=128M,256M,128M nokaslr panic=1'
+"$bb" poweroff -f

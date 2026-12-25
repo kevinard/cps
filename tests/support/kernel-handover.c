@@ -7,7 +7,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/random.h>
-#include <sys/reboot.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -47,21 +46,6 @@ int main(int argc, char **argv)
 {
     struct state state = { .count = 41 };
 
-    if (argc >= 3 && strcmp(argv[1], "send") == 0) {
-        prepare(&state);
-        execv(argv[2], &argv[2]);
-        err(1, "starting kernel handover");
-    }
-    if (argc == 2 && strcmp(argv[1], "receive") == 0) {
-        const char *fd = getenv("CPS_HANDOVER_FD");
-
-        if (!fd || pread(atoi(fd), &state, sizeof(state), 0) != sizeof(state))
-            err(1, "reading restored workload memory");
-        state.count++;
-        report("after", &state);
-        if (reboot(RB_POWER_OFF) < 0)
-            err(1, "shutting down the VM");
-    }
     if (argc == 3 && strcmp(argv[1], "fdstore") == 0) {
         const char *fds = getenv("LISTEN_FDS");
 
@@ -76,5 +60,5 @@ int main(int argc, char **argv)
         execl(argv[2], argv[2], "--fd=3", "--fdname=cps-vm-workload", "FDSTORE=1", (char *) NULL);
         err(1, "storing the workload memfd with systemd");
     }
-    errx(1, "expected send, receive or fdstore");
+    errx(1, "expected fdstore");
 }
