@@ -6,7 +6,8 @@
 //! what it published. The web root is not trusted: every version comes from
 //! the record, and a refresh signs only over a snapshot whose digest matches
 //! it. Each deployment is verified from the original TUF root as a new
-//! client would before anything is exposed. Files are added beside the
+//! client would before anything is exposed. Served files that are unchanged are
+//! checked and reused, not exported again. Files are added beside the
 //! served ones, and `timestamp.json` is replaced last, so clients only ever
 //! see a complete release.
 
@@ -30,8 +31,8 @@ use tempfile::TempDir;
 
 use super::{
     DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
-    RefreshMetadata, ReleaseKeys, SignExport, SyncRequest, SyncTarget, export_mirror_list,
-    export_with_retained, refresh_metadata, sign_export, sync_release,
+    RefreshMetadata, ReleaseKeys, SignExport, SyncRequest, SyncTarget, export_for_web_root,
+    export_mirror_list, refresh_metadata, sign_export, sync_release,
     web_files::{copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
@@ -586,12 +587,13 @@ pub(crate) fn deploy_mirror(
     let objects = role_keys(&keys, "objects", mirror)?;
 
     let export_dir = session.path("export");
-    let exported = export_with_retained(
+    let exported = export_for_web_root(
         &session.repo,
         &session.publisher,
         &session.path("trust-root.json"),
         &export_dir,
         publication.retained,
+        &mirror.join("targets"),
     )?;
     ensure!(exported == session.catalog, "exported a different catalog");
     if let Some(list) = publication.mirror_list {

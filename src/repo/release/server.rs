@@ -1,9 +1,9 @@
 use super::{release_blobs, retained_catalogs};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{File, OpenOptions},
     io::{Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use super::client::{SIGNED_MIRRORS_LIMIT, check_signed_list};
@@ -26,8 +26,8 @@ use super::{
     ARCHIVE, DESCRIPTOR, DESCRIPTOR_LIMIT, PAYLOAD_ZSTD_WINDOW_LOG, PUBLISHER_NAME_TARGET,
     RETAINED, ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS,
     client::{
-        Mirror, MirrorSources, SIGNED_MIRRORS_TARGET, SyncRequest, SyncTarget, mirror_base,
-        sync_release,
+        Mirror, MirrorSources, SIGNED_MIRRORS_TARGET, SyncRequest, SyncTarget,
+        check_compressed_payload, mirror_base, sync_release,
     },
     compressed_payload_name, delta, read_tuf_root,
 };
@@ -100,8 +100,30 @@ pub(crate) fn export_with_retained(
         trust_key,
         output,
         ExportSelection::Current(retained),
-        false,
-        &[],
+        ExportOptions::default(),
+    )
+}
+
+/// Export as `export_with_retained` does, reusing the unchanged files that a
+/// web root already serves from its `targets` directory.
+pub(crate) fn export_for_web_root(
+    repo: &Path,
+    publisher: &str,
+    trust_key: &Path,
+    output: &Path,
+    retained: &[String],
+    served: &Path,
+) -> Result<String> {
+    export_targets(
+        repo,
+        publisher,
+        trust_key,
+        output,
+        ExportSelection::Current(retained),
+        ExportOptions {
+            served: Some(served),
+            ..ExportOptions::default()
+        },
     )
 }
 
@@ -119,8 +141,10 @@ pub(crate) fn export_with_sources(
         trust_key,
         output,
         ExportSelection::Current(retained),
-        true,
-        &[],
+        ExportOptions {
+            include_sources: true,
+            ..ExportOptions::default()
+        },
     )
 }
 
@@ -140,8 +164,11 @@ pub(crate) fn export_with_deltas(
         trust_key,
         output,
         ExportSelection::Current(retained),
-        include_sources,
-        delta_from,
+        ExportOptions {
+            include_sources,
+            delta_from,
+            ..ExportOptions::default()
+        },
     )
 }
 
@@ -160,8 +187,10 @@ pub(crate) fn export_archive(
         trust_key,
         output,
         ExportSelection::Archive(pin),
-        include_sources,
-        &[],
+        ExportOptions {
+            include_sources,
+            ..ExportOptions::default()
+        },
     )
 }
 
@@ -170,15 +199,27 @@ enum ExportSelection<'a> {
     Archive(&'a str),
 }
 
+#[derive(Default)]
+struct ExportOptions<'a> {
+    include_sources: bool,
+    delta_from: &'a [String],
+    /// The `targets` directory of a web root whose unchanged files to reuse.
+    served: Option<&'a Path>,
+}
+
 fn export_targets(
     repo: &Path,
     publisher: &str,
     trust_key: &Path,
     output: &Path,
     selection: ExportSelection<'_>,
-    include_sources: bool,
-    delta_from: &[String],
+    options: ExportOptions<'_>,
 ) -> Result<String> {
+    let served = options
+        .served
+        .map(Served::read)
+        .transpose()?
+        .unwrap_or_default();
     let key = &read_trust_root(trust_key)?;
     let (catalog, current) = read_current_catalog(repo, publisher, key)?;
     let trust_root = catalog.latest_trust_root()?;
@@ -213,16 +254,16 @@ fn export_targets(
             .check_successor(&catalog)
             .with_context(|| format!("checking retained catalog {pin} against current {hash}"))?;
         let release = catalog_snapshot(repo, previous, (*pin).to_owned())?;
-        export_catalog(&root, stage.path(), &release, &mut blobs)?;
+        export_catalog(&root, stage.path(), &served, &release, &mut blobs)?;
     }
-    let include_sources = include_sources || catalog.source_archives_required;
+    let include_sources = options.include_sources || catalog.source_archives_required;
     let release = catalog_snapshot(repo, catalog, hash.clone())?;
-    export_catalog(&root, stage.path(), &release, &mut blobs)?;
+    export_catalog(&root, stage.path(), &served, &release, &mut blobs)?;
     for (hash, length) in blobs {
-        export_payload(&root, stage.path(), &hash, length)?;
+        export_payload(&root, stage.path(), &served, &hash, length)?;
     }
-    if !delta_from.is_empty() {
-        let pins = retained_catalogs(delta_from.iter().map(String::as_str), &hash)
+    if !options.delta_from.is_empty() {
+        let pins = retained_catalogs(options.delta_from.iter().map(String::as_str), &hash)
             .context("checking delta base catalog pins")?;
         let current = read_catalog(repo, &hash, publisher, key)?;
         let mut seen = BTreeSet::new();
@@ -237,7 +278,7 @@ fn export_targets(
     }
     if include_sources {
         for object in source_objects(repo, &release)? {
-            export_object(&root, stage.path(), &object)?;
+            export_object(&root, stage.path(), &served, &object)?;
         }
     }
     if !retained.is_empty() {
@@ -320,6 +361,59 @@ impl Reachable {
     fn name(&self) -> String {
         format!("{}/{}", self.kind, self.hash)
     }
+
+    /// Check the size and digest of a copy of this object.
+    fn check(&self, file: File) -> Result<()> {
+        let size = file.metadata()?.len();
+        ensure!(
+            size <= self.limit
+                && self.length.is_none_or(|length| size == length)
+                && digest_reader(&mut file.take(self.limit))? == self.hash,
+            "corrupt object {}",
+            self.name()
+        );
+        Ok(())
+    }
+}
+
+/// The files a web root serves, by target name. Deployments link unchanged ones
+/// instead of copying and compressing the whole repository again. The web root
+/// is not trusted, so contents are checked before reuse.
+#[derive(Default)]
+struct Served(HashMap<String, PathBuf>);
+
+impl Served {
+    /// List a `targets` directory, whose files are named `SHA256.TARGET`.
+    fn read(targets: &Path) -> Result<Self> {
+        let mut served = HashMap::new();
+        if targets.try_exists()? {
+            for entry in std::fs::read_dir(targets)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && let Some((_, target)) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| name.split_once('.'))
+                {
+                    served.insert(target.to_owned(), entry.path());
+                }
+            }
+        }
+        Ok(Self(served))
+    }
+
+    /// Link a served target to `destination` if `check` accepts its contents.
+    fn reuse(
+        &self,
+        target: &str,
+        destination: &Path,
+        check: impl FnOnce(File) -> Result<()>,
+    ) -> bool {
+        self.0.get(target).is_some_and(|path| {
+            File::open(path).is_ok_and(|file| check(file).is_ok())
+                && std::fs::hard_link(path, destination).is_ok()
+        })
+    }
 }
 
 /// Every object `release` reaches except payloads and archived sources.
@@ -377,19 +471,37 @@ fn source_objects(repo: &Path, release: &Snapshot) -> Result<Vec<Reachable>> {
 fn export_catalog(
     root: &Root,
     output: &Path,
+    served: &Served,
     release: &Snapshot,
     blobs: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
     for object in catalog_objects(release, blobs)? {
-        export_object(root, output, &object)?;
+        export_object(root, output, served, &object)?;
     }
     Ok(())
 }
 
-fn export_payload(root: &Root, output: &Path, hash: &str, length: u64) -> Result<()> {
-    export_object(root, output, &Reachable::exact("blobs", hash, length))?;
-    let raw_path = output.join(format!("blobs-{hash}"));
-    let compressed_path = output.join(compressed_payload_name(hash));
+fn export_payload(
+    root: &Root,
+    output: &Path,
+    served: &Served,
+    hash: &str,
+    length: u64,
+) -> Result<()> {
+    let object = Reachable::exact("blobs", hash, length);
+    let raw_name = format!("blobs-{hash}");
+    let raw_path = output.join(&raw_name);
+    let compressed_name = compressed_payload_name(hash);
+    let compressed_path = output.join(&compressed_name);
+    // A served payload is raw only if compressing it did not help.
+    if served.reuse(&compressed_name, &compressed_path, |file| {
+        ensure!(file.metadata()?.len() < length, "oversized payload");
+        check_compressed_payload(file, hash, length)
+    }) || served.reuse(&raw_name, &raw_path, |file| object.check(file))
+    {
+        return Ok(());
+    }
+    export_object(root, output, served, &object)?;
     let compressed = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -408,15 +520,19 @@ fn export_payload(root: &Root, output: &Path, hash: &str, length: u64) -> Result
     Ok(())
 }
 
-fn export_object(root: &Root, output: &Path, object: &Reachable) -> Result<()> {
+fn export_object(root: &Root, output: &Path, served: &Served, object: &Reachable) -> Result<()> {
     let name = object.name();
-    let destination = output.join(format!("{}-{}", object.kind, object.hash));
+    let target = format!("{}-{}", object.kind, object.hash);
+    let destination = output.join(&target);
     if path_present(&destination)? {
         let size = std::fs::metadata(destination)?.len();
         ensure!(
             size <= object.limit && object.length.is_none_or(|length| size == length),
             "conflicting object length for {name}"
         );
+        return Ok(());
+    }
+    if served.reuse(&target, &destination, |file| object.check(file)) {
         return Ok(());
     }
     let source = root.file(&name)?;
@@ -455,18 +571,10 @@ fn reachable_objects(repo: &Path, catalog: Catalog, hash: &str) -> Result<Vec<Re
 
 /// Open one object and check its size and digest.
 fn check_object(root: &Root, object: &Reachable) -> Result<()> {
-    let name = object.name();
-    let file = root
-        .file(&name)
-        .with_context(|| format!("missing object {name}"))?;
-    let size = file.metadata()?.len();
-    ensure!(
-        size <= object.limit
-            && object.length.is_none_or(|length| size == length)
-            && digest_reader(&mut file.take(object.limit))? == object.hash,
-        "corrupt object {name}"
-    );
-    Ok(())
+    object.check(
+        root.file(&object.name())
+            .with_context(|| format!("missing object {}", object.name()))?,
+    )
 }
 
 /// Copy every object the catalog `hash` of `source` reaches into `repo`,

@@ -2,6 +2,7 @@
 //! pruning, and rejected replays and forks.
 
 use super::*;
+use std::os::unix::fs::MetadataExt;
 
 #[test]
 fn tuf_retained_catalogs_bootstrap_profiled_images_without_rewinding_current() -> Result<()> {
@@ -2121,6 +2122,74 @@ fn tuf_delta_fetch_upgrades_files_larger_than_64_mib() -> Result<()> {
     assert_eq!(
         crate::model::digest_reader(File::open(f.root.join(COMPOSITOR))?)?,
         new_hash
+    );
+    Ok(())
+}
+
+#[test]
+fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
+    let f = Fixture::new()?;
+    let work = f.dir.path();
+    let program = "compressible data\n".repeat(1_000);
+    let file_names = |directory: &Path| -> Result<BTreeSet<String>> {
+        fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+            .collect()
+    };
+    f.package(
+        "desktop/compositor",
+        "1.0.0-0",
+        f.file(COMPOSITOR, &program, "0755", "")? + &f.file(MANPAGE, "short", "0644", "")?,
+    )?;
+    let export = work.join("export");
+    mirror_release::export(&f.repo, "canopa", &f.trust, &export)?;
+    let served = work.join("targets");
+    let reuse = |name: &str, change: &dyn Fn(&mut Vec<u8>)| -> Result<BTreeSet<String>> {
+        if served.exists() {
+            fs::remove_dir_all(&served)?;
+        }
+        fs::create_dir(&served)?;
+        let mut inodes = BTreeSet::new();
+        for target in file_names(&export)? {
+            let mut bytes = fs::read(export.join(&target))?;
+            change(&mut bytes);
+            let path = served.join(format!("{}.{target}", digest(&bytes)));
+            fs::write(&path, bytes)?;
+            inodes.insert(path.metadata()?.ino());
+        }
+        // Whatever is served, the export has the same files.
+        let output = work.join(name);
+        mirror_release::export_for_web_root(&f.repo, "canopa", &f.trust, &output, &[], &served)?;
+        assert_eq!(file_names(&output)?, file_names(&export)?);
+        let mut reused = BTreeSet::new();
+        for target in file_names(&export)? {
+            let path = output.join(&target);
+            assert_eq!(fs::read(&path)?, fs::read(export.join(&target))?);
+            if inodes.contains(&path.metadata()?.ino()) {
+                reused.insert(target);
+            }
+        }
+        Ok(reused)
+    };
+
+    // Everything but the files each export writes itself.
+    let mut objects = file_names(&export)?;
+    for own in ["current", "publisher", "trust-root.json"] {
+        assert!(objects.remove(own));
+    }
+    assert!(objects.contains(&format!("blobs-{}.zst", digest(program.as_bytes()))));
+    assert!(objects.contains(&format!("blobs-{}", digest(b"short"))));
+    assert_eq!(reuse("intact", &|_| {})?, objects);
+    let damaged = reuse("damaged", &|bytes| {
+        if let Some(byte) = bytes.last_mut() {
+            *byte ^= 1;
+        }
+    })?;
+    assert_eq!(damaged, BTreeSet::new());
+    assert_eq!(
+        reuse("truncated", &|bytes| bytes
+            .truncate(bytes.len().saturating_sub(1)))?,
+        BTreeSet::new()
     );
     Ok(())
 }
