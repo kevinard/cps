@@ -11,12 +11,12 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use rustix::fs::{RenameFlags, renameat_with};
 use tempfile::TempDir;
 use tough::{
-    async_trait,
+    TargetName, async_trait,
     editor::{RepositoryEditor, signed::SignedRole},
     key_source::{KeySource, LocalKeySource},
     schema::{
         Hashes, KeyHolder, Metafile, PathHashPrefix, PathSet, RoleType, Root, Signed, Snapshot,
-        Timestamp, decoded::Decoded, key::Key,
+        Target, Timestamp, decoded::Decoded, key::Key,
     },
     sign::Sign,
 };
@@ -26,7 +26,7 @@ use super::{
     TIMESTAMP_LIMIT, TRUST_ROOT_TARGET,
 };
 use crate::{
-    model::digest,
+    model::{digest, digest_reader},
     repo::{
         keys::signer::{
             CommandSigner, KeySpec, SignRequest, tuf_algorithm, tuf_public_key,
@@ -257,6 +257,26 @@ fn check_metadata_limits(metadata: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Describe an exported file as `RepositoryEditor::build_target` does, without
+/// its asynchronous reads, which take minutes for a large repository.
+fn build_target(path: &Path) -> Result<(TargetName, Target)> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("invalid target name {}", path.display()))?;
+    let file = fs::File::open(path)?;
+    let target = Target {
+        length: file.metadata()?.len(),
+        hashes: Hashes {
+            sha256: Decoded::from(hex::decode(digest_reader(file)?)?),
+            _extra: HashMap::new(),
+        },
+        custom: HashMap::new(),
+        _extra: HashMap::new(),
+    };
+    Ok((TargetName::new(name)?, target))
+}
+
 pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
     let root = read_root(request.root)?;
     let keys = request.keys;
@@ -309,7 +329,7 @@ pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
                     entry.file_type()?.is_file(),
                     "export contains a non-file entry"
                 );
-                let (name, target) = RepositoryEditor::build_target(entry.path()).await?;
+                let (name, target) = build_target(&entry.path())?;
                 ensure!(
                     name.resolved()
                         .bytes()

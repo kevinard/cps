@@ -12,6 +12,7 @@ use futures_util::{StreamExt, TryStreamExt, pin_mut, stream};
 use reqwest::Client;
 use rustix::fs::{RenameFlags, renameat_with};
 use rustix::process::geteuid;
+use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use tough::{
     FilesystemTransport, Repository, RepositoryLoader, TargetName, Transport, TransportError,
@@ -1482,17 +1483,38 @@ pub(crate) fn copy_compressed_payload(
     hash: &str,
     length: u64,
 ) -> Result<()> {
+    decode_payload(source, destination, hash, length)?;
+    destination.rewind()?;
+    ensure!(
+        digest_reader(destination)? == hash,
+        "decompressed payload digest mismatch for {hash}"
+    );
+    Ok(())
+}
+
+/// Check a compressed payload without storing what it decodes to.
+pub(super) fn check_compressed_payload(source: impl Read, hash: &str, length: u64) -> Result<()> {
+    let mut hasher = Sha256::new();
+    decode_payload(source, &mut hasher, hash, length)?;
+    ensure!(
+        hex::encode(hasher.finalize()) == hash,
+        "decompressed payload digest mismatch for {hash}"
+    );
+    Ok(())
+}
+
+fn decode_payload(
+    source: impl Read,
+    destination: &mut impl Write,
+    hash: &str,
+    length: u64,
+) -> Result<()> {
     let mut decoder = zstd::stream::read::Decoder::new(source)?;
     decoder.window_log_max(PAYLOAD_ZSTD_WINDOW_LOG)?;
     let copied = std::io::copy(&mut decoder.by_ref().take(length), destination)?;
     ensure!(
         copied == length && decoder.read(&mut [0])? == 0,
         "decompressed payload length mismatch for {hash}"
-    );
-    destination.rewind()?;
-    ensure!(
-        digest_reader(destination)? == hash,
-        "decompressed payload digest mismatch for {hash}"
     );
     Ok(())
 }
