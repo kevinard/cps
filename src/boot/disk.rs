@@ -325,8 +325,9 @@ pub(super) fn write_extent(disk: &File, offset: u64, bytes: u64, payload: &File)
     while position < bytes {
         let (start, end) = if sparse {
             let start = match seek(payload, Whence::Data(position)) {
-                Ok(start) => start.min(bytes),
-                Err(Errno::NXIO) => bytes,
+                Ok(start) => start,
+                // Only a hole is left, and the target is already zero there.
+                Err(Errno::NXIO) => break,
                 Err(error) => return Err(error).context("reading the partition payload"),
             };
             let end = seek(payload, Whence::Hole(start))
@@ -343,10 +344,7 @@ pub(super) fn write_extent(disk: &File, offset: u64, bytes: u64, payload: &File)
             disk.write_all_at(&buffer[..len], offset + cursor)?;
             cursor += len as u64;
         }
-        position = end.max(start);
-        if start == bytes {
-            break;
-        }
+        position = end;
     }
     disk.sync_all()?;
     digest_extent(disk, offset, bytes)
@@ -729,6 +727,29 @@ mod tests {
         // An image file is read with 512-byte sectors unless it is a block device.
         let disk = gpt_image(dir.path(), 512)?;
         assert_eq!(logical_sector_size(&disk)?, SECTOR_SIZE);
+        Ok(())
+    }
+
+    #[test]
+    fn payloads_may_end_in_a_hole() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bytes = 4 * 1024 * 1024;
+        let create = |name| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(dir.path().join(name))
+        };
+        let payload = create("payload")?;
+        payload.write_all_at(b"data", 0)?;
+        payload.set_len(bytes)?;
+        let disk = create("disk")?;
+        disk.write_all_at(&vec![0xff; usize::try_from(bytes)?], 0)?;
+        assert_eq!(
+            write_extent(&disk, 0, bytes, &payload)?,
+            digest_extent(&payload, 0, bytes)?
+        );
         Ok(())
     }
 }
