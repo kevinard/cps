@@ -1449,6 +1449,12 @@ fn remove_entry(parent: &File, name: &str) -> Result<bool> {
         Err(error) => return Err(error.into()),
     };
     if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
+        // An empty directory may have a mode that does not let us read it.
+        match unlinkat(parent, name, AtFlags::REMOVEDIR) {
+            Ok(()) => return Ok(true),
+            Err(Errno::NOTEMPTY | Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
         let directory: File = openat2(
             parent,
             name,
@@ -1614,6 +1620,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn removes_an_unreadable_empty_directory_from_staging() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("built-0");
+        fs::create_dir(&directory)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o111))?;
+        assert!(Root::open(temp.path())?.remove_staged("built-0")?);
+        assert!(!directory.exists());
+        Ok(())
+    }
 
     #[test]
     fn batches_directory_syncs_and_survives_removed_directories() -> Result<()> {

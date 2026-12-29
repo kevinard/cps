@@ -1928,12 +1928,17 @@ fn remove_built(stage: &Root) -> Result<()> {
     Ok(())
 }
 
-/// How many of `writes`, at least one, to build before publishing any.
+/// How many of `writes`, at least one, to build before publishing any. A new
+/// account database ends the batch, because it can change the IDs of the
+/// owners of every later write.
 fn batch_length(writes: &[Write]) -> usize {
     let mut bytes = 0u64;
+    let accounts = writes
+        .iter()
+        .position(|write| ACCOUNT_DATABASES.contains(&write.path.as_str()));
     writes
         .iter()
-        .take(BATCH_WRITES)
+        .take(accounts.map_or(BATCH_WRITES, |index| BATCH_WRITES.min(index + 1)))
         .take_while(|write| {
             if let Some(Node::File { size, .. }) = &write.after {
                 bytes = bytes.saturating_add(*size);
@@ -2517,4 +2522,24 @@ fn checked_payload(stage: &Root, node: &Node) -> Result<File> {
     );
     file.rewind()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_account_database_ends_a_batch() {
+        let writes = ["etc/a", "etc/group", "etc/passwd", "usr/a", "usr/b"].map(|path| Write {
+            path: path.into(),
+            before: None,
+            after: None,
+            detach: false,
+            local_config: false,
+            config_move: None,
+        });
+        assert_eq!(batch_length(&writes), 2);
+        assert_eq!(batch_length(&writes[2..]), 1);
+        assert_eq!(batch_length(&writes[3..]), 2);
+    }
 }
