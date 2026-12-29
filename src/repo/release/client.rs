@@ -2102,7 +2102,9 @@ async fn load_mirror_index(
     };
     ensure!(
         target.length <= INDEX_LIMIT,
-        "signed mirror object index exceeds {INDEX_LIMIT} bytes"
+        MirrorContent(format!(
+            "signed mirror object index exceeds {INDEX_LIMIT} bytes"
+        ))
     );
     let expected_hash = hex::encode(target.hashes.sha256.as_ref());
     if let Ok(state_root) = Root::open(state)
@@ -2471,17 +2473,55 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await?
 }
 
+struct TrackedWriter<W> {
+    inner: W,
+    local_error: Option<std::io::Error>,
+}
+
+impl<W: Write> Write for TrackedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.inner.write(buf) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                self.local_error = Some(err);
+                Err(std::io::Error::other("local write failed"))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.local_error = Some(err);
+                Err(std::io::Error::other("local flush failed"))
+            }
+        }
+    }
+}
+
 pub(crate) fn copy_compressed_payload(
     source: impl Read,
     destination: &mut File,
     hash: &str,
     length: u64,
 ) -> Result<()> {
-    let mut destination = Hashing::new(destination);
-    decode_payload(source, &mut destination, hash, length)?;
+    let mut tracked = TrackedWriter {
+        inner: destination,
+        local_error: None,
+    };
+    let mut hashing = Hashing::new(&mut tracked);
+    let decode_res = decode_payload(source, &mut hashing, hash, length);
+    let actual = hashing.finish().sha256;
+    if let Err(err) = decode_res {
+        if let Some(local) = tracked.local_error.take() {
+            return Err(local.into());
+        }
+        return Err(MirrorContent(format!("{err:#}")).into());
+    }
     ensure!(
-        destination.finish().sha256 == hash,
-        "decompressed payload digest mismatch for {hash}"
+        actual == hash,
+        MirrorContent(format!("decompressed payload digest mismatch for {hash}"))
     );
     Ok(())
 }

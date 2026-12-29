@@ -263,14 +263,14 @@ fn served_release(web: &Path) -> Option<Release> {
         .ok()?;
     // Include packs and standalone targets listed by the served objects index.
     let idx_suffix = format!(".{INDEX_TARGET}");
-    let idx_file = release
+    let idx_entry = release
         .targets
-        .keys()
-        .find(|name| name.ends_with(&idx_suffix))
-        .cloned();
-    if let Some(idx_file) = idx_file
-        && let Ok(Some(bytes)) = read_optional(&web.join("targets").join(&idx_file), INDEX_LIMIT)
-        && let Ok(index) = MirrorIndex::decode(&bytes)
+        .iter()
+        .find(|(name, _)| name.ends_with(&idx_suffix))
+        .map(|(name, (len, sha256))| (name.clone(), *len, sha256.clone()));
+    if let Some((idx_file, idx_len, idx_sha256)) = idx_entry
+        && let Ok(index) =
+            read_verified_index(&web.join("targets").join(&idx_file), idx_len, &idx_sha256)
     {
         for (served_name, len, sha256) in index.served_files() {
             release.targets.insert(served_name, (len, sha256));
