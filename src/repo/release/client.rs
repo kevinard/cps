@@ -1410,8 +1410,10 @@ impl LoadedMirror {
         if record.kind == ObjectKind::Blobs && record.compressed {
             ensure!(
                 record.stored_length > 0 && record.stored_length < record.obj_length,
-                "invalid signed length for {}",
-                record.target_name()
+                MirrorContent(format!(
+                    "invalid signed length for {}",
+                    record.target_name()
+                ))
             );
             let mut compressed = spooled_tempfile_in(COMPRESSED_IN_MEMORY, &parent);
             self.download_served_file(
@@ -1438,9 +1440,11 @@ impl LoadedMirror {
         }
         ensure!(
             record.stored_length == record.obj_length && record.stored_sha256 == record.obj_sha256,
-            "signed digest or length mismatch for {}/{}",
-            record.kind.dir(),
-            hash
+            MirrorContent(format!(
+                "signed digest or length mismatch for {}/{}",
+                record.kind.dir(),
+                hash
+            ))
         );
         let mut temp = NamedTempFile::new_in(&parent)?;
         self.download_served_file(
@@ -1488,9 +1492,11 @@ impl LoadedMirror {
             };
             ensure!(
                 signed_len <= item.limit && item.exact_len.is_none_or(|len| signed_len == len),
-                "invalid signed length for {}/{}",
-                item.kind.dir(),
-                item.hash
+                MirrorContent(format!(
+                    "invalid signed length for {}/{}",
+                    item.kind.dir(),
+                    item.hash
+                ))
             );
             resolved.push((item.kind, item.hash, hash_bytes, signed_len, location));
         }

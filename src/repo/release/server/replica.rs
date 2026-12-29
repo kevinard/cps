@@ -428,8 +428,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
                 pre_checked.push((idx_file.clone(), Stamp::of(&metadata)));
                 pre_fetched += 1;
             }
-            let bytes = read_limited(File::open(targets_dir.join(&idx_file))?, INDEX_LIMIT)?;
-            let index = MirrorIndex::decode(&bytes)
+            let index = read_verified_index(&targets_dir.join(&idx_file), idx_len, &idx_sha256)
                 .context("decoding verified mirror object index for replication")?;
             targets.files.remove(&idx_file);
             for (served_name, len, sha256) in index.served_files() {
@@ -604,6 +603,24 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
     })
 }
 
+/// Open a served `objects.index.zst` without following symlinks, verify the
+/// exact bytes read against its TUF-signed length and SHA-256, and decode it.
+fn read_verified_index(
+    path: &Path,
+    expected_len: u64,
+    expected_sha256: &str,
+) -> Result<MirrorIndex> {
+    let (file, _) = open_served(path)?
+        .with_context(|| format!("target {} is missing or damaged", path.display()))?;
+    let bytes = read_limited(file, INDEX_LIMIT)?;
+    ensure!(
+        bytes.len() as u64 == expected_len && crate::model::digest(&bytes) == expected_sha256,
+        "target {} does not match its signed length and digest",
+        path.display()
+    );
+    MirrorIndex::decode(&bytes)
+}
+
 /// Check that the served tree still verifies from `anchor`, is unexpired,
 /// and holds every target its release lists, intact.
 async fn check_served(anchor: &[u8], web: &Path, verified: &Verified) -> Result<()> {
@@ -615,8 +632,7 @@ async fn check_served(anchor: &[u8], web: &Path, verified: &Verified) -> Result<
             intact(&idx_path, &idx_file, idx_len, &idx_sha256, verified)?.is_some(),
             "target {idx_file} is missing or damaged"
         );
-        let bytes = read_limited(File::open(&idx_path)?, INDEX_LIMIT)?;
-        let index = MirrorIndex::decode(&bytes)?;
+        let index = read_verified_index(&idx_path, idx_len, &idx_sha256)?;
         for (served_name, len, sha256) in index.served_files() {
             targets.files.insert(served_name, (len, sha256));
             ensure!(targets.files.len() <= MAX_TARGETS, "too many targets");
