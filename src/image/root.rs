@@ -1,6 +1,5 @@
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{Read, Seek, Write},
@@ -9,7 +8,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
-    rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -36,16 +35,31 @@ use crate::{
 pub(crate) struct Root {
     file: File,
     /// The account database of the image root that this directory belongs to.
-    accounts: Rc<Accounts>,
+    accounts: Arc<Accounts>,
     /// The SELinux labels of that image root.
-    labeler: Rc<Labeler>,
+    labeler: Arc<Labeler>,
 }
 
 /// The SELinux labels of an image root, read from its policy when first
 /// needed. Only root may write labels, so others never label.
 struct Labeler {
     base: File,
-    loaded: RefCell<Option<Option<Rc<Labels>>>>,
+    loaded: Mutex<Option<Option<Arc<Labels>>>>,
+}
+
+/// Cache of open parent directory descriptors for batched writes against a
+/// [`Root`]. Invalidate whenever a directory is removed or transitions type.
+#[derive(Default)]
+pub(crate) struct DirCache {
+    dirs: HashMap<String, File>,
+}
+
+const DIR_CACHE_LIMIT: usize = 256;
+
+impl DirCache {
+    pub(crate) fn clear(&mut self) {
+        self.dirs.clear();
+    }
 }
 
 pub(crate) enum ReplacementSource<'a> {
@@ -399,22 +413,23 @@ impl Root {
 
     /// The labels of the image's SELinux policy, if it has one and this
     /// process may write them.
-    fn labels(&self) -> Result<Option<Rc<Labels>>> {
+    fn labels(&self) -> Result<Option<Arc<Labels>>> {
         if !selinux::can_label() {
             return Ok(None);
         }
-        if let Some(loaded) = &*self.labeler.loaded.borrow() {
+        let mut guard = self.labeler.loaded.lock().unwrap();
+        if let Some(loaded) = &*guard {
             return Ok(loaded.clone());
         }
         let image = Self {
             file: self.labeler.base.try_clone()?,
-            accounts: Rc::clone(&self.accounts),
-            labeler: Rc::clone(&self.labeler),
+            accounts: Arc::clone(&self.accounts),
+            labeler: Arc::clone(&self.labeler),
         };
         let labels = Labels::load(&image)
             .context("reading the image's SELinux file contexts")?
-            .map(Rc::new);
-        *self.labeler.loaded.borrow_mut() = Some(labels.clone());
+            .map(Arc::new);
+        *guard = Some(labels.clone());
         Ok(labels)
     }
 
@@ -437,7 +452,7 @@ impl Root {
     /// Read the image's SELinux policy again, after a transaction changed
     /// it, and label every managed path as the new policy says.
     pub(crate) fn relabel(&self, paths: &BTreeMap<String, Managed>) -> Result<()> {
-        *self.labeler.loaded.borrow_mut() = None;
+        *self.labeler.loaded.lock().unwrap() = None;
         if self.labels()?.is_none() {
             return Ok(());
         }
@@ -504,17 +519,17 @@ impl Root {
     pub(crate) fn subdir(&self, path: &str) -> Result<Self> {
         Ok(Self {
             file: self.dir(path)?,
-            accounts: Rc::clone(&self.accounts),
-            labeler: Rc::clone(&self.labeler),
+            accounts: Arc::clone(&self.accounts),
+            labeler: Arc::clone(&self.labeler),
         })
     }
 
     /// A directory that is its own image root, with its own accounts.
     pub(crate) fn from_file(file: File) -> Result<Self> {
-        let accounts = Rc::new(Accounts::new(file.try_clone()?));
-        let labeler = Rc::new(Labeler {
+        let accounts = Arc::new(Accounts::new(file.try_clone()?));
+        let labeler = Arc::new(Labeler {
             base: file.try_clone()?,
-            loaded: RefCell::new(None),
+            loaded: Mutex::new(None),
         });
         Ok(Self {
             file,
@@ -609,19 +624,40 @@ impl Root {
         skip: &[&str],
         mut visit: impl FnMut(&str, &File, &Stat) -> Result<bool>,
     ) -> Result<()> {
-        let mut pending = child_paths(&self.file, "")?;
-        while let Some(path) = pending.pop() {
+        let mut stack: Vec<(File, Vec<(String, String)>)> =
+            vec![(self.file.try_clone()?, child_entries(&self.file, "")?)];
+        while let Some((parent, entries)) = stack.last_mut() {
+            let Some((path, leaf)) = entries.pop() else {
+                stack.pop();
+                continue;
+            };
             if skip.contains(&path.as_str()) {
                 continue;
             }
-            let entry = self
-                .open_relative(&path, OFlags::PATH | OFlags::NOFOLLOW)
-                .with_context(|| format!("opening tree entry {path:?}"))?;
+            let entry: File = openat2(
+                &*parent,
+                &leaf,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .with_context(|| format!("opening tree entry {path:?}"))?
+            .into();
             let info = fstat(&entry)?;
             if visit(&path, &entry, &info)?
                 && FileType::from_raw_mode(info.st_mode) == FileType::Directory
             {
-                pending.extend(child_paths(&entry, &format!("{path}/"))?);
+                let dir: File = openat2(
+                    &*parent,
+                    &leaf,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                )
+                .with_context(|| format!("opening directory {path:?}"))?
+                .into();
+                let children = child_entries(&dir, &format!("{path}/"))?;
+                stack.push((dir, children));
             }
         }
         Ok(())
@@ -749,6 +785,41 @@ impl Root {
             .with_context(|| format!("inspecting {path}"))
     }
 
+    fn parent_cached<'a, 'c>(
+        &'c self,
+        path: &'a str,
+        cache: &'c mut DirCache,
+    ) -> rustix::io::Result<(&'c File, &'a str)> {
+        let Some((parent, leaf)) = path.rsplit_once('/') else {
+            return Ok((&self.file, path));
+        };
+        if !cache.dirs.contains_key(parent) {
+            if cache.dirs.len() >= DIR_CACHE_LIMIT {
+                cache.dirs.clear();
+            }
+            let dir = self.open_relative(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
+            cache.dirs.insert(parent.to_owned(), dir);
+        }
+        Ok((cache.dirs.get(parent).expect("cached parent"), leaf))
+    }
+
+    /// Inspect `path` and also return its [`Identity`] in a single parent lookup
+    /// and `statat` call, reusing open parent descriptors from `cache`.
+    pub(crate) fn inspect_with_identity_in(
+        &self,
+        path: &str,
+        cache: &mut DirCache,
+    ) -> Result<(Option<Identity>, Option<Node>)> {
+        validate_path(path)?;
+        let (parent, leaf) = match self.parent_cached(path, cache) {
+            Ok(entry) => entry,
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok((None, None)),
+            Err(err) => return Err(err).with_context(|| format!("inspecting {path}")),
+        };
+        self.inspect_entry(parent, leaf, path, None, false)
+            .with_context(|| format!("inspecting {path}"))
+    }
+
     fn inspect_known(
         &self,
         path: &str,
@@ -767,11 +838,58 @@ impl Root {
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(absent),
             Err(err) => return Err(err.into()),
         };
-        let info = match statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        self.inspect_known_in(&parent, leaf, path, known, observe)
+    }
+
+    fn inspect_entry(
+        &self,
+        parent: &File,
+        leaf: &str,
+        path: &str,
+        known: Option<&Observation>,
+        observe: bool,
+    ) -> Result<(Option<Identity>, Option<Node>)> {
+        let info = match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(info) => info,
-            Err(Errno::NOENT) => return Ok(absent),
+            Err(Errno::NOENT) => return Ok((None, None)),
             Err(err) => return Err(err.into()),
         };
+        let id = Identity::of(&info);
+        let inspected = self.inspect_stat(parent, leaf, path, &info, known, observe)?;
+        Ok((Some(id), inspected.node))
+    }
+
+    fn inspect_known_in(
+        &self,
+        parent: &File,
+        leaf: &str,
+        path: &str,
+        known: Option<&Observation>,
+        observe: bool,
+    ) -> Result<Inspected> {
+        let info = match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) => info,
+            Err(Errno::NOENT) => {
+                return Ok(Inspected {
+                    node: None,
+                    observed: None,
+                    trusted: false,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.inspect_stat(parent, leaf, path, &info, known, observe)
+    }
+
+    fn inspect_stat(
+        &self,
+        parent: &File,
+        leaf: &str,
+        path: &str,
+        info: &Stat,
+        known: Option<&Observation>,
+        observe: bool,
+    ) -> Result<Inspected> {
         let mode = info.st_mode & 0o7777;
         let (mut observed, mut trusted) = (None, false);
         let node = match FileType::from_raw_mode(info.st_mode) {
@@ -780,7 +898,7 @@ impl Root {
                 Node::Dir { owner, group, mode }
             }
             FileType::Symlink => {
-                let target = readlinkat(&parent, leaf, Vec::new())?.into_string()?;
+                let target = readlinkat(parent, leaf, Vec::new())?.into_string()?;
                 let (owner, group) = self.accounts.names(info.st_uid, info.st_gid)?;
                 Node::Symlink {
                     target,
@@ -789,15 +907,30 @@ impl Root {
                 }
             }
             FileType::RegularFile => match known {
-                Some(known) if known.fingerprint == Fingerprint::of(&info) => {
+                Some(known) if known.fingerprint == Fingerprint::of(info) => {
                     trusted = true;
                     known.node(&self.accounts)?
                 }
                 _ => {
-                    let file = self.file(path)?;
+                    // Open directly from the already-opened parent FD instead of
+                    // repeating a full path walk from the image root.
+                    let file: File = openat2(
+                        parent,
+                        leaf,
+                        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                    )
+                    .with_context(|| format!("opening {path}"))?
+                    .into();
                     let now = now_ns();
-                    let before = Fingerprint::of(&fstat(&file)?);
-                    let node = self.file_node(&file)?;
+                    let file_stat = fstat(&file)?;
+                    ensure!(
+                        FileType::from_raw_mode(file_stat.st_mode) == FileType::RegularFile,
+                        "{path} is not a regular file"
+                    );
+                    let before = Fingerprint::of(&file_stat);
+                    let node = self.file_node_with_stat(&file, &file_stat)?;
                     if observe
                         && before.settled(now)
                         && before == Fingerprint::of(&fstat(&file)?)
@@ -836,6 +969,7 @@ impl Root {
     }
 
     /// The identity of the object at `path`, or `None` when it is absent.
+    #[cfg(test)]
     pub(crate) fn identity(&self, path: &str) -> Result<Option<Identity>> {
         validate_path(path)?;
         let (parent, leaf) = match self.parent(path) {
@@ -864,23 +998,48 @@ impl Root {
         expected: Option<Identity>,
         syncs: &mut DirSyncs,
     ) -> Result<()> {
+        let mut cache = DirCache::default();
+        self.replace_in(path, node, payload, staging, expected, syncs, &mut cache)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_in(
+        &self,
+        path: &str,
+        node: &Node,
+        payload: Option<ReplacementSource<'_>>,
+        staging: &File,
+        expected: Option<Identity>,
+        syncs: &mut DirSyncs,
+        cache: &mut DirCache,
+    ) -> Result<()> {
         validate_path(path)?;
         let retired = RETIRED;
-        let (parent, leaf) = self.parent(path)?;
-        // A crash can leave an incomplete temporary object. The destination
-        // is either untouched or has the complete object after rename.
-        const TEMP: &str = WRITING;
-        self.stage_object(staging, TEMP, path, node, payload)?;
+        let (parent, leaf) = self.parent_cached(path, cache)?;
         syncs.parent_of(path);
         syncs.staging = true;
+        // For new paths, a pre-built durable object can be renamed directly
+        // into place without an intermediate rename through `WRITING`.
+        // Replacements still move through `WRITING` so crash recovery finds
+        // any displaced local file under `WRITING` or `RETIRED`.
         let Some(expected) = expected else {
-            renameat_with(staging, TEMP, &parent, leaf, RenameFlags::NOREPLACE)
+            let staged_name: String;
+            let temp: &str = if let Some(ReplacementSource::Built(built)) = payload {
+                staged_name = built;
+                &staged_name
+            } else {
+                self.stage_object(staging, WRITING, path, node, payload)?;
+                WRITING
+            };
+            renameat_with(staging, temp, parent, leaf, RenameFlags::NOREPLACE)
                 .with_context(|| format!("publishing new path {path}"))?;
             return Ok(());
         };
+        const TEMP: &str = WRITING;
+        self.stage_object(staging, TEMP, path, node, payload)?;
         remove_entry(staging, retired)?;
         let exchanged = !exchange_unsupported()
-            && match renameat_with(staging, TEMP, &parent, leaf, RenameFlags::EXCHANGE) {
+            && match renameat_with(staging, TEMP, parent, leaf, RenameFlags::EXCHANGE) {
                 Ok(()) => true,
                 Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => false,
                 Err(error) => return Err(error).with_context(|| format!("replacing {path}")),
@@ -890,18 +1049,18 @@ impl Root {
         } else {
             // Without RENAME_EXCHANGE, keep a link to the replaced object
             // first, so the path never goes missing.
-            linkat(&parent, leaf, staging, retired, AtFlags::empty())
+            linkat(parent, leaf, staging, retired, AtFlags::empty())
                 .with_context(|| format!("keeping the replaced object at {path}"))?;
-            renameat(staging, TEMP, &parent, leaf)?;
+            renameat(staging, TEMP, parent, leaf)?;
         }
         if statat(staging, retired, AtFlags::SYMLINK_NOFOLLOW).map(|info| Identity::of(&info))?
             != expected
         {
             if exchanged {
-                renameat_with(staging, retired, &parent, leaf, RenameFlags::EXCHANGE)?;
+                renameat_with(staging, retired, parent, leaf, RenameFlags::EXCHANGE)?;
                 remove_entry(staging, retired)?;
             } else {
-                renameat(staging, retired, &parent, leaf)?;
+                renameat(staging, retired, parent, leaf)?;
             }
             return Err(PathChanged(path.to_owned()).into());
         }
@@ -1063,16 +1222,25 @@ impl Root {
         node: &Node,
         payload: Option<ReplacementSource<'_>>,
     ) -> Result<Option<File>> {
-        remove_entry(staging, name)?;
         match node {
             Node::File { .. } => {
-                let temp = openat2(
-                    staging,
-                    name,
-                    OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR,
-                    ResolveFlags::NO_SYMLINKS,
-                )?;
+                let open_temp = || {
+                    openat2(
+                        staging,
+                        name,
+                        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+                        Mode::RUSR | Mode::WUSR,
+                        ResolveFlags::NO_SYMLINKS,
+                    )
+                };
+                let temp = match open_temp() {
+                    Ok(fd) => fd,
+                    Err(Errno::EXIST) => {
+                        remove_entry(staging, name)?;
+                        open_temp()?
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 let mut temp = File::from(temp);
                 // Writes and ownership changes keep the label.
                 self.label(staging, name, path, Kind::File)?;
@@ -1089,7 +1257,14 @@ impl Root {
                 return Ok(Some(temp));
             }
             Node::Dir { .. } => {
-                mkdirat(staging, name, Mode::RWXU)?;
+                if let Err(err) = mkdirat(staging, name, Mode::RWXU) {
+                    if err == Errno::EXIST {
+                        remove_entry(staging, name)?;
+                        mkdirat(staging, name, Mode::RWXU)?;
+                    } else {
+                        return Err(err.into());
+                    }
+                }
                 self.label(staging, name, path, Kind::Dir)?;
                 let temp = openat2(
                     staging,
@@ -1108,7 +1283,14 @@ impl Root {
                 group,
             } => {
                 let (uid, gid) = self.accounts.ids(owner, group)?;
-                symlinkat(target.as_str(), staging, name)?;
+                if let Err(err) = symlinkat(target.as_str(), staging, name) {
+                    if err == Errno::EXIST {
+                        remove_entry(staging, name)?;
+                        symlinkat(target.as_str(), staging, name)?;
+                    } else {
+                        return Err(err.into());
+                    }
+                }
                 self.label(staging, name, path, Kind::Symlink)?;
                 let info = statat(staging, name, AtFlags::SYMLINK_NOFOLLOW)?;
                 if (info.st_uid, info.st_gid) != (uid, gid) {
@@ -1500,6 +1682,19 @@ pub(crate) fn test_point(step: &str) {
 #[cfg(not(test))]
 pub(crate) fn test_point(_step: &str) {}
 
+fn child_entries(directory: &File, prefix: &str) -> Result<Vec<(String, String)>> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(Root::fd_path(directory))? {
+        let name = entry?.file_name();
+        let name = name
+            .to_str()
+            .with_context(|| format!("non-UTF-8 name {name:?} in {prefix:?}"))?;
+        children.push((format!("{prefix}{name}"), name.to_owned()));
+    }
+    children.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(children)
+}
+
 fn child_paths(directory: &File, prefix: &str) -> Result<Vec<String>> {
     let mut children = Vec::new();
     for entry in fs::read_dir(Root::fd_path(directory))? {
@@ -1525,12 +1720,17 @@ impl Root {
     }
 
     fn file_node(&self, file: &File) -> Result<Node> {
-        let metadata = file.metadata()?;
-        let (owner, group) = self.accounts.names(metadata.uid(), metadata.gid())?;
+        let info = fstat(file)?;
+        self.file_node_with_stat(file, &info)
+    }
+
+    #[allow(clippy::cast_sign_loss)]
+    fn file_node_with_stat(&self, file: &File, info: &Stat) -> Result<Node> {
+        let (owner, group) = self.accounts.names(info.st_uid, info.st_gid)?;
         Ok(Node::File {
             sha256: digest_reader(file)?,
-            size: metadata.len(),
-            mode: metadata.mode() & 0o7777,
+            size: info.st_size as u64,
+            mode: info.st_mode & 0o7777,
             owner,
             group,
             capabilities: FileCapabilities::read(file)?,
@@ -1545,13 +1745,13 @@ impl Root {
 /// private inode in the image's staging directory until it is renamed.
 fn copy_verified(source: &mut File, destination: &mut File) -> Result<()> {
     let size = source.metadata()?.len();
-    if size > 0 && ioctl_ficlone(&*destination, &*source).is_ok() {
+    if size >= 256 * 1024 && ioctl_ficlone(&*destination, &*source).is_ok() {
         return Ok(());
     }
     destination.set_len(0)?;
     destination.rewind()?;
     source.rewind()?;
-    let copied = std::io::copy(source, destination)?;
+    let copied = crate::io_util::copy_buffered(source, destination)?;
     ensure!(copied == size, "staged payload changed while copying");
     Ok(())
 }

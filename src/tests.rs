@@ -4418,13 +4418,13 @@ fn rejects_the_old_image_state_layout_and_format() -> Result<()> {
     let error = verify(&f.root).unwrap_err();
     assert!(format!("{error:#}").contains("unsupported image format"));
     db.execute("UPDATE image SET data=json_set(data, '$.format', 1)", [])?;
-    db.pragma_update(None, "user_version", 2)?;
+    db.pragma_update(None, "user_version", 3)?;
     let error = verify(&f.root).unwrap_err();
     assert!(
-        format!("{error:#}").contains("image database schema version 2 is not supported"),
+        format!("{error:#}").contains("image database schema version 3 is not supported"),
         "{error:#}"
     );
-    db.pragma_update(None, "user_version", 1)?;
+    db.pragma_update(None, "user_version", 2)?;
     db.pragma_update(None, "application_id", 0)?;
     drop(db);
     let Err(error) = crate::list_publishers(&f.root) else {

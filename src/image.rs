@@ -48,7 +48,7 @@ pub(crate) const IMAGE_FORMAT: u32 = 1;
 const IMAGE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CPSI");
 /// The version of the image database's tables, in SQLite's `user_version`.
 /// A CPS that changes the tables raises it and migrates older databases.
-const IMAGE_SCHEMA_VERSION: i32 = 1;
+const IMAGE_SCHEMA_VERSION: i32 = 2;
 /// The image state: the package database, transaction staging, prepared
 /// kernels and vendor configuration proposals. It is a directory of the root
 /// filesystem, so each Btrfs boot environment snapshot carries the state that
@@ -986,13 +986,17 @@ fn initialize(
     tx.execute_batch(
         "CREATE TABLE image (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
          CREATE TABLE publishers (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-         CREATE TABLE installed (name TEXT PRIMARY KEY, data TEXT NOT NULL);
-         CREATE TABLE paths (path TEXT PRIMARY KEY, data TEXT NOT NULL);
+         CREATE TABLE installed (name TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
+             explicit INTEGER NOT NULL, document BLOB NOT NULL) WITHOUT ROWID;
+         CREATE TABLE paths (path TEXT PRIMARY KEY, kind INTEGER NOT NULL, sha256 TEXT,
+             size INTEGER, mode INTEGER, owner TEXT, group_name TEXT, target TEXT,
+             capabilities TEXT, owners TEXT NOT NULL, preserve INTEGER NOT NULL,
+             implicit INTEGER NOT NULL, original_name TEXT) WITHOUT ROWID;
          CREATE TABLE files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, capabilities TEXT,
              ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
              ctime_ns INTEGER NOT NULL, mode INTEGER NOT NULL, uid INTEGER NOT NULL,
              gid INTEGER NOT NULL, elf TEXT) WITHOUT ROWID;
-         CREATE TABLE pending (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL, progress TEXT NOT NULL);
+         CREATE TABLE pending (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL, progress TEXT NOT NULL);
          CREATE TABLE history (plan TEXT PRIMARY KEY, revision INTEGER NOT NULL);
          CREATE TABLE transaction_details (plan TEXT PRIMARY KEY, data TEXT NOT NULL, sha256 TEXT NOT NULL);
          CREATE TABLE catalog_archives (publisher TEXT PRIMARY KEY, catalog BLOB NOT NULL);
@@ -1034,21 +1038,204 @@ fn initialize(
     Ok(id)
 }
 
+const ZSTD_MAGIC: &[u8; 4] = b"\x28\xb5\x2f\xfd";
+const PENDING_COMPRESS_THRESHOLD: usize = 64 * 1024;
+const PENDING_DECOMPRESS_LIMIT: u64 = 512 * 1024 * 1024;
+const PATH_COLUMNS: &str = "path, kind, sha256, size, mode, owner, group_name, target, capabilities, owners, preserve, implicit, original_name";
+
+const PATH_KIND_FILE: i64 = 0;
+const PATH_KIND_DIR: i64 = 1;
+const PATH_KIND_SYMLINK: i64 = 2;
+const PATH_KIND_HARDLINK: i64 = 3;
+const PATH_KIND_SPECIAL: i64 = 4;
+
+fn encode_manifest_doc(doc: &str) -> Result<Vec<u8>> {
+    let raw = doc.as_bytes();
+    if raw.len() >= 256 {
+        let compressed = crate::io_util::compress_bytes(raw, 3)?;
+        if compressed.len() < raw.len() {
+            return Ok(compressed);
+        }
+    }
+    Ok(raw.to_vec())
+}
+
+fn decode_manifest_doc(bytes: &[u8]) -> Result<String> {
+    if bytes.starts_with(ZSTD_MAGIC) {
+        let decoded = crate::io_util::decompress_bytes(bytes, crate::repo::MANIFEST_LIMIT)?;
+        Ok(String::from_utf8(decoded)?)
+    } else {
+        Ok(std::str::from_utf8(bytes)?.to_owned())
+    }
+}
+
+fn decode_installed_row(sha256: String, explicit: bool, doc: &[u8]) -> Result<Installed> {
+    let document = decode_manifest_doc(doc)?;
+    let published = Published::from_stored(sha256, document)?;
+    Ok(Installed {
+        published,
+        explicit,
+    })
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn upsert_path(stmt: &mut rusqlite::Statement<'_>, path: &str, managed: &Managed) -> Result<()> {
+    struct PathRow<'a> {
+        kind: i64,
+        sha256: Option<&'a str>,
+        size: Option<i64>,
+        mode: Option<u32>,
+        owner: Option<&'a str>,
+        group_name: Option<&'a str>,
+        target: Option<&'a str>,
+        capabilities: Option<String>,
+    }
+
+    let row = match &managed.node {
+        Node::File {
+            sha256,
+            size,
+            mode,
+            owner,
+            group,
+            capabilities,
+        } => PathRow {
+            kind: PATH_KIND_FILE,
+            sha256: Some(sha256.as_str()),
+            size: Some(*size as i64),
+            mode: Some(*mode),
+            owner: Some(owner.as_str()),
+            group_name: Some(group.as_str()),
+            target: None,
+            capabilities: capabilities.map(|caps| caps.to_string()),
+        },
+        Node::Dir { mode, owner, group } => PathRow {
+            kind: PATH_KIND_DIR,
+            sha256: None,
+            size: None,
+            mode: Some(*mode),
+            owner: Some(owner.as_str()),
+            group_name: Some(group.as_str()),
+            target: None,
+            capabilities: None,
+        },
+        Node::Symlink {
+            target,
+            owner,
+            group,
+        } => PathRow {
+            kind: PATH_KIND_SYMLINK,
+            sha256: None,
+            size: None,
+            mode: None,
+            owner: Some(owner.as_str()),
+            group_name: Some(group.as_str()),
+            target: Some(target.as_str()),
+            capabilities: None,
+        },
+        Node::Hardlink { target } => PathRow {
+            kind: PATH_KIND_HARDLINK,
+            sha256: None,
+            size: None,
+            mode: None,
+            owner: None,
+            group_name: None,
+            target: Some(target.as_str()),
+            capabilities: None,
+        },
+        Node::Special => PathRow {
+            kind: PATH_KIND_SPECIAL,
+            sha256: None,
+            size: None,
+            mode: None,
+            owner: None,
+            group_name: None,
+            target: None,
+            capabilities: None,
+        },
+    };
+    let mut owners = String::new();
+    for (idx, owner_name) in managed.owners.iter().enumerate() {
+        if idx > 0 {
+            owners.push('\n');
+        }
+        owners.push_str(owner_name);
+    }
+    stmt.execute(params![
+        path,
+        row.kind,
+        row.sha256,
+        row.size,
+        row.mode,
+        row.owner,
+        row.group_name,
+        row.target,
+        row.capabilities,
+        owners,
+        i64::from(managed.preserve),
+        i64::from(managed.implicit),
+        managed.original_name.as_deref(),
+    ])?;
+    Ok(())
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn decode_path_row(row: &rusqlite::Row<'_>) -> Result<(String, Managed)> {
+    let path: String = row.get(0)?;
+    let kind: i64 = row.get(1)?;
+    let node = match kind {
+        PATH_KIND_FILE => {
+            let caps: Option<String> = row.get(8)?;
+            Node::File {
+                sha256: row.get(2)?,
+                size: row.get::<_, i64>(3)? as u64,
+                mode: row.get(4)?,
+                owner: row.get(5)?,
+                group: row.get(6)?,
+                capabilities: caps.as_deref().map(FileCapabilities::parse).transpose()?,
+            }
+        }
+        PATH_KIND_DIR => Node::Dir {
+            mode: row.get(4)?,
+            owner: row.get(5)?,
+            group: row.get(6)?,
+        },
+        PATH_KIND_SYMLINK => Node::Symlink {
+            target: row.get(7)?,
+            owner: row.get(5)?,
+            group: row.get(6)?,
+        },
+        PATH_KIND_HARDLINK => Node::Hardlink {
+            target: row.get(7)?,
+        },
+        PATH_KIND_SPECIAL => Node::Special,
+        other => anyhow::bail!("unsupported path kind {other} for {path}"),
+    };
+    let owners_text: String = row.get(9)?;
+    let owners = if owners_text.is_empty() {
+        BTreeSet::new()
+    } else {
+        owners_text.split('\n').map(str::to_owned).collect()
+    };
+    let preserve: i64 = row.get(10)?;
+    let implicit: i64 = row.get(11)?;
+    let original_name: Option<String> = row.get(12)?;
+    Ok((
+        path,
+        Managed {
+            node,
+            owners,
+            preserve: preserve != 0,
+            implicit: implicit != 0,
+            original_name,
+        },
+    ))
+}
+
 fn decode<T: DeserializeOwned>(db: &Connection, sql: &str) -> Result<T> {
     Ok(serde_json::from_str(
         &db.query_row(sql, [], |row| row.get::<_, String>(0))?,
     )?)
-}
-
-fn decode_rows<T: DeserializeOwned>(db: &Connection, sql: &str) -> Result<BTreeMap<String, T>> {
-    let mut statement = db.prepare(sql)?;
-    let mut rows = statement.query([])?;
-    let mut records = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        let value: String = row.get(1)?;
-        records.insert(row.get(0)?, serde_json::from_str(&value)?);
-    }
-    Ok(records)
 }
 
 impl Image {
@@ -1250,30 +1437,62 @@ impl Image {
     }
 
     pub(crate) fn installed(&self) -> Result<BTreeMap<String, Installed>> {
-        decode_rows(&self.db, "SELECT name, data FROM installed")
+        let mut statement = self
+            .db
+            .prepare("SELECT name, sha256, explicit, document FROM installed")?;
+        let mut rows = statement.query([])?;
+        let mut raw = Vec::new();
+        while let Some(row) = rows.next()? {
+            raw.push((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, Vec<u8>>(3)?,
+            ));
+        }
+        let decoded = crate::parallel::map(&raw, |(name, sha256, explicit, doc)| {
+            Ok((
+                name.clone(),
+                decode_installed_row(sha256.clone(), *explicit, doc)?,
+            ))
+        })?;
+        Ok(decoded.into_iter().collect())
     }
 
     pub(crate) fn installed_package(&self, name: &str) -> Result<Option<Installed>> {
-        let bytes: Option<String> = self
+        let row: Option<(String, i64, Vec<u8>)> = self
             .db
-            .query_row("SELECT data FROM installed WHERE name=?1", [name], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT sha256, explicit, document FROM installed WHERE name=?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .optional()?;
-        bytes
-            .map(|bytes| Ok(serde_json::from_str(&bytes)?))
+        row.map(|(sha256, explicit, doc)| decode_installed_row(sha256, explicit != 0, &doc))
             .transpose()
     }
 
     pub(crate) fn managed_path(&self, path: &str) -> Result<Option<Managed>> {
-        let bytes: Option<String> = self
+        let mut stmt = self
             .db
-            .prepare_cached("SELECT data FROM paths WHERE path=?1")?
-            .query_row([path], |row| row.get(0))
-            .optional()?;
-        bytes
-            .map(|bytes| Ok(serde_json::from_str(&bytes)?))
+            .prepare_cached(&format!("SELECT {PATH_COLUMNS} FROM paths WHERE path=?1"))?;
+        let mut rows = stmt.query([path])?;
+        rows.next()?
+            .map(|row| Ok(decode_path_row(row)?.1))
             .transpose()
+    }
+
+    fn load_paths(&self) -> Result<BTreeMap<String, Managed>> {
+        let mut statement = self
+            .db
+            .prepare(&format!("SELECT {PATH_COLUMNS} FROM paths"))?;
+        let mut rows = statement.query([])?;
+        let mut paths = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let (path, managed) = decode_path_row(row)?;
+            paths.insert(path, managed);
+        }
+        Ok(paths)
     }
 
     pub(crate) fn settings(&self) -> Result<Settings> {
@@ -1351,7 +1570,7 @@ impl Image {
             );
             validate_digest(&checkpoint.catalog).context("invalid catalog checkpoint digest")?;
         }
-        let paths = decode_rows(&self.db, "SELECT path, data FROM paths")?;
+        let paths = self.load_paths()?;
         let mut dormant_identities = BTreeSet::new();
         for (path, config) in &settings.dormant_configs {
             crate::model::validate_path(path)?;
@@ -1482,13 +1701,29 @@ impl Image {
         let record = self
             .db
             .query_row("SELECT data, progress FROM pending WHERE id=1", [], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                let data = match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => bytes.to_vec(),
+                    _ => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            0,
+                            "data".into(),
+                            rusqlite::types::Type::Blob,
+                        ));
+                    }
+                };
+                Ok((data, row.get::<_, String>(1)?))
             })
             .optional()?;
         record
             .map(|(journal, progress)| {
+                let journal = if journal.starts_with(ZSTD_MAGIC) {
+                    crate::io_util::decompress_bytes(&journal, PENDING_DECOMPRESS_LIMIT)?
+                } else {
+                    journal
+                };
                 Ok((
-                    serde_json::from_str(&journal)?,
+                    serde_json::from_slice(&journal)?,
                     serde_json::from_str(&progress)?,
                 ))
             })
@@ -1562,9 +1797,11 @@ impl Image {
         )?;
         tx.execute("DELETE FROM paths", [])?;
         {
-            let mut insert = tx.prepare("INSERT INTO paths VALUES (?1, ?2)")?;
+            let mut insert = tx.prepare(&format!(
+                "INSERT INTO paths ({PATH_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            ))?;
             for (path, managed) in paths {
-                insert.execute(params![path, serde_json::to_string(managed)?])?;
+                upsert_path(&mut insert, path, managed)?;
             }
         }
         tx.execute("DELETE FROM files", [])?;
@@ -1587,6 +1824,15 @@ impl Image {
 
     pub(crate) fn verify_catalog_archives(&self, state: &State) -> Result<()> {
         catalogs::verify(&self.db, state)
+    }
+
+    pub(crate) fn verify_catalog_archives_for(
+        &self,
+        settings: &Settings,
+        publishers: &Publishers,
+        installed: &BTreeMap<String, Installed>,
+    ) -> Result<()> {
+        catalogs::verify_parts(&self.db, settings, publishers, installed)
     }
 
     /// Start a pending transaction: its journal, which never changes, and
@@ -1612,13 +1858,20 @@ impl Image {
         }
         catalogs::verify(&tx, next)?;
         builds::save(&tx, &next.publishers, receipts)?;
-        tx.execute(
-            "INSERT INTO pending VALUES (1, ?1, ?2)",
-            [
-                serde_json::to_string(journal)?,
-                serde_json::to_string(progress)?,
-            ],
-        )?;
+        let journal_json = serde_json::to_string(journal)?;
+        let progress_json = serde_json::to_string(progress)?;
+        if journal_json.len() > PENDING_COMPRESS_THRESHOLD {
+            let compressed = crate::io_util::compress_bytes(journal_json.as_bytes(), 1)?;
+            tx.execute(
+                "INSERT INTO pending VALUES (1, ?1, ?2)",
+                params![compressed, progress_json],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO pending VALUES (1, ?1, ?2)",
+                params![journal_json, progress_json],
+            )?;
+        }
         Ok(tx.commit()?)
     }
 
@@ -1699,29 +1952,45 @@ impl Image {
             [serde_json::to_string(&next.publishers)?],
         )?;
         {
-            let mut upsert = tx.prepare("INSERT OR REPLACE INTO installed VALUES (?1, ?2)")?;
+            let mut upsert = tx.prepare(
+                "INSERT OR REPLACE INTO installed (name, sha256, explicit, document) VALUES (?1, ?2, ?3, ?4)",
+            )?;
             let mut delete = tx.prepare("DELETE FROM installed WHERE name=?1")?;
+            let to_encode: Vec<(&str, &Installed)> = delta
+                .installed
+                .iter()
+                .filter_map(|(name, pkg)| Some((name.as_str(), pkg.as_ref()?)))
+                .collect();
+            let encoded = crate::parallel::map(&to_encode, |(name, package)| {
+                let doc = encode_manifest_doc(package.published.document())?;
+                Ok((
+                    *name,
+                    package.published.sha256.as_str(),
+                    i64::from(package.explicit),
+                    doc,
+                ))
+            })?;
+            for (name, sha256, explicit, doc) in encoded {
+                upsert.execute(params![name, sha256, explicit, doc])?;
+            }
             for (name, package) in &delta.installed {
-                match package {
-                    Some(package) => {
-                        upsert.execute(params![name, serde_json::to_string(package)?])?;
-                    }
-                    None => ensure!(
+                if package.is_none() {
+                    ensure!(
                         delete.execute([name])? == 1,
                         "committed package {name} disappeared"
-                    ),
+                    );
                 }
             }
         }
         builds::prune(&tx, next)?;
         {
-            let mut upsert = tx.prepare("INSERT OR REPLACE INTO paths VALUES (?1, ?2)")?;
+            let mut upsert = tx.prepare(&format!(
+                "INSERT OR REPLACE INTO paths ({PATH_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            ))?;
             let mut delete = tx.prepare("DELETE FROM paths WHERE path=?1")?;
             for (path, managed) in &delta.paths {
                 match managed {
-                    Some(managed) => {
-                        upsert.execute(params![path, serde_json::to_string(managed)?])?;
-                    }
+                    Some(managed) => upsert_path(&mut upsert, path, managed)?,
                     None => ensure!(
                         delete.execute([path])? == 1,
                         "committed path {path} disappeared"

@@ -15,7 +15,7 @@ use crate::{
     boot::usr_index,
     image::{
         Image, Managed, Publisher, Settings, State, StateDelta, accounts,
-        root::{self, DirSyncs, Fingerprint, ReplacementSource, Root},
+        root::{self, DirCache, DirSyncs, Fingerprint, ReplacementSource, Root},
     },
     model::{Node, Recorded, copy_payload, digest_reader, validate_digest},
     parallel,
@@ -23,7 +23,7 @@ use crate::{
     repo::{
         BuildReceipt, Published,
         release::{ArchiveCache, DeltaBase, fetch_payloads},
-        stage_blob,
+        stage_blob, stage_blob_from,
     },
     systemd::{self, Action as SystemdAction},
     triggers,
@@ -1860,6 +1860,7 @@ fn write_files(
         interrupted: staged.is_none(),
         payloads,
         syncs: DirSyncs::default(),
+        dir_cache: DirCache::default(),
         built: BTreeMap::new(),
         published: BTreeSet::new(),
         copied_from: BTreeSet::new(),
@@ -1960,6 +1961,7 @@ struct Writer<'a, F> {
     interrupted: bool,
     payloads: BTreeMap<&'a str, Fingerprint>,
     syncs: DirSyncs,
+    dir_cache: DirCache,
     /// Staging entries that hold the finished, durable objects of the
     /// current batch, by the path each one is for.
     built: BTreeMap<&'a str, String>,
@@ -1975,7 +1977,7 @@ struct Writer<'a, F> {
 
 impl<'a, F: FnMut(&Write)> Writer<'a, F> {
     /// Build the new files and directories of a batch of writes in staging
-    /// and make them durable with one sync, instead of one for each.
+    /// in parallel and make them durable with one sync, instead of one for each.
     fn build(&mut self, batch: impl Iterator<Item = &'a Write>) -> Result<()> {
         self.built.clear();
         let batch: Vec<_> = batch
@@ -1989,22 +1991,43 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
         if batch.len() <= FEW {
             return Ok(());
         }
-        for (write, node) in batch {
+        let work: Vec<(usize, &Write, &Node)> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (write, node))| (idx, write, node))
+            .collect();
+        let root = self.root;
+        let stage = self.stage;
+        let interrupted = self.interrupted;
+        let payloads = &self.payloads;
+        let built = parallel::map_on(4, &work, |&(idx, write, node)| {
             // Skip what is done already. A path that cannot be read may lie
             // below a directory that an earlier write of the batch repairs.
-            if self.interrupted
-                && self
-                    .root
+            if interrupted
+                && root
                     .inspect(&write.path)
                     .map_or(true, |observed| observed == write.after)
             {
-                continue;
+                return Ok(None);
             }
-            let payload = self.source(write, None)?;
-            let name = format!("{BUILT}{}", self.built.len());
-            self.root
-                .build_object(self.stage.as_file(), &name, &write.path, node, payload)?;
-            self.built.insert(&write.path, name);
+            let payload = match node {
+                Node::File { sha256, .. } => Some(match write.local_config_source() {
+                    Some((path, before)) => ReplacementSource::LocalConfig { path, before },
+                    None => {
+                        let fingerprint = payloads
+                            .get(sha256.as_str())
+                            .with_context(|| format!("missing staged blob {sha256}"))?;
+                        ReplacementSource::Staged(stage.file_matching(sha256, fingerprint)?)
+                    }
+                }),
+                _ => None,
+            };
+            let name = format!("{BUILT}{idx}");
+            root.build_object(stage.as_file(), &name, &write.path, node, payload)?;
+            Ok(Some((write.path.as_str(), name)))
+        })?;
+        for entry in built.into_iter().flatten() {
+            self.built.insert(entry.0, entry.1);
         }
         self.sync_all()
     }
@@ -2115,9 +2138,9 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             self.syncs.mark_staging();
             return Ok(());
         }
-        // Taken before the inspection, so a write between the two shows.
-        let identity = root.identity(&write.path)?;
-        let observed = root.inspect(&write.path)?;
+        // Taken in one parent lookup + stat, so a write before replacement shows.
+        let (identity, observed) =
+            root.inspect_with_identity_in(&write.path, &mut self.dir_cache)?;
         // Only restore immutable paths still owned by the pending composition.
         // Removals and edits to preserved or locally moved config remain strict.
         let before = if self.repair
@@ -2173,6 +2196,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             write.path
         );
         if write.removes_directory() {
+            self.dir_cache.clear();
             if root.remove_empty_dir(&write.path, &mut self.syncs)? {
                 (self.after_write)(write);
             }
@@ -2187,13 +2211,14 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                     (Node::Hardlink { .. }, None) => anyhow::bail!("missing hard link target"),
                     _ => self.source(write, None)?,
                 };
-                root.replace(
+                root.replace_in(
                     &write.path,
                     node,
                     payload,
                     self.stage.as_file(),
                     identity,
                     &mut self.syncs,
+                    &mut self.dir_cache,
                 )?;
                 self.published.insert(&write.path);
             }
@@ -2232,6 +2257,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
     ///   RENAME_EXCHANGE moved the old object aside: whichever object the
     ///   write wants is renamed into place.
     fn transition(&mut self, write: &'a Write, children: Vec<&'a Write>) -> Result<()> {
+        self.dir_cache.clear();
         let (root, stage) = (self.root, self.stage);
         let path = write.path.as_str();
         let into_directory = write.transition() == Some(true);
@@ -2442,10 +2468,17 @@ fn prepare(root: &Root, stage: &Root, plan: &Plan, state: &State) -> Result<Stag
         staged.extend([persist(file, sha256)?]);
     }
     for (publisher, blobs) in sources {
-        let blobs: Vec<_> = blobs.into_iter().collect();
-        staged.extend(parallel::map(&blobs, |(hash, payload)| {
+        let repo_dir = crate::io_util::RepoDir::open(&publisher.repo)?;
+        let mut blobs: Vec<_> = blobs.into_iter().collect();
+        blobs.sort_by_key(|(_, payload)| {
+            std::cmp::Reverse(match payload.node {
+                Node::File { size, .. } => *size,
+                _ => 0,
+            })
+        });
+        staged.extend(parallel::map_on(6, &blobs, |(hash, payload)| {
             let mut file = NamedTempFile::new_in(&dir)?;
-            stage_blob(&publisher.repo, payload.node, file.as_file_mut())?;
+            stage_blob_from(&repo_dir, payload.node, file.as_file_mut())?;
             persist(file, hash)
         })?);
     }

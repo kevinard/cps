@@ -716,9 +716,8 @@ fn verify_installed(
     installed: &BTreeMap<String, Installed>,
     publishers: &Publishers,
 ) -> Result<()> {
-    for (name, package) in installed {
-        package.verify(name, publishers)?;
-    }
+    let entries: Vec<_> = installed.iter().collect();
+    crate::parallel::map(&entries, |(name, package)| package.verify(name, publishers))?;
     Ok(())
 }
 
@@ -741,7 +740,8 @@ pub(crate) fn list_packages(root: &Path, scope: Scope) -> Result<Vec<PackageRow>
             .values()
             .any(|pkg| pkg.published.manifest.summary.is_some())
         {
-            verify_installed_metadata(&image)?;
+            let settings = image.settings()?;
+            image.verify_catalog_archives_for(&settings, &publishers, &installed)?;
         }
         return Ok(installed
             .into_iter()
@@ -799,11 +799,6 @@ pub(crate) fn list_packages(root: &Path, scope: Scope) -> Result<Vec<PackageRow>
             }
         })
         .collect())
-}
-
-fn verify_installed_metadata(image: &Image) -> Result<()> {
-    let state = image.state()?;
-    image.verify_catalog_archives(&state)
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -1160,7 +1155,7 @@ fn select_manifest(
             .as_ref()
             .is_some_and(|package| matches_installed(package, &selector)),
     };
-    let package = if from_catalog {
+    if from_catalog {
         let settings = image.settings()?;
         let pins = image.release_pins(&publishers, &settings)?;
         let source = selector.publisher.or_else(|| {
@@ -1214,13 +1209,14 @@ fn select_manifest(
         }
         anyhow::bail!("package is absent from the signed catalog: {spec}")
     } else {
-        installed
+        let pkg = installed
             .filter(|package| matches_installed(package, &selector))
-            .with_context(|| format!("package is not installed: {spec}"))?
-            .published
-    };
-    if package.manifest.summary.is_some() || !package.manifest.optional_dependencies.is_empty() {
-        verify_installed_metadata(&image)?;
+            .with_context(|| format!("package is not installed: {spec}"))?;
+        if pkg.published.manifest.summary.is_some()
+            || !pkg.published.manifest.optional_dependencies.is_empty()
+        {
+            image.require_catalog_admission(selector.name, &pkg)?;
+        }
+        Ok((pkg.published.manifest, installed_version))
     }
-    Ok((package.manifest, installed_version))
 }
