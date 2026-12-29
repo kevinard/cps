@@ -21,13 +21,13 @@ use rustix::fs::{Mode, OFlags, open};
 use tempfile::NamedTempFile;
 
 use super::{
-    CATALOG_ROOT_LIMIT, Catalog, KeySpecs, MANIFEST_LIMIT, PublicKey, TMPFILES_LIMIT,
+    Batch, CATALOG_ROOT_LIMIT, Catalog, KeySpecs, MANIFEST_LIMIT, PublicKey, TMPFILES_LIMIT,
     keys::{
         Signers,
         trust::{self, Freshness},
     },
     lock_repo, path_present, prepare_objects, read_current, read_limited, read_object,
-    read_package, read_root, store, sync_objects, write_atomic,
+    read_package, read_root, store, write_atomic,
 };
 use crate::{
     attestation::{ATTESTATION_LIMIT, MAX_BUILDERS, VerifiedBuild, verify_bundle},
@@ -535,6 +535,8 @@ pub(super) struct Publication {
     /// The repository's whole trust history: the publisher's own pin for
     /// its catalogs.
     anchor: Vec<u8>,
+    /// What this publication writes to the repository.
+    batch: Batch,
 }
 
 impl Publication {
@@ -547,6 +549,7 @@ impl Publication {
             anchor: trust.pin()?,
             signers,
             trust,
+            batch: Batch::new(repo)?,
         })
     }
 
@@ -733,31 +736,25 @@ fn stage_manifest(
         .map(SystemdAction::path)
         .collect();
     let paths: Vec<_> = manifest.payload_paths().into_iter().collect();
-    let mut artifacts = BTreeMap::new();
-    for paths in paths.chunks(OPEN_PAYLOADS) {
-        let inputs = paths
-            .iter()
-            .map(|&path| {
-                let input = proto
-                    .file(path)
-                    .with_context(|| format!("reading build output {path}"))?;
-                Ok((path, input))
+    let outputs = proto.as_file();
+    let artifacts = parallel::map(&paths, |&path| {
+        let expected = evidence
+            .map(|build| {
+                build
+                    .artifacts
+                    .get(path)
+                    .context("missing verified build output")
             })
-            .collect::<Result<Vec<_>>>()?;
-        artifacts.extend(parallel::map(&inputs, |(path, input)| {
-            let expected = evidence
-                .map(|build| {
-                    build
-                        .artifacts
-                        .get(*path)
-                        .context("missing verified build output")
-                })
-                .transpose()?;
-            let file = store_blob(repo, input, tmpfiles.contains(*path), expected)
-                .with_context(|| format!("publishing {path}"))?;
-            Ok(((*path).to_owned(), file))
-        })?);
-    }
+            .transpose()?;
+        let input = Root::from_file(outputs.try_clone()?)?
+            .file(path)
+            .with_context(|| format!("reading build output {path}"))?;
+        let file = store_blob(repo, &input, tmpfiles.contains(path), expected)
+            .with_context(|| format!("publishing {path}"))?;
+        Ok((path.to_owned(), file))
+    })?
+    .into_iter()
+    .collect();
     // Generated ELF declarations come from the stored blobs, the bytes that
     // the catalog publishes.
     let blobs = Root::open(repo)?;
@@ -982,7 +979,7 @@ fn write_catalog_document(
     catalog.validate_profile_build_trust()?;
     prepare_objects(repo)?;
     let root = catalog.commit(repo)?;
-    sync_objects(repo)?;
+    key.batch.sync()?;
     let payload = serde_json::to_vec(&root)?;
     if let ReleaseMode::RequireCandidate(expected) = mode {
         validate_digest(expected)?;
@@ -1146,9 +1143,6 @@ fn read_publish_policy(
         profiles: policy.profiles,
     }))
 }
-
-/// How many build outputs to open at once.
-const OPEN_PAYLOADS: usize = 256;
 
 /// Blobs this process has already checked under a repository, so a batch
 /// that reuses a payload many times reads the stored copy once.

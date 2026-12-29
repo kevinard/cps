@@ -2148,7 +2148,8 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
         for target in file_names(&export)? {
             let path = checked
                 .get(&target)
-                .and_then(|target| target.served.clone());
+                .and_then(|target| target.served.as_ref())
+                .map(|(path, _)| path.clone());
             let bytes = fs::read(path.as_deref().unwrap_or(&output.join(&target)))?;
             assert_eq!(bytes, fs::read(export.join(&target))?);
             if let Some(checked) = checked.get(&target) {
@@ -2184,7 +2185,14 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
     assert!(objects.contains(&format!("blobs-{}", digest(b"short"))));
     assert_eq!(reuse("intact", &|_| {})?, objects);
     // A record vouches for the file it was made for, not for a later one.
-    mirror_release::Verified::record(&record, &targets, file_names(&targets)?)?;
+    let stamps = file_names(&targets)?
+        .into_iter()
+        .map(|name| {
+            let metadata = fs::metadata(targets.join(&name))?;
+            Ok((name, mirror_release::Stamp::of(&metadata)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    mirror_release::Verified::record(&record, &targets, stamps.clone())?;
     assert_eq!(export_again("recorded")?, objects);
     let payload = format!("blobs-{}", digest(b"short"));
     let path = targets.join(format!("{}.{payload}", digest(b"short")));
@@ -2192,6 +2200,9 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
     let mut others = objects.clone();
     others.remove(&payload);
     assert_eq!(export_again("changed")?, others);
+    // Nor does it take in a file that changed between the check and the record.
+    mirror_release::Verified::record(&record, &targets, stamps)?;
+    assert_eq!(export_again("changed-before-the-record")?, others);
     let damaged = reuse("damaged", &|bytes| {
         if let Some(byte) = bytes.last_mut() {
             *byte ^= 1;
@@ -2395,13 +2406,13 @@ fn a_sync_downloads_each_targets_role_once() -> Result<()> {
     let aside = work.join("aside");
     fs::rename(&role, &aside)?;
     assert_eq!(sync()?, catalog);
-    // A damaged saved role is downloaded again, never trusted.
+    // A damaged saved role is downloaded again, never trusted. It stays until
+    // a good one replaces it.
     let saved = cache.join(".tuf/roles/1.targets.json");
     fs::write(&saved, b"{}")?;
     sync().unwrap_err();
+    assert_eq!(fs::read(&saved)?, b"{}");
     fs::rename(&aside, &role)?;
-    fs::create_dir_all(saved.parent().unwrap())?;
-    fs::write(&saved, b"{}")?;
     assert_eq!(sync()?, catalog);
     assert_eq!(fs::read(&saved)?, fs::read(&role)?);
     Ok(())

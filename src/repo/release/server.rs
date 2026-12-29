@@ -20,9 +20,9 @@ use crate::{
     model::{validate_digest, validate_publisher},
     parallel,
     repo::{
-        CATALOG_ROOT_LIMIT, Catalog, FILE_INDEX_OBJECTS, MANIFEST_LIMIT, Root, SHARD_OBJECTS,
-        catalog_snapshot, lock_repo, path_present, read_catalog, read_current_catalog,
-        read_limited, read_package, read_trust_root, rebuild, source_archive, sync_objects,
+        Batch, CATALOG_ROOT_LIMIT, Catalog, FILE_INDEX_OBJECTS, MANIFEST_LIMIT, Root,
+        SHARD_OBJECTS, catalog_snapshot, lock_repo, path_present, read_catalog,
+        read_current_catalog, read_limited, read_package, read_trust_root, rebuild, source_archive,
     },
 };
 
@@ -43,7 +43,9 @@ mod sign;
 mod web_config;
 mod web_files;
 
-pub(crate) use web_files::Verified;
+use web_files::open_served;
+
+pub(crate) use web_files::{Stamp, Verified};
 
 pub(crate) use deploy::{Lifetimes, Publication, deploy_mirror, parse_lifetime, refresh_mirror};
 pub(crate) use provision::init_publisher;
@@ -223,8 +225,9 @@ struct ExportOptions<'a> {
 pub(crate) struct CheckedTarget {
     pub length: u64,
     pub sha256: String,
-    /// The served file that holds it, unless the export wrote it.
-    pub served: Option<PathBuf>,
+    /// The served file that holds it, and its stamp when it was checked,
+    /// unless the export wrote it.
+    pub served: Option<(PathBuf, Stamp)>,
 }
 
 /// Checked targets by name.
@@ -264,17 +267,19 @@ fn export_targets(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let stage = TempDir::new_in(parent)?;
+    let batch = Batch::new(stage.path())?;
     let mut objects = BTreeMap::new();
     for pin in &retained {
         let previous = read_catalog(repo, pin, publisher, key)?;
         previous
             .check_successor(&catalog)
             .with_context(|| format!("checking retained catalog {pin} against current {hash}"))?;
-        merge_objects(&mut objects, release_objects(repo, previous, pin, false)?)?;
+        let reached = release_objects(repo, previous, pin, false)?;
+        merge_objects(&mut objects, reached.into_values())?;
     }
     let include_sources = options.include_sources || catalog.source_archives_required;
     let reached = release_objects(repo, catalog, &hash, include_sources)?;
-    merge_objects(&mut objects, reached)?;
+    merge_objects(&mut objects, reached.into_values())?;
     let mut objects: Vec<_> = objects.into_values().collect();
     // One long object started last would leave the other threads idle.
     objects.sort_by_key(|object| Reverse(object.length));
@@ -329,7 +334,7 @@ fn export_targets(
         false,
     )?;
 
-    sync_objects(stage.path())?;
+    batch.sync()?;
     let directory = File::open(parent)?;
     renameat_with(
         &directory,
@@ -463,8 +468,7 @@ impl Served {
         let name = self.names.get(target)?;
         let sha256 = name.split_once('.')?.0;
         let path = self.targets.join(name);
-        let file = File::open(&path).ok()?;
-        let metadata = file.metadata().ok()?;
+        let (file, metadata) = open_served(&path).ok()??;
         if !self.verified.holds(name, &metadata) {
             let mut file = Hashing::new(file);
             check(&mut file, metadata.len()).ok()?;
@@ -477,19 +481,19 @@ impl Served {
         Some(CheckedTarget {
             length: metadata.len(),
             sha256: sha256.to_owned(),
-            served: Some(path),
+            served: Some((path, Stamp::of(&metadata))),
         })
     }
 }
 
-/// Every object the catalog `hash` reaches, with its archived sources if
-/// `include_sources`.
+/// Every object the catalog `hash` reaches, each one once, with its archived
+/// sources if `include_sources`.
 fn release_objects(
     repo: &Path,
     mut catalog: Catalog,
     hash: &str,
     include_sources: bool,
-) -> Result<Vec<Reachable>> {
+) -> Result<BTreeMap<String, Reachable>> {
     catalog.rename_targets()?;
     let mut objects = vec![Reachable::new("catalogs", hash, CATALOG_ROOT_LIMIT)];
     for (kind, hash, limit) in catalog.metadata_objects() {
@@ -518,7 +522,10 @@ fn release_objects(
     if include_sources {
         objects.extend(source_objects(repo, &catalog.build_inputs)?);
     }
-    Ok(objects)
+    // Packages of one build share its inputs, sources, and attestation.
+    let mut reached = BTreeMap::new();
+    merge_objects(&mut reached, objects)?;
+    Ok(reached)
 }
 
 /// The source files a catalog says it archives for its builds.
@@ -541,7 +548,10 @@ fn source_objects(
 }
 
 /// Add the objects of another catalog to those already reached.
-fn merge_objects(reached: &mut BTreeMap<String, Reachable>, more: Vec<Reachable>) -> Result<()> {
+fn merge_objects(
+    reached: &mut BTreeMap<String, Reachable>,
+    more: impl IntoIterator<Item = Reachable>,
+) -> Result<()> {
     for object in more {
         let name = object.name();
         match reached.entry(name) {
@@ -674,7 +684,9 @@ pub(crate) fn copy_catalog_objects(
     catalog: Catalog,
     hash: &str,
 ) -> Result<usize> {
-    let objects = release_objects(source, catalog, hash, true)?;
+    let objects: Vec<_> = release_objects(source, catalog, hash, true)?
+        .into_values()
+        .collect();
     for kind in objects
         .iter()
         .map(|object| object.kind)
@@ -689,10 +701,14 @@ pub(crate) fn copy_catalog_objects(
         if path_present(&destination)? {
             return Ok(());
         }
-        if std::fs::hard_link(source.join(&name), &destination).is_err() {
-            std::fs::copy(source.join(&name), &destination)
-                .with_context(|| format!("copying object {name}"))?;
+        match std::fs::hard_link(source.join(&name), &destination) {
+            Ok(()) => return Ok(()),
+            // Copying over a link would empty the source's own object.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {}
         }
+        std::fs::copy(source.join(&name), &destination)
+            .with_context(|| format!("copying object {name}"))?;
         Ok(())
     })?;
     Ok(objects.len())
@@ -724,7 +740,9 @@ pub(crate) fn verify_objects(
             .with_context(|| format!("checking the archived rebuild inputs of {id}"))?;
     }
     let rebuild_inputs = catalog.build_inputs.len();
-    let mut objects = release_objects(repo, catalog, &hash, true)?;
+    let mut objects: Vec<_> = release_objects(repo, catalog, &hash, true)?
+        .into_values()
+        .collect();
     objects.sort_by_key(|object| Reverse(object.length));
     parallel::map(&objects, |object| check_object(repo, object))?;
     Ok(ObjectCheck {
@@ -771,7 +789,7 @@ fn mark_catalog_objects(
             }
         }
     }
-    for object in release_objects(repo, catalog, hash, true)? {
+    for object in release_objects(repo, catalog, hash, true)?.into_values() {
         live.insert((object.kind, object.hash));
     }
     Ok(())
@@ -815,6 +833,7 @@ pub(crate) fn gc_repository(
     }
     mark_catalog_objects(repo, current_catalog, &current_hash, &mut live)?;
 
+    let batch = Batch::new(repo)?;
     let mut removed_by_kind = BTreeMap::new();
     let mut objects = 0usize;
     let mut bytes = 0u64;
@@ -851,7 +870,7 @@ pub(crate) fn gc_repository(
         }
     }
     if !dry_run && objects > 0 {
-        sync_objects(repo)?;
+        batch.sync()?;
     }
     Ok(GcReport {
         catalog: current_hash,

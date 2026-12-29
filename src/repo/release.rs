@@ -43,7 +43,7 @@ pub(crate) use server::{
     verify_objects,
 };
 #[cfg(test)]
-pub(crate) use server::{Served, Verified, export, export_for_web_root};
+pub(crate) use server::{Served, Stamp, Verified, export, export_for_web_root};
 
 /// Files a client or replica downloads at once. Most are a few kilobytes, so
 /// the round trip dominates: fetching 34,000 payloads at 30 ms took 152 s with

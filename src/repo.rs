@@ -2021,11 +2021,22 @@ fn store(repo: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
-/// Make every object written so far durable, with one filesystem sync
-/// instead of an fsync per object.
-fn sync_objects(repo: &Path) -> Result<()> {
-    rustix::fs::syncfs(File::open(repo)?)
-        .with_context(|| format!("syncing repository {}", repo.display()))
+/// The filesystem that holds a directory, to make every object of a batch
+/// durable with one sync instead of an fsync per object.
+///
+/// Open it before writing the batch. The kernel reports a failed write once to
+/// each descriptor, and one opened later misses a failure that another program
+/// has already been told about.
+struct Batch(File);
+
+impl Batch {
+    fn new(directory: &Path) -> Result<Self> {
+        Ok(Self(File::open(directory)?))
+    }
+
+    fn sync(&self) -> Result<()> {
+        rustix::fs::syncfs(&self.0).context("flushing written objects to disk")
+    }
 }
 
 fn lock_repo(repo: &Path) -> Result<File> {

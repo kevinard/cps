@@ -86,7 +86,9 @@ impl Mirror {
         let mut file = file.take(left);
         while left > 0 {
             let mut chunk = Vec::with_capacity(CHUNK.min(left as usize));
-            file.read_buf(&mut chunk).await?;
+            if file.read_buf(&mut chunk).await? == 0 {
+                return Err("file truncated while serving it".into());
+            }
             left -= chunk.len() as u64;
             self.transmit(chunk.len()).await;
             let mut chunk = Bytes::from(chunk);

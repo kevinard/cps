@@ -31,14 +31,14 @@ use super::{
     ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS, copy_buffered,
     mirror_base, read_tuf_root,
     web_files::{
-        Verified, create_public, create_public_dir, fd_url, link_or_copy, read_optional,
-        write_public,
+        Stamp, Verified, create_public, create_public_dir, fd_url, link_or_copy, open_served,
+        read_optional, write_public,
     },
 };
 use crate::{
     model::{digest_reader, validate_publisher},
     parallel,
-    repo::{keys::trust::TRUST_ROOT_LIMIT, lock_file, read_limited, sync_objects},
+    repo::{Batch, keys::trust::TRUST_ROOT_LIMIT, lock_file, read_limited},
     transport::{self, TransferBudget, TransferLimits, https_client},
 };
 
@@ -102,7 +102,8 @@ impl Source {
                 parallel::map(wanted, |(file, expected)| {
                     let name = format!("targets/{file}");
                     let mut output = Hashing::new(create_public(&tree.join(&name))?);
-                    let mut source = File::open(path.join(&name))?.take(expected.0 + 1);
+                    let mut source =
+                        File::open(path.join(&name))?.take(expected.0.saturating_add(1));
                     copy_buffered(&mut source, &mut output)?;
                     check_copy(&name, output, expected)
                 })?;
@@ -260,22 +261,22 @@ fn served_release(web: &Path) -> Option<Release> {
         .ok()
 }
 
-/// Whether a served target can be reused: it is the file verified before,
-/// unchanged since, or its length and digest match.
-fn intact(path: &Path, name: &str, length: u64, sha256: &str, verified: &Verified) -> Result<bool> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+/// The stamp of a served target that can be reused: it is the file verified
+/// before, unchanged since, or its length and digest match.
+fn intact(
+    path: &Path,
+    name: &str,
+    length: u64,
+    sha256: &str,
+    verified: &Verified,
+) -> Result<Option<Stamp>> {
+    let Some((file, metadata)) = open_served(path)? else {
+        return Ok(None);
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != length {
-        return Ok(false);
-    }
-    if verified.holds(name, &metadata) {
-        return Ok(true);
-    }
-    Ok(digest_reader(std::io::Read::take(file, length))? == sha256)
+    let intact = metadata.len() == length
+        && (verified.holds(name, &metadata)
+            || digest_reader(std::io::Read::take(file, length))? == sha256);
+    Ok(intact.then(|| Stamp::of(&metadata)))
 }
 
 /// Update a replica of `source` at `output`. Returns a summary line.
@@ -350,13 +351,14 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
     let stage = tempfile::Builder::new()
         .prefix(".cps-replica.")
         .tempdir_in(&parent)?;
+    let batch = Batch::new(stage.path())?;
     let tree = stage.path().join("tree");
     for directory in ["", "metadata", "targets"] {
         create_public_dir(&tree.join(directory))?;
     }
     let served = served_release(&web);
     let verified = Verified::read(&record);
-    let (summary, targets) = runtime.block_on(async {
+    let (summary, checked) = runtime.block_on(async {
         let release = walk(&timestamp, |name, limit| {
             let source = &source;
             async move { source.read(&name, limit).await }
@@ -393,20 +395,30 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             source.describe(),
             web.display(),
         );
-        let mut wanted: Vec<_> = targets.files.iter().collect();
-        let mut reused = parallel::map(&wanted, |(file, (length, sha256))| {
+        let targets_dir = tree.join("targets");
+        let files: Vec<_> = targets.files.iter().collect();
+        let reused = parallel::map(&files, |(file, (length, sha256))| {
             let existing = web.join("targets").join(file);
             // A damaged served file is fetched again rather than carried forward.
             let intact = intact(&existing, file, *length, sha256, &verified)?;
-            if intact {
-                link_or_copy(&existing, &tree.join("targets").join(file))?;
+            if intact.is_some() {
+                link_or_copy(&existing, &targets_dir.join(file))?;
             }
             Ok(intact)
-        })?
-        .into_iter();
-        wanted.retain(|_| reused.next() == Some(false));
+        })?;
+        let (mut checked, mut wanted) = (Vec::new(), Vec::new());
+        for (target, stamp) in files.into_iter().zip(reused) {
+            match stamp {
+                Some(stamp) => checked.push((target.0.clone(), stamp)),
+                None => wanted.push(target),
+            }
+        }
         let fetched = wanted.len();
         source.copy_all(&tree, &wanted).await?;
+        for (file, _) in wanted {
+            let metadata = targets_dir.join(file).symlink_metadata()?;
+            checked.push((file.clone(), Stamp::of(&metadata)));
+        }
         keep_previous(&web, &tree, served.as_ref(), &release)?;
         if let Some(descriptor) = build_descriptor(&anchor, &tree, &targets)? {
             write_public(&tree.join(DESCRIPTOR), &descriptor)?;
@@ -415,11 +427,11 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             "{summary}: {fetched} new targets, valid until {}",
             targets.expires
         );
-        anyhow::Ok((summary, targets))
+        anyhow::Ok((summary, checked))
     })?;
 
     // Make the populated tree durable before clients can see it.
-    sync_objects(&tree)?;
+    batch.sync()?;
     let directory = File::open(&parent)?;
     let staged = Path::new(stage.path().file_name().context("missing stage name")?).join("tree");
     if web.exists() {
@@ -451,7 +463,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
     let recorded = stage
         .close()
         .map_err(anyhow::Error::from)
-        .and_then(|()| Verified::record(&record, &web.join("targets"), targets.files.into_keys()));
+        .and_then(|()| Verified::record(&record, &web.join("targets"), checked));
     if let Err(error) = recorded {
         eprintln!("Warning: recording the verified targets: {error:#}");
     }
@@ -550,7 +562,7 @@ async fn check_served(anchor: &[u8], web: &Path, verified: &Verified) -> Result<
     parallel::map(&files, |(file, (length, sha256))| {
         let path = web.join("targets").join(file);
         ensure!(
-            intact(&path, file, *length, sha256, verified)?,
+            intact(&path, file, *length, sha256, verified)?.is_some(),
             "target {file} is missing or damaged"
         );
         Ok(())

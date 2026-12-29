@@ -32,11 +32,11 @@ use crate::{
 };
 
 use crate::repo::{
-    CATALOG_ROOT_LIMIT, Catalog, CatalogEntry, CatalogPin, FILE_INDEX_LIMIT, FILE_INDEX_OBJECTS,
-    MANIFEST_LIMIT, Published, Root, SHARD_LIMIT, SHARD_OBJECTS, catalog_shards,
-    current_trust_root, lock_repo, parse_current, path_present, prepare_objects, read_catalog,
-    read_current, read_fresh_catalog, read_limited, read_pointer, read_trust_root, rebuild,
-    source_archive, sync_objects, write_atomic,
+    Batch, CATALOG_ROOT_LIMIT, Catalog, CatalogEntry, CatalogPin, FILE_INDEX_LIMIT,
+    FILE_INDEX_OBJECTS, MANIFEST_LIMIT, Published, Root, SHARD_LIMIT, SHARD_OBJECTS,
+    catalog_shards, current_trust_root, lock_repo, parse_current, path_present, prepare_objects,
+    read_catalog, read_current, read_fresh_catalog, read_limited, read_pointer, read_trust_root,
+    rebuild, source_archive, write_atomic,
 };
 
 use crate::attestation::ATTESTATION_LIMIT;
@@ -103,6 +103,8 @@ struct RoleCache {
     saved: PathBuf,
     /// The roles of the load in progress.
     next: PathBuf,
+    /// Whether to download every role, whatever is saved.
+    fresh: AtomicBool,
     reused: AtomicBool,
     downloaded: AtomicBool,
 }
@@ -114,6 +116,7 @@ impl RoleCache {
         Ok(Self {
             saved: state.join("roles"),
             next,
+            fresh: AtomicBool::new(false),
             reused: AtomicBool::new(false),
             downloaded: AtomicBool::new(false),
         })
@@ -123,7 +126,8 @@ impl RoleCache {
     fn role_name(url: &Url) -> Option<&str> {
         let name = url.path_segments()?.next_back()?;
         let (version, role) = name.strip_suffix(".json")?.split_once('.')?;
-        (version.bytes().all(|byte| byte.is_ascii_digit())
+        (!version.is_empty()
+            && version.bytes().all(|byte| byte.is_ascii_digit())
             && (role == "targets" || role.starts_with("objects-"))
             && role
                 .bytes()
@@ -132,6 +136,9 @@ impl RoleCache {
     }
 
     fn reuse(&self, name: &str) -> Option<Vec<u8>> {
+        if self.fresh.load(Ordering::Relaxed) {
+            return None;
+        }
         let saved = self.saved.join(name);
         let bytes = read_limited(File::open(&saved).ok()?, ROLE_LIMIT).ok()?;
         std::fs::hard_link(saved, self.next.join(name)).ok()?;
@@ -155,9 +162,10 @@ impl RoleCache {
         Ok(())
     }
 
-    /// Start over without the saved roles.
-    fn clear(&self) -> Result<()> {
-        std::fs::remove_dir_all(&self.saved)?;
+    /// Start over and download every role. The saved ones stay until new ones
+    /// are verified.
+    fn start_over(&self) -> Result<()> {
+        self.fresh.store(true, Ordering::Relaxed);
         std::fs::remove_dir_all(&self.next)?;
         std::fs::create_dir(&self.next)?;
         Ok(())
@@ -1049,12 +1057,13 @@ struct StagedMirror {
 
 impl StagedMirror {
     fn fetch_payloads(&self, repo: &Path, blobs: &BTreeMap<String, u64>) -> Result<()> {
+        let batch = Batch::new(repo)?;
         self.runtime.block_on(fetch_verified_payloads(
             &self.verified,
             repo,
             blobs.iter().map(|(hash, length)| (hash.as_str(), *length)),
         ))?;
-        sync_objects(repo)
+        batch.sync()
     }
 }
 
@@ -1220,6 +1229,7 @@ fn stage_release(
     let directory = initialize_cache(repo, source, &selection)?;
     let mirror = source.sources.resolve(&directory)?;
     let runtime = crate::transport::runtime()?;
+    let batch = Batch::new(repo)?;
     let (release, verified, scratch) = try_mirrors(source.publisher, &mirror, |endpoint| {
         let auth = source
             .sources
@@ -1257,7 +1267,7 @@ fn stage_release(
                 }
             }?;
             // The caller is about to promote what was cached.
-            sync_objects(repo)?;
+            batch.sync()?;
             Ok((release, verified, scratch))
         })
     })?;
@@ -1297,23 +1307,25 @@ async fn load_mirror(
     };
     let roles = Arc::new(RoleCache::new(state, scratch.path())?);
     transport.roles = Some(Arc::clone(&roles));
-    let load = || {
+    let load = async |root: Vec<u8>| {
         RepositoryLoader::new(&root, endpoint.metadata.clone(), endpoint.targets.clone())
             .transport(transport.clone())
             .limits(TUF_LIMITS)
             .datastore(scratch.path())
             .load()
+            .await
     };
-    let mut result = load().await;
+    let mut result = load(root).await;
     if result.is_err() && roles.reused.load(Ordering::Relaxed) {
         // A saved role may be damaged, or belong to other metadata that was
-        // published under the same version.
-        roles.clear()?;
-        result = load().await;
+        // published under the same version. Go on from the root that the
+        // first attempt reached, or this one could go back to a revoked key.
+        let reached = File::open(scratch.path().join("root.json"))?;
+        roles.start_over()?;
+        result = load(read_limited(reached, ROOT_LIMIT)?).await;
     }
     if let Ok(verified) = &result {
         check_mirror_mode(state, verified)?;
-        roles.keep()?;
     }
     // The library writes root, timestamp and snapshot only after verifying each role.
     // Retain that progress even when a later role or the release contents fail to download.
@@ -1321,6 +1333,7 @@ async fn load_mirror(
         checkpoint(state, scratch.path(), trusted_exists)?;
     }
     let verified = result.context("verifying TUF metadata")?;
+    roles.keep()?;
     Ok((verified, scratch))
 }
 
@@ -1418,6 +1431,7 @@ fn fetch_payload_set<'a>(
     let directory = open_state(repo)?;
     check_cache_origin(&directory, publisher, key)?;
     let mirror = Mirror::read(&directory)?;
+    let batch = Batch::new(repo)?;
     let local_list = root.map(|root| {
         mirrors::local_list_path(&image_config_dir(&Root::fd_path(root.as_file())), publisher)
     });
@@ -1445,7 +1459,7 @@ fn fetch_payload_set<'a>(
             fetch_verified_payloads(&verified, repo, full).await
         })
     })?;
-    sync_objects(repo)
+    batch.sync()
 }
 
 async fn try_delta(
@@ -1568,14 +1582,13 @@ async fn fetch_verified_payload(
         )
         .await?;
         let digest = hash.to_owned();
-        blocking(move || {
+        result = blocking(move || {
             compressed.rewind()?;
             copy_compressed_payload(compressed, result.as_file_mut(), &digest, length)
                 .with_context(|| format!("decoding {}", target.name))?;
-            result.persist(destination)?;
-            Ok(())
+            Ok(result)
         })
-        .await
+        .await?;
     } else {
         download_target(
             verified,
@@ -1585,9 +1598,11 @@ async fn fetch_verified_payload(
             &mut result,
         )
         .await?;
-        result.persist(destination)?;
-        Ok(())
     }
+    // Not on the other thread: it goes on after a failed fetch is dropped, and
+    // could replace a payload that a later fetch has flushed already.
+    result.persist(destination)?;
+    Ok(())
 }
 
 /// Hash or decode on another thread, so that downloads go on meanwhile.
@@ -1724,6 +1739,7 @@ async fn materialize(
 ) -> Result<StagedRelease> {
     let publisher = source.publisher;
     let key = &source.key;
+    let batch = Batch::new(repo)?;
     let pointer = download(verified, "current", repo, 65, None, None)
         .await?
         .context("missing catalog pointer download")?;
@@ -1746,7 +1762,7 @@ async fn materialize(
         }
         // Remember the signed catalog even when its payloads cannot be fetched.
         if !defer_checkpoint {
-            sync_objects(repo)?;
+            batch.sync()?;
             record_catalog_checkpoint(repo, &hash)?;
         }
     }

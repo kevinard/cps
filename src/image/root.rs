@@ -510,7 +510,7 @@ impl Root {
     }
 
     /// A directory that is its own image root, with its own accounts.
-    fn from_file(file: File) -> Result<Self> {
+    pub(crate) fn from_file(file: File) -> Result<Self> {
         let accounts = Rc::new(Accounts::new(file.try_clone()?));
         let labeler = Rc::new(Labeler {
             base: file.try_clone()?,
@@ -1074,8 +1074,7 @@ impl Root {
                     ResolveFlags::NO_SYMLINKS,
                 )?;
                 let mut temp = File::from(temp);
-                // Writes and ownership changes keep the label, and the
-                // metadata step syncs it with the file.
+                // Writes and ownership changes keep the label.
                 self.label(staging, name, path, Kind::File)?;
                 match payload.context("missing file payload")? {
                     ReplacementSource::Staged(mut file) => copy_verified(&mut file, &mut temp)?,

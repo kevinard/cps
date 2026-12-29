@@ -34,13 +34,13 @@ use super::{
     DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, PAYLOADS, ROLE_LIMIT,
     ROOT_LIMIT, RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget,
     export_for_web_root, export_mirror_list, refresh_metadata, sign_export, sync_release,
-    web_files::{Verified, copy_public, create_public_dir, fd_url, same_contents},
+    web_files::{Stamp, Verified, copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
     model::digest,
     repo::{
-        keys::trust, lock_repo, pinned_publisher, read_current, read_current_catalog, read_limited,
-        sync_objects,
+        Batch, keys::trust, lock_repo, pinned_publisher, read_current, read_current_catalog,
+        read_limited,
     },
 };
 
@@ -154,6 +154,8 @@ struct Session {
     repo: PathBuf,
     mirror: PathBuf,
     stage: TempDir,
+    /// What this session writes to the staging area.
+    batch: Batch,
     publisher: String,
     catalog: String,
     previous: u64,
@@ -269,6 +271,7 @@ impl Session {
         let stage = tempfile::Builder::new()
             .prefix(".cps-mirror.")
             .tempdir_in(parent)?;
+        let batch = Batch::new(stage.path())?;
         let bootstrap = stage.path().join("bootstrap-root.json");
         fs::copy(publication.tuf_root, &bootstrap)?;
         fs::copy(publication.trust_root, stage.path().join("trust-root.json"))?;
@@ -328,6 +331,7 @@ impl Session {
             repo,
             mirror,
             stage,
+            batch,
             publisher,
             catalog,
             previous,
@@ -392,10 +396,9 @@ impl Session {
     }
 
     /// Expose an immutable file beside the served ones, or check that it is
-    /// unchanged. Staged files are complete and durable, so a hard link is
-    /// enough.
+    /// unchanged. The staged file must be complete, world-readable, and
+    /// durable already, because it is published by hard link.
     fn publish_immutable(&self, source: &Path, destination: &Path) -> Result<()> {
-        fs::set_permissions(source, fs::Permissions::from_mode(0o644))?;
         match fs::hard_link(source, destination) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 ensure!(
@@ -491,6 +494,14 @@ fn root_version(path: &Path) -> Result<u64> {
         .as_u64()
         .filter(|version| (1..=MAX_VERSION).contains(version))
         .context("invalid TUF root version")
+}
+
+/// Let every web server read a staged file.
+fn make_public(path: &Path) -> Result<()> {
+    Ok(fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(0o644),
+    )?)
 }
 
 fn stage_root(roots: &Path, source: &Path, version: u64) -> Result<()> {
@@ -643,7 +654,7 @@ pub(crate) fn deploy_mirror(
     // The verification below reads every target but the payloads.
     let signed_targets = signed.join("targets");
     for (name, target) in &checked {
-        if let Some(served) = &target.served
+        if let Some((served, _)) = &target.served
             && !name.starts_with(PAYLOADS)
         {
             symlink(
@@ -682,14 +693,34 @@ pub(crate) fn deploy_mirror(
             "the web root and its parent must be on the same filesystem"
         );
     }
-    // An immutable name must never lead to a file that a power loss truncated.
-    sync_objects(session.stage.path())?;
+    let roots = session.path("roots");
+    for directory in [&signed_targets, &metadata, &roots] {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                make_public(&entry.path())?;
+            }
+        }
+    }
+    make_public(&session.path(DESCRIPTOR))?;
+    // An immutable name must never lead to a file that a power loss truncated
+    // or left unreadable.
+    session.batch.sync()?;
+    // The served files with their stamps from when they were checked here.
+    let mut verified: Vec<_> = checked
+        .into_iter()
+        .filter_map(|(name, target)| Some((format!("{}.{name}", target.sha256), target.served?.1)))
+        .collect();
     for entry in fs::read_dir(&signed_targets)? {
         let entry = entry?;
         if entry.file_type()?.is_symlink() {
             continue; // served already
         }
-        session.publish_immutable(&entry.path(), &served_targets.join(entry.file_name()))?;
+        let name = entry.file_name();
+        session.publish_immutable(&entry.path(), &served_targets.join(&name))?;
+        if let Ok(name) = name.into_string() {
+            verified.push((name, Stamp::of(&entry.metadata()?)));
+        }
     }
     for entry in fs::read_dir(&metadata)? {
         let entry = entry?;
@@ -706,7 +737,7 @@ pub(crate) fn deploy_mirror(
         session.publish_immutable(&metadata.join(&name), &served_metadata.join(&name))?;
     }
     let active = format!("{}.root.json", session.root_version);
-    for entry in fs::read_dir(session.path("roots"))? {
+    for entry in fs::read_dir(&roots)? {
         let entry = entry?;
         if entry.file_name() != active.as_str() {
             session.publish_immutable(&entry.path(), &served_metadata.join(entry.file_name()))?;
@@ -716,10 +747,7 @@ pub(crate) fn deploy_mirror(
         session.publish_immutable(&session.path(DESCRIPTOR), &mirror.join(DESCRIPTOR))?;
     }
     // A new root may revoke the old timestamp key, so it appears just before the timestamp.
-    session.publish_immutable(
-        &session.path("roots").join(&active),
-        &served_metadata.join(&active),
-    )?;
+    session.publish_immutable(&roots.join(&active), &served_metadata.join(&active))?;
     // Everything the timestamp leads to must survive a power loss before it does.
     for directory in [&served_targets, &served_metadata, mirror] {
         File::open(directory)?.sync_all()?;
@@ -743,14 +771,11 @@ pub(crate) fn deploy_mirror(
 
     // Removing the stage removes hard links to the served files, which
     // changes their stamps. The session still holds the locks meanwhile.
-    let names = checked
-        .iter()
-        .map(|(name, target)| format!("{}.{name}", target.sha256));
     if let Err(error) = session
         .stage
         .close()
         .map_err(Into::into)
-        .and_then(|()| Verified::record(&served_record, &served_targets, names))
+        .and_then(|()| Verified::record(&served_record, &served_targets, verified))
     {
         eprintln!("warning: the next deployment will check every served file: {error:#}");
     }
@@ -966,6 +991,8 @@ pub(crate) fn refresh_mirror(
     // Keep the previous record during the reservation so an interrupted refresh can be retried.
     session.record(Some(record))?;
     if resign {
+        make_public(&next_snapshot)?;
+        File::open(&next_snapshot)?.sync_all()?;
         session.publish_immutable(
             &next_snapshot,
             &served_metadata.join(format!("{version}.snapshot.json")),

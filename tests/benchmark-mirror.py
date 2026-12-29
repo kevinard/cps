@@ -188,6 +188,9 @@ def measure(cps, server, work, source, manifests, update, options):
     (work / "web").mkdir()
     if existing:
         subprocess.run(["cp", "-a", "--reflink=auto", existing, work / repo], check=True)
+        # The copy has not been deployed anywhere.
+        for record in (work / repo).glob(".tuf-*.json"):
+            record.unlink()
         os.sync()
     else:
         run("publish", *publish, source / "proto", *manifests)

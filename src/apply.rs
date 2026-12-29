@@ -1853,6 +1853,9 @@ fn write_files(
         paths,
         generated,
         repair,
+        // Only a transaction that is being resumed or undone finds payloads
+        // that another process staged.
+        interrupted: staged.is_none(),
         payloads,
         syncs: DirSyncs::default(),
         built: BTreeMap::new(),
@@ -1908,18 +1911,18 @@ const BATCH_BYTES: u64 = 512 << 20;
 
 /// How many of `writes`, at least one, to build before publishing any.
 fn batch_length(writes: &[Write]) -> usize {
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     writes
         .iter()
         .take(BATCH_WRITES)
         .take_while(|write| {
-            let fits = bytes < BATCH_BYTES;
             if let Some(Node::File { size, .. }) = &write.after {
-                bytes += size;
+                bytes = bytes.saturating_add(*size);
             }
-            fits
+            bytes <= BATCH_BYTES
         })
         .count()
+        .max(1)
 }
 
 /// Executes a transaction's writes against the image root.
@@ -1929,6 +1932,8 @@ struct Writer<'a, F> {
     paths: &'a BTreeMap<String, Managed>,
     generated: &'a [&'a str],
     repair: bool,
+    /// Whether some writes may be done already.
+    interrupted: bool,
     payloads: BTreeMap<&'a str, Fingerprint>,
     syncs: DirSyncs,
     /// Staging entries that hold the finished, durable objects of the
@@ -1961,6 +1966,9 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             return Ok(());
         }
         for (write, node) in batch {
+            if self.interrupted && self.root.inspect(&write.path)? == write.after {
+                continue;
+            }
             let payload = self.source(write, None)?;
             let name = format!("built-{}", self.built.len());
             self.root
@@ -2116,6 +2124,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                 // syncing its directory.
                 self.syncs.parent_of(&write.path);
                 self.syncs.mark_staging();
+                self.published.insert(&write.path);
             }
             return Ok(());
         }

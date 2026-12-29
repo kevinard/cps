@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 use crate::{
     image::Publisher,
     model::Node,
-    repo::{canonical_repo, catalog_objects, read_object, stage_blob, sync_objects},
+    repo::{Batch, canonical_repo, catalog_objects, read_object, stage_blob},
 };
 
 use super::{
@@ -133,6 +133,7 @@ impl ArchiveCache {
         let (_lock, root) = lock_destination(publisher)?;
         let destination = root.dir("blobs")?;
         let directory = Root::fd_path(&destination);
+        let batch = Batch::new(&publisher.repo)?;
         for (hash, (node, size)) in missing {
             if !cached_object(&publisher.repo, &format!("blobs/{hash}"), hash, size)? {
                 let mut temp = NamedTempFile::new_in(&directory)?;
@@ -140,7 +141,7 @@ impl ArchiveCache {
                 temp.persist(directory.join(hash))?;
             }
         }
-        sync_objects(&publisher.repo)
+        batch.sync()
     }
 }
 

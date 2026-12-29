@@ -16,6 +16,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use rustix::{
+    fs::{Mode, OFlags, open},
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -92,16 +96,29 @@ pub(super) fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> 
     }
 }
 
+/// Open a regular file of a web root, or `None` if there is none at `path`:
+/// another program may have replaced it since it was listed.
+pub(super) fn open_served(path: &Path) -> Result<Option<(File, fs::Metadata)>> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match open(path, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file().then_some((file, metadata)))
+}
+
 /// Identifies one file on disk as it was when it was verified: its device,
 /// inode, length, and modification and change times in seconds and
 /// nanoseconds. Writing to the file changes both times, replacing it changes
 /// its inode, and restoring it from a copy changes its change time. So does
 /// adding or removing a hard link, so take stamps after the last one.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+pub(crate) struct Stamp(u64, u64, u64, i64, i64, i64, i64);
 
 impl Stamp {
-    fn of(metadata: &fs::Metadata) -> Self {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
         Self(
             metadata.dev(),
             metadata.ino(),
@@ -111,6 +128,13 @@ impl Stamp {
             metadata.ctime(),
             metadata.ctime_nsec(),
         )
+    }
+
+    /// Whether both are the same file with the same contents, although hard
+    /// links to it may have come and gone.
+    fn same_file(&self, other: &Self) -> bool {
+        let key = |stamp: &Self| (stamp.0, stamp.1, stamp.2, stamp.3, stamp.4);
+        key(self) == key(other)
     }
 }
 
@@ -138,16 +162,23 @@ impl Verified {
         self.targets.get(name) == Some(&Stamp::of(metadata))
     }
 
-    /// Record the files `names` of the served directory `targets`.
+    /// Record files of the served directory `targets`, each with its stamp
+    /// from when it was checked. A file replaced since then is left out, so
+    /// the next run checks it.
     pub(crate) fn record(
         path: &Path,
         targets: &Path,
-        names: impl IntoIterator<Item = String>,
+        checked: impl IntoIterator<Item = (String, Stamp)>,
     ) -> Result<()> {
         let mut verified = Self::default();
-        for name in names {
-            let stamp = Stamp::of(&fs::metadata(targets.join(&name))?);
-            verified.targets.insert(name, stamp);
+        for (name, checked) in checked {
+            let Ok(metadata) = targets.join(&name).symlink_metadata() else {
+                continue;
+            };
+            let stamp = Stamp::of(&metadata);
+            if stamp.same_file(&checked) {
+                verified.targets.insert(name, stamp);
+            }
         }
         let directory = path.parent().context("missing record directory")?;
         let mut temp = tempfile::NamedTempFile::new_in(directory)?;
