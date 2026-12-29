@@ -50,7 +50,12 @@ struct Labeler {
 
 pub(crate) enum ReplacementSource<'a> {
     Staged(File),
-    LocalConfig { path: &'a str, before: &'a Node },
+    /// The staging entry with this name, already built and durable.
+    Built(String),
+    LocalConfig {
+        path: &'a str,
+        before: &'a Node,
+    },
 }
 
 /// Stat fields that change whenever a regular file's contents, metadata, or
@@ -292,7 +297,7 @@ impl std::error::Error for PathChanged {}
 
 /// Directories whose entries changed and still need an fsync.
 ///
-/// Each replacement still syncs its new inode before the rename. The rename
+/// Each new inode is durable before its rename. The rename
 /// itself is atomic, and the pending journal record already exists, so a
 /// crash before the directory fsync leaves each path either before or after
 /// its write, and resume compares every path against both. Directory syncs
@@ -316,8 +321,14 @@ impl DirSyncs {
         self.staging = true;
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.directories.is_empty() && !self.staging
+    /// How many directories need an fsync.
+    pub(crate) fn len(&self) -> usize {
+        self.directories.len() + usize::from(self.staging)
+    }
+
+    /// Forget every change, after a sync of the whole filesystem.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -1032,6 +1043,26 @@ impl Root {
         node: &Node,
         payload: Option<ReplacementSource<'_>>,
     ) -> Result<()> {
+        if let Some(ReplacementSource::Built(built)) = payload {
+            remove_entry(staging, name)?;
+            return Ok(renameat(staging, built, staging, name)?);
+        }
+        if let Some(object) = self.build_object(staging, name, path, node, payload)? {
+            object.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// `stage_object` without the sync. Returns the file or directory that
+    /// must be durable before it gets its final path.
+    pub(crate) fn build_object(
+        &self,
+        staging: &File,
+        name: &str,
+        path: &str,
+        node: &Node,
+        payload: Option<ReplacementSource<'_>>,
+    ) -> Result<Option<File>> {
         remove_entry(staging, name)?;
         match node {
             Node::File { .. } => {
@@ -1051,10 +1082,12 @@ impl Root {
                     ReplacementSource::LocalConfig { path, before } => {
                         self.copy_local_config(path, before, node, &mut temp)?;
                     }
+                    ReplacementSource::Built(name) => anyhow::bail!("{name} is built already"),
                 }
                 temp.flush()?;
                 self.set_file_metadata(&temp, node)
                     .with_context(|| format!("preparing file metadata for {path}"))?;
+                return Ok(Some(temp));
             }
             Node::Dir { .. } => {
                 mkdirat(staging, name, Mode::RWXU)?;
@@ -1068,6 +1101,7 @@ impl Root {
                 )?;
                 let temp = File::from(temp);
                 self.set_directory_metadata(&temp, node)?;
+                return Ok(Some(temp));
             }
             Node::Symlink {
                 target,
@@ -1104,7 +1138,7 @@ impl Root {
             }
             Node::Special => anyhow::bail!("cannot materialize special file {path}"),
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Move the file at `path` beneath this root to the staging entry `sha256`
@@ -1303,11 +1337,10 @@ impl Root {
         let (uid, gid) = self.accounts.ids(owner, group)?;
         set_metadata(file, *mode, uid, gid)?;
         // Writes and ownership changes may clear capabilities. Set them only
-        // on the finished inode, before syncing and publishing the path.
+        // on the finished inode, before the caller syncs and publishes it.
         if let Some(capabilities) = capabilities {
             capabilities.install(file)?;
         }
-        file.sync_all()?;
         Ok(())
     }
 
@@ -1351,9 +1384,7 @@ impl Root {
             anyhow::bail!("expected directory metadata");
         };
         let (uid, gid) = self.accounts.ids(owner, group)?;
-        set_metadata(file, *mode, uid, gid)?;
-        file.sync_all()?;
-        Ok(())
+        set_metadata(file, *mode, uid, gid)
     }
 
     pub(crate) fn repair_directory(&self, path: &str, before: &Node, after: &Node) -> Result<bool> {
@@ -1400,6 +1431,7 @@ impl Root {
             "unexpected state at {path}; pending transaction retained"
         );
         self.set_directory_metadata(&file, after)?;
+        file.sync_all()?;
         ensure!(
             self.directory_metadata(&file)? == *after,
             "could not restore directory metadata at {path}; pending transaction retained"
@@ -1627,7 +1659,7 @@ mod tests {
         assert!(root.remove_empty_dir("a/b", &mut syncs)?);
         // The removed directory falls back to its surviving parent.
         root.sync_dirs(&mut syncs, Some(&staging))?;
-        assert!(syncs.is_empty());
+        assert_eq!(syncs.len(), 0);
         assert_eq!(fs::read_to_string(temp.path().join("a/three"))?, "data");
         assert_eq!(root.inspect("a/three")?, Some(node));
         Ok(())

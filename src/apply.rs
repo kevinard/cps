@@ -18,6 +18,7 @@ use crate::{
         root::{self, DirSyncs, Fingerprint, ReplacementSource, Root},
     },
     model::{Node, Recorded, copy_payload, digest_reader, validate_digest},
+    parallel,
     plan::{Plan, Write, build, config_update_prefix, hardlink_groups, pending_repairs},
     repo::{
         BuildReceipt, Published,
@@ -1429,10 +1430,9 @@ impl AbortPayloads<'_> {
                     })?
                 }
             }
-            file.as_file().sync_all()?;
             file.persist(dir.join(hash))?;
         }
-        Ok(stage.as_file().sync_all()?)
+        stage.sync()
     }
 }
 
@@ -1733,11 +1733,10 @@ fn restore_pending_payloads(stage: &Root, writes: &[Write], next: &State) -> Res
             stage_blob(&publisher.repo, payload.node, file.as_file_mut()).with_context(|| {
                 format!("restoring payload for {}", payload.package.manifest.id())
             })?;
-            file.as_file().sync_all()?;
             file.persist(dir.join(hash))?;
         }
     }
-    Ok(stage.as_file().sync_all()?)
+    stage.sync()
 }
 
 /// Fingerprints of payloads that this process staged and hashed.
@@ -1856,6 +1855,8 @@ fn write_files(
         repair,
         payloads,
         syncs: DirSyncs::default(),
+        built: BTreeMap::new(),
+        published: BTreeSet::new(),
         copied_from: BTreeSet::new(),
         checked_target: None,
         groups: if writes.iter().any(|write| write.detach) {
@@ -1870,26 +1871,55 @@ fn write_files(
         .filter(|write| write.transition().is_some())
         .map(|write| write.path.as_str())
         .collect();
-    for write in writes {
-        // A transition carries every write beneath its path.
-        if transitions.iter().any(|directory| write.beneath(directory)) {
-            continue;
-        }
-        if write.transition().is_some() {
-            let children = writes
-                .iter()
-                .filter(|child| child.beneath(&write.path))
-                .collect();
-            writer.transition(write, children)?;
-        } else {
-            writer.write(write)?;
+    // A transition carries every write beneath its path.
+    let writes_alone =
+        |write: &&Write| !transitions.iter().any(|directory| write.beneath(directory));
+    let mut rest = writes;
+    while !rest.is_empty() {
+        let (batch, later) = rest.split_at(batch_length(rest));
+        rest = later;
+        writer.build(batch.iter().filter(writes_alone))?;
+        for write in batch.iter().filter(writes_alone) {
+            if write.transition().is_some() {
+                let children = writes
+                    .iter()
+                    .filter(|child| child.beneath(&write.path))
+                    .collect();
+                writer.transition(write, children)?;
+            } else {
+                writer.write(write)?;
+            }
         }
     }
     // Every directory entry must be durable before the journal records the
     // files as ready or commits the transaction.
-    root.sync_dirs(&mut writer.syncs, Some(stage.as_file()))?;
-    debug_assert!(writer.syncs.is_empty());
-    Ok(())
+    writer.sync()
+}
+
+/// Up to this many files or directories are flushed one by one. For more, one
+/// sync of the whole filesystem is faster, although it also waits for what
+/// other programs wrote.
+const FEW: usize = 32;
+
+/// The most writes to build together, and the most contents, which take
+/// extra space until they are published where files cannot share blocks.
+const BATCH_WRITES: usize = 4096;
+const BATCH_BYTES: u64 = 512 << 20;
+
+/// How many of `writes`, at least one, to build before publishing any.
+fn batch_length(writes: &[Write]) -> usize {
+    let mut bytes = 0;
+    writes
+        .iter()
+        .take(BATCH_WRITES)
+        .take_while(|write| {
+            let fits = bytes < BATCH_BYTES;
+            if let Some(Node::File { size, .. }) = &write.after {
+                bytes += size;
+            }
+            fits
+        })
+        .count()
 }
 
 /// Executes a transaction's writes against the image root.
@@ -1901,6 +1931,11 @@ struct Writer<'a, F> {
     repair: bool,
     payloads: BTreeMap<&'a str, Fingerprint>,
     syncs: DirSyncs,
+    /// Staging entries that hold the finished, durable objects of the
+    /// current batch, by the path each one is for.
+    built: BTreeMap<&'a str, String>,
+    /// Files whose new directory entries may not be durable yet.
+    published: BTreeSet<&'a str>,
     // Local configuration copied to a new path must be durable before its
     // source path changes, or a crash could lose it.
     copied_from: BTreeSet<&'a str>,
@@ -1910,6 +1945,51 @@ struct Writer<'a, F> {
 }
 
 impl<'a, F: FnMut(&Write)> Writer<'a, F> {
+    /// Build the new files and directories of a batch of writes in staging
+    /// and make them durable with one sync, instead of one for each.
+    fn build(&mut self, batch: impl Iterator<Item = &'a Write>) -> Result<()> {
+        self.built.clear();
+        let batch: Vec<_> = batch
+            .filter(|write| write.transition().is_none())
+            .filter_map(|write| match &write.after {
+                Some(node @ Node::File { .. }) if write.needs_blob() => Some((write, node)),
+                Some(node @ Node::Dir { .. }) if write.before.is_none() => Some((write, node)),
+                _ => None,
+            })
+            .collect();
+        if batch.len() <= FEW {
+            return Ok(());
+        }
+        for (write, node) in batch {
+            let payload = self.source(write, None)?;
+            let name = format!("built-{}", self.built.len());
+            self.root
+                .build_object(self.stage.as_file(), &name, &write.path, node, payload)?;
+            self.built.insert(&write.path, name);
+        }
+        self.sync_all()
+    }
+
+    /// Make every directory entry written so far durable.
+    fn sync(&mut self) -> Result<()> {
+        if self.syncs.len() > FEW {
+            return self.sync_all();
+        }
+        self.root
+            .sync_dirs(&mut self.syncs, Some(self.stage.as_file()))?;
+        self.published.clear();
+        Ok(())
+    }
+
+    /// Make everything written so far durable. The image and its staging
+    /// directory are on one filesystem.
+    fn sync_all(&mut self) -> Result<()> {
+        self.root.sync()?;
+        self.syncs.clear();
+        self.published.clear();
+        Ok(())
+    }
+
     fn staged_payload(&self, node: &Node) -> Result<File> {
         let Node::File { sha256, .. } = node else {
             anyhow::bail!("expected a file payload");
@@ -1954,6 +2034,9 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
         write: &'a Write,
         tree: Option<(&Root, &str)>,
     ) -> Result<Option<ReplacementSource<'a>>> {
+        if let Some(name) = self.built.remove(write.path.as_str()) {
+            return Ok(Some(ReplacementSource::Built(name)));
+        }
         Ok(match &write.after {
             Some(node @ Node::File { .. }) => Some(match write.local_config_source() {
                 Some((path, before)) => ReplacementSource::LocalConfig { path, before },
@@ -1968,10 +2051,14 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
 
     fn write(&mut self, write: &'a Write) -> Result<()> {
         let root = self.root;
-        if write.hardlink_target().is_some() || self.copied_from.contains(write.path.as_str()) {
-            // A hard link publishes the target's new inode, so the target's
-            // rename must be durable first.
-            root.sync_dirs(&mut self.syncs, Some(self.stage.as_file()))?;
+        // A hard link publishes the target's new inode, so the target's
+        // rename must be durable first.
+        if write
+            .hardlink_target()
+            .is_some_and(|target| self.published.contains(target))
+            || self.copied_from.contains(write.path.as_str())
+        {
+            self.sync()?;
         }
         if let Some((source, _)) = write.local_config_source()
             && source != write.path
@@ -2068,6 +2155,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                     identity,
                     &mut self.syncs,
                 )?;
+                self.published.insert(&write.path);
             }
             None => root.remove_checked(
                 &write.path,
@@ -2118,7 +2206,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             }
             // Configuration copied out of the old tree and link targets of
             // the new one must be durable before the old object goes.
-            root.sync_dirs(&mut self.syncs, Some(stage.as_file()))?;
+            self.sync()?;
             self.stage_replacement(write, &children, &swap)?;
             root::test_point("staged");
             root.exchange(path, stage.as_file(), &swap, &old)?;
@@ -2294,28 +2382,39 @@ fn prepare(root: &Root, stage: &Root, plan: &Plan, state: &State) -> Result<Stag
     }
     // copy_payload hashes each staged copy after writing it, so the staged
     // files are verified here and only fingerprinted afterwards.
-    let mut staged = StagedPayloads::new();
-    let mut persist = |file: NamedTempFile, hash: &str| -> Result<()> {
-        file.as_file().sync_all()?;
-        let file = file.persist_noclobber(dir.join(hash))?;
-        staged.insert(hash.to_owned(), Fingerprint::of(&rustix::fs::fstat(&file)?));
-        Ok(())
+    let sources = match plan.config_payload() {
+        Some(_) => Vec::new(),
+        None => payload_sources(writes, state)?,
     };
+    let few = sources.iter().map(|(_, blobs)| blobs.len()).sum::<usize>() <= FEW;
+    let persist = |file: NamedTempFile, hash: &str| -> Result<_> {
+        if few {
+            file.as_file().sync_all()?;
+        }
+        let file = file.persist_noclobber(dir.join(hash))?;
+        Ok((hash.to_owned(), Fingerprint::of(&rustix::fs::fstat(&file)?)))
+    };
+    let mut staged = StagedPayloads::new();
     if let Some((path, node @ Node::File { sha256, .. })) = plan.config_payload() {
         let mut file = NamedTempFile::new_in(&dir)?;
         copy_payload(&root.file(&path)?, node, file.as_file_mut())
             .with_context(|| format!("staging vendor configuration {path}"))?;
-        persist(file, sha256)?;
-    } else {
-        for (publisher, blobs) in payload_sources(writes, state)? {
-            for (hash, payload) in blobs {
-                let mut file = NamedTempFile::new_in(&dir)?;
-                stage_blob(&publisher.repo, payload.node, file.as_file_mut())?;
-                persist(file, hash)?;
-            }
-        }
+        staged.extend([persist(file, sha256)?]);
     }
-    stage.as_file().sync_all()?;
+    for (publisher, blobs) in sources {
+        let blobs: Vec<_> = blobs.into_iter().collect();
+        staged.extend(parallel::map(&blobs, |(hash, payload)| {
+            let mut file = NamedTempFile::new_in(&dir)?;
+            stage_blob(&publisher.repo, payload.node, file.as_file_mut())?;
+            persist(file, hash)
+        })?);
+    }
+    // The journal is about to rely on every staged payload.
+    if few {
+        stage.as_file().sync_all()?;
+    } else {
+        stage.sync()?;
+    }
     Ok(staged)
 }
 

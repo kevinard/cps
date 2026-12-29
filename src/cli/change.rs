@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use std::io::{IsTerminal, Write};
+use std::io::{BufWriter, IsTerminal, Write};
 use std::{
     fs::File,
     io,
@@ -341,9 +341,12 @@ fn save(path: &Path, plan: &Plan) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    // A plan can take tens of megabytes, which the serializer writes in
+    // pieces of a few bytes.
+    let mut file = BufWriter::new(tempfile::NamedTempFile::new_in(parent)?);
     serde_json::to_writer_pretty(&mut file, plan)?;
     writeln!(file)?;
+    let file = file.into_inner()?;
     file.as_file().sync_all()?;
     file.persist(path)?;
     File::open(parent)?.sync_all()?;

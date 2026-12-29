@@ -1688,7 +1688,11 @@ fn publish(root: &Root, stage: &Root, changes: &[Change]) -> Result<()> {
                 match root.inspect(path)? {
                     None => root.replace(path, node, None, staging, None, &mut syncs)?,
                     Some(current) if current == *node => {}
-                    Some(_) => root.set_directory_metadata(&root.dir(path)?, node)?,
+                    Some(_) => {
+                        let directory = root.dir(path)?;
+                        root.set_directory_metadata(&directory, node)?;
+                        directory.sync_all()?;
+                    }
                 }
             }
             Change::File {
