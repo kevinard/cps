@@ -779,8 +779,26 @@ impl Catalog {
     }
 
     fn load_all(&mut self, repo: &Path) -> Result<()> {
-        let prefixes: Vec<_> = self.layout.committed.keys().cloned().collect();
-        self.load_shards(prefixes, |hash| shards::read_shard(repo, hash))?;
+        let missing: Vec<(String, String)> = self
+            .layout
+            .committed
+            .iter()
+            .filter(|(prefix, _)| !self.layout.loaded.contains_key(*prefix))
+            .map(|(prefix, hash)| (prefix.clone(), hash.clone()))
+            .collect();
+        if !missing.is_empty() {
+            let dir = crate::io_util::RepoDir::open(repo)?;
+            let loaded = crate::parallel::map(&missing, |(prefix, hash)| {
+                let bytes = read_object_from(&dir, SHARD_OBJECTS, hash, SHARD_LIMIT)?;
+                let shard = shards::decode_shard(&bytes, hash)?;
+                Ok((prefix.clone(), hash.clone(), shard))
+            })?;
+            for (prefix, hash, shard) in loaded {
+                self.merge_shard(&prefix, &shard)
+                    .with_context(|| format!("checking catalog shard {hash}"))?;
+                self.layout.loaded.insert(prefix, shard);
+            }
+        }
         self.validate_complete()
     }
 
@@ -1643,6 +1661,21 @@ pub(crate) struct Published {
 }
 
 impl Published {
+    pub(crate) fn document(&self) -> &str {
+        &self.document
+    }
+
+    /// Reconstruct a stored `Published` record from its canonical KDL document
+    /// and recorded digest, without parsing JSON.
+    pub(crate) fn from_stored(sha256: String, document: String) -> Result<Self> {
+        let manifest = parse_manifest(&document)?;
+        Ok(Self {
+            sha256,
+            manifest,
+            document,
+        })
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         self.manifest.validate(true)?;
         ensure!(
@@ -1960,15 +1993,47 @@ pub(crate) fn read_limited(file: File, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn read_object(repo: &Path, kind: &str, hash: &str, limit: u64) -> Result<Vec<u8>> {
+    read_object_from(&crate::io_util::RepoDir::open(repo)?, kind, hash, limit)
+}
+
+pub(super) fn read_object_from(
+    dir: &crate::io_util::RepoDir,
+    kind: &str,
+    hash: &str,
+    limit: u64,
+) -> Result<Vec<u8>> {
     validate_digest(hash)?;
     let object = format!("{kind}/{hash}");
-    let bytes = read_limited(Root::open(repo)?.file(&object)?, limit)
+    let bytes = read_limited(dir.file(&object)?, limit)
         .with_context(|| format!("reading repository object {object}"))?;
     ensure!(
         digest(&bytes) == hash,
         "digest mismatch for repository object {object}"
     );
     Ok(bytes)
+}
+
+pub(super) fn read_package_from(
+    dir: &crate::io_util::RepoDir,
+    publisher: &str,
+    id: &str,
+    entry: &CatalogEntry,
+) -> Result<Published> {
+    let sha256 = entry.manifest_digest().to_owned();
+    let bytes = read_object_from(dir, "manifests", &sha256, MANIFEST_LIMIT)?;
+    let document = String::from_utf8(bytes)?;
+    let manifest = parse_manifest(&document)?;
+    manifest.validate(true)?;
+    ensure!(
+        manifest.id() == id && manifest.publisher == publisher,
+        "manifest identity mismatch for {id}"
+    );
+    entry.check_manifest(&manifest)?;
+    Ok(Published {
+        sha256,
+        manifest,
+        document,
+    })
 }
 
 /// Read a catalog the client already pins, or a historical one. `key` is
@@ -2287,11 +2352,19 @@ pub(crate) fn search_file_index(
 }
 
 pub(crate) fn stage_blob(repo: &Path, node: &Node, destination: &mut File) -> Result<()> {
+    stage_blob_from(&crate::io_util::RepoDir::open(repo)?, node, destination)
+}
+
+pub(crate) fn stage_blob_from(
+    dir: &crate::io_util::RepoDir,
+    node: &Node,
+    destination: &mut File,
+) -> Result<()> {
     let Node::File { sha256, .. } = node else {
         anyhow::bail!("expected a file payload");
     };
     validate_digest(sha256)?;
-    let source = Root::open(repo)?
+    let source = dir
         .file(&format!("blobs/{sha256}"))
         .with_context(|| format!("opening repository payload {sha256}"))?;
     copy_payload(&source, node, destination)

@@ -36,16 +36,35 @@ pub(crate) fn map_on<T: Sync, R: Send>(
     }
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
+    // Keep chunk=1 for small slices so longest-first ordering stays exact;
+    // claim small chunks on huge slices to eliminate atomic cache-line bouncing.
+    let chunk = if items.len() > workers * 8 {
+        (items.len() / (workers * 16)).clamp(1, 32)
+    } else {
+        1
+    };
+    #[cfg(test)]
+    let settled_ns = crate::image::root::TEST_SETTLED_NS.get();
     let run = || {
+        #[cfg(test)]
+        crate::image::root::TEST_SETTLED_NS.set(settled_ns);
         let mut done = Vec::new();
         while !failed.load(Ordering::Relaxed) {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(index) else { break };
-            let result = work(item);
-            if result.is_err() {
-                failed.store(true, Ordering::Relaxed);
+            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
             }
-            done.push((index, result));
+            let end = (start + chunk).min(items.len());
+            for (offset, item) in items[start..end].iter().enumerate() {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let result = work(item);
+                if result.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                done.push((start + offset, result));
+            }
         }
         done
     };

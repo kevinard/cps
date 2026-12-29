@@ -17,6 +17,7 @@ mod file_caps;
 pub mod fuzz;
 mod generate;
 mod image;
+mod io_util;
 mod kdl_format;
 mod kernel;
 mod lock_order;

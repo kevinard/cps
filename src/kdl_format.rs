@@ -204,6 +204,9 @@ pub(crate) fn document(text: &str) -> Result<KdlDocument> {
 }
 
 pub(crate) fn parse_manifest(text: &str) -> Result<Manifest> {
+    if let Some(manifest) = canonical::parse_manifest_direct(text) {
+        return Ok(manifest);
+    }
     parse_package(text, |_| Ok(false), None).map(|(manifest, _)| manifest)
 }
 
@@ -560,22 +563,6 @@ fn parse_action(node: &KdlNode) -> Result<Action> {
     })
 }
 
-fn target_node(name: &str, target: &DependencyTarget) -> KdlNode {
-    let mut node = KdlNode::new(name);
-    node.push(target.package.as_str());
-    if let Some(version) = &target.version {
-        node.insert("version", version.as_str());
-    }
-    node
-}
-
-fn schema_header(version: u32, kind: &str) -> KdlNode {
-    let mut schema = KdlNode::new("schema-version");
-    schema.push(i128::from(version));
-    schema.insert("kind", kind);
-    schema
-}
-
 /// The canonical KDL text of a manifest, whose bytes are signed and digested.
 /// Fuzz entry point: whatever parses as a package manifest writes back to
 /// text that parses the same. Returns whether `data` parsed.
@@ -594,205 +581,7 @@ pub(crate) fn fuzz_manifest(data: &[u8]) -> bool {
 }
 
 pub(crate) fn manifest_text(manifest: &Manifest) -> String {
-    let mut doc = KdlDocument::new();
-    doc.nodes_mut()
-        .push(schema_header(manifest.format, Kind::PackageManifest.name()));
-    let mut package = KdlNode::new("package");
-    package.push(manifest.name.as_str());
-    package.insert("publisher", manifest.publisher.as_str());
-    package.insert("version", manifest.version.to_string());
-    if let Some(version) = &manifest.upstream_version {
-        package.insert("upstream-version", version.as_str());
-    }
-    if let Some(architecture) = &manifest.architecture {
-        package.insert("architecture", architecture.as_str());
-    }
-    if manifest.requires_reboot {
-        package.insert("requires-reboot", true);
-    }
-    if let Some(summary) = &manifest.summary {
-        package.insert("summary", summary.as_str());
-    }
-    for (key, value) in [
-        ("license", &manifest.license),
-        ("homepage", &manifest.homepage),
-        ("source-url", &manifest.source_url),
-        ("source-repo", &manifest.source_repo),
-    ] {
-        if let Some(value) = value {
-            package.insert(key, value.as_str());
-        }
-    }
-    let children = package.ensure_children().nodes_mut();
-    for dependency in &manifest.dependency {
-        children.push(match dependency {
-            Dependency::Require(target) => target_node("require", target),
-            Dependency::RequireCapability(target) => target_node("require-capability", target),
-            Dependency::Recommend(target) => target_node("recommends", target),
-            Dependency::Incorporate(target) => target_node("incorporate", target),
-            Dependency::Exclude(target) => target_node("exclude", target),
-            Dependency::RequireAny { alternatives } => {
-                let mut node = KdlNode::new("require-any");
-                node.ensure_children().nodes_mut().extend(
-                    alternatives
-                        .iter()
-                        .map(|target| target_node("package", target)),
-                );
-                node
-            }
-            Dependency::Conditional { target, predicate } => {
-                let mut node = target_node("conditional", target);
-                node.insert("when", predicate.package.as_str());
-                if let Some(version) = &predicate.version {
-                    node.insert("when-version", version.as_str());
-                }
-                node
-            }
-        });
-    }
-    for (name, version) in &manifest.provides {
-        let mut node = KdlNode::new("provides");
-        node.push(name.as_str());
-        if let Some(version) = version {
-            node.insert("version", version.to_string());
-        }
-        children.push(node);
-    }
-    for optional in &manifest.optional_dependencies {
-        let mut node = target_node("optional", &optional.target);
-        node.insert("description", optional.description.as_str());
-        children.push(node);
-    }
-    for (path, link) in &manifest.mediated_links {
-        let mut node = KdlNode::new("mediate");
-        node.push(path.as_str());
-        node.insert("group", link.group.as_str());
-        if link.priority != 0 {
-            node.insert("priority", i128::from(link.priority));
-        }
-        children.push(node);
-    }
-    for action in &manifest.action {
-        let mut node = KdlNode::new(match action {
-            Action::File { .. } => "file",
-            Action::Dir { .. } => "dir",
-            Action::Symlink { .. } => "symlink",
-            Action::Hardlink { .. } => "hardlink",
-        });
-        node.push(action.path());
-        let owner = match action {
-            Action::File {
-                owner,
-                group,
-                mode,
-                preserve,
-                original_name,
-                sha256,
-                size,
-                capabilities,
-                ..
-            } => {
-                node.insert("mode", mode.as_str());
-                if *preserve {
-                    node.insert("preserve", true);
-                }
-                if let Some(original_name) = original_name {
-                    node.insert("original-name", original_name.as_str());
-                }
-                if let Some(sha256) = sha256 {
-                    node.insert("sha256", sha256.as_str());
-                }
-                if let Some(size) = size {
-                    node.insert("size", i128::from(*size));
-                }
-                if let Some(capabilities) = capabilities {
-                    node.insert("capabilities", capabilities.to_string());
-                }
-                Some((owner, group))
-            }
-            Action::Dir {
-                owner, group, mode, ..
-            } => {
-                node.insert("mode", mode.as_str());
-                Some((owner, group))
-            }
-            Action::Symlink {
-                owner,
-                group,
-                target,
-                ..
-            } => {
-                node.insert("target", target.as_str());
-                Some((owner, group))
-            }
-            Action::Hardlink { target, .. } => {
-                node.insert("target", target.as_str());
-                None
-            }
-        };
-        // Most files belong to root, so only other accounts are written.
-        if let Some((owner, group)) = owner {
-            if owner != accounts::ROOT {
-                node.insert("owner", owner.as_str());
-            }
-            if group != accounts::ROOT {
-                node.insert("group", group.as_str());
-            }
-        }
-        let selectors = action.selectors();
-        if let Some(facet) = selectors.facet {
-            node.insert("facet", facet);
-        }
-        if let Some(arch) = selectors.arch {
-            node.insert("architecture", arch);
-        }
-        children.push(node);
-    }
-    for effect in &manifest.systemd {
-        let mut node = KdlNode::new(effect.kind());
-        node.push(effect.name());
-        children.push(node);
-    }
-    for trigger in &manifest.triggers {
-        let mut node = KdlNode::new("trigger");
-        node.push(trigger.name.as_str());
-        if let Some(timeout) = trigger.timeout {
-            node.insert("timeout", i128::from(timeout));
-        }
-        let mut block = KdlDocument::new();
-        if let Some(handler) = &trigger.handler {
-            let mut run = KdlNode::new("run");
-            run.push(handler.as_str());
-            for arg in &trigger.args {
-                run.push(arg.as_str());
-            }
-            block.nodes_mut().push(run);
-        }
-        for (kind, values) in [
-            ("watch", &trigger.watch),
-            ("output", &trigger.outputs),
-            ("reload", &trigger.reload),
-            ("restart", &trigger.restart),
-        ] {
-            for value in values {
-                let mut child = KdlNode::new(kind);
-                child.push(value.as_str());
-                block.nodes_mut().push(child);
-            }
-        }
-        node.set_children(block);
-        children.push(node);
-    }
-    if let Some(kernel) = &manifest.kernel {
-        let mut node = KdlNode::new("kernel-install");
-        node.push(kernel.release.as_str());
-        if kernel.initrd {
-            node.insert("initrd", true);
-        }
-        children.push(node);
-    }
-    doc.nodes_mut().push(package);
-    canonical::write(&doc).expect("manifests hold only strings, integers, and booleans")
+    canonical::write_manifest_direct(manifest)
 }
 
 pub(crate) struct PublisherConfig {
