@@ -332,10 +332,8 @@ def main():
     server = (project / "target/release/examples/mirror-server").resolve(strict=True)
 
     if options.work:
-        if options.work.exists():
-            shutil.rmtree(options.work)
-        options.work.mkdir(parents=True)
-        work = options.work.resolve()
+        options.work.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="cps-suite-", dir=options.work.resolve()))
     else:
         work = Path(tempfile.mkdtemp(prefix="cps-suite-"))
     try:

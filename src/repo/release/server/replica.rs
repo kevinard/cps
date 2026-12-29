@@ -45,7 +45,7 @@ use crate::{
 };
 
 const MAX_TARGETS: usize = 1 << 20;
-/// CPS publishes the targets role and 16 `objects-*` delegations.
+/// CPS publishes the targets role and the `objects` delegation.
 const MAX_ROLES: usize = 32;
 /// All metadata of one release that is read before it is verified.
 const METADATA_LIMIT: u64 = 512 << 20;
@@ -585,6 +585,10 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
         } else if name == TRUST_ROOT_TARGET {
             trust_root_file = Some(file.clone());
         } else if name == INDEX_TARGET {
+            ensure!(
+                target.length <= INDEX_LIMIT,
+                "signed mirror object index exceeds {INDEX_LIMIT} bytes"
+            );
             index_file = Some((file.clone(), target.length, sha256.clone()));
         }
         files.insert(file, (target.length, sha256));

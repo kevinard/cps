@@ -332,6 +332,10 @@ fn read_packages(repo: &Path, catalog: &Catalog) -> Result<Vec<Published>> {
     map_packages(repo, &catalog.publisher, &catalog.entries, Ok)
 }
 
+/// Bounded concurrency for parallel manifest reading so large manifests (up to
+/// 32 MiB) do not exhaust memory on high-core machines.
+const MANIFEST_READERS: usize = 8;
+
 /// Read the manifest of every entry, and keep only what `extract` returns.
 pub(super) fn map_packages<R: Send>(
     repo: &Path,
@@ -341,7 +345,7 @@ pub(super) fn map_packages<R: Send>(
 ) -> Result<Vec<R>> {
     let dir = crate::io_util::RepoDir::open(repo)?;
     let entries: Vec<_> = entries.iter().collect();
-    parallel::map(&entries, |(id, entry)| {
+    parallel::map_on(MANIFEST_READERS, &entries, |(id, entry)| {
         extract(super::read_package_from(&dir, publisher, id, entry)?)
     })
 }

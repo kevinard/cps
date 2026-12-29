@@ -333,7 +333,7 @@ fn export_targets(
 
     // Reuse intact packs from the previous deployment whenever 100% of a pack's
     // entries are still live in this release (no withdrawn/stale objects leak).
-    if let Some(prev_index) = options.served.previous_index() {
+    if let Some((prev_index, index_authenticated)) = options.served.previous_index() {
         let candidate_packs: Vec<&PackRecord> = prev_index
             .packs
             .iter()
@@ -346,8 +346,9 @@ fn export_targets(
                     })
             })
             .collect();
-        let verified_packs =
-            parallel::map(&candidate_packs, |pack| Ok(options.served.find_pack(pack)))?;
+        let verified_packs = parallel::map(&candidate_packs, |pack| {
+            Ok(options.served.find_pack(pack, index_authenticated))
+        })?;
         for (pack, checked) in candidate_packs.into_iter().zip(verified_packs) {
             let Some(mut checked) = checked else {
                 continue;
@@ -805,28 +806,40 @@ impl Served {
     }
 
     /// Decode the most recent intact `objects.index.zst` served in `targets/`.
-    fn previous_index(&self) -> Option<MirrorIndex> {
+    /// Returns `(index, authenticated)` where `authenticated` is true only when
+    /// the index file itself matches a stamp in the private verification record
+    /// (`self.verified`).
+    fn previous_index(&self) -> Option<(MirrorIndex, bool)> {
         for name in &self.index_files {
-            let (sha256, _) = name.split_once('.')?;
+            let Some((sha256, _)) = name.split_once('.') else {
+                continue;
+            };
             let path = self.targets.join(name);
-            let (file, metadata) = open_served(&path).ok()??;
+            let Ok(Some((file, metadata))) = open_served(&path) else {
+                continue;
+            };
             if metadata.len() > INDEX_LIMIT {
                 continue;
             }
-            let bytes = read_limited(file, INDEX_LIMIT).ok()?;
+            let Ok(bytes) = read_limited(file, INDEX_LIMIT) else {
+                continue;
+            };
             if crate::model::digest(&bytes) != sha256 {
                 continue;
             }
             if let Ok(index) = MirrorIndex::decode(&bytes) {
-                return Some(index);
+                let authenticated = self.verified.holds(name, &metadata);
+                return Some((index, authenticated));
             }
         }
         None
     }
 
-    /// Reuse an intact served pack file, verifying every entry if its stamp is
-    /// not already recorded in `self.verified`.
-    fn find_pack(&self, pack: &PackRecord) -> Option<CheckedTarget> {
+    /// Reuse an intact served pack file. The stamp shortcut is used only when
+    /// BOTH the previous index that described this pack AND the pack file
+    /// itself match stamps in `self.verified`; otherwise every entry in the
+    /// pack is verified against `pack`.
+    fn find_pack(&self, pack: &PackRecord, index_authenticated: bool) -> Option<CheckedTarget> {
         let target = pack.target_name();
         let expected_name = pack.served_name();
         if self.names.get(&target) != Some(&expected_name) {
@@ -837,7 +850,7 @@ impl Served {
         if metadata.len() != pack.length {
             return None;
         }
-        if !self.verified.holds(&expected_name, &metadata) {
+        if !(index_authenticated && self.verified.holds(&expected_name, &metadata)) {
             pack::verify_pack_file(file, pack).ok()?;
         }
         Some(CheckedTarget {

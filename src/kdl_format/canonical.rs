@@ -1443,4 +1443,60 @@ mod tests {
         }
         assert!(accepted > 100, "{accepted}");
     }
+
+    #[test]
+    fn direct_manifest_codec_matches_dom_parser_and_canonical_writer() {
+        let rich = concat!(
+            "schema-version 1 kind=\"package-manifest\"\n",
+            "package \"demo/tool\" publisher=\"canopa\" version=\"1.2.3-4\" architecture=\"x86_64\" requires-reboot=#true summary=\"héllo\\nworld \\\"quoted\\\" \\u{202e}\" license=\"MIT\" {\n",
+            "    require \"core/base\" version=\">=1.0.0\"\n",
+            "    provides \"virtual/tool\" version=\"1.2\"\n",
+            "    optional \"extra/plugin\" version=\">=1.0\" description=\"plugin support\"\n",
+            "    mediate \"usr/bin/editor\" group=\"editor\" priority=50\n",
+            "    dir \"usr/bin\" mode=\"0755\" owner=\"root\" group=\"root\"\n",
+            "    file \"usr/bin/tool\" sha256=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" size=42 mode=\"0755\" owner=\"root\" group=\"root\" facet=\"devel\"\n",
+            "    symlink \"usr/bin/t\" target=\"tool\" owner=\"root\" group=\"root\"\n",
+            "    hardlink \"usr/bin/t2\" target=\"usr/bin/tool\"\n",
+            "}\n",
+        );
+        // Direct parser must match full DOM parser identically.
+        let direct =
+            parse_manifest_direct(rich).expect("direct parser accepted canonical manifest");
+        let (dom, _) = super::super::parse_package(rich, |_| Ok(false), None).expect("DOM parser");
+        assert_eq!(direct, dom);
+
+        // Direct canonical writer must match KdlDocument -> canonical::write byte-for-byte.
+        let written = write_manifest_direct(&direct);
+        let reparsed_doc = KdlDocument::parse_v2(&written).expect("kdl parse of direct output");
+        assert_eq!(write(&reparsed_doc).unwrap(), written);
+        assert_eq!(parse_manifest_direct(&written).unwrap(), direct);
+
+        // Duplicate properties must be rejected by direct parser (matching DOM).
+        let dup_prop = rich.replace(
+            "mode=\"0755\" owner=\"root\"",
+            "mode=\"0755\" mode=\"0644\" owner=\"root\"",
+        );
+        assert!(parse_manifest_direct(&dup_prop).is_none());
+        assert!(super::super::parse_package(&dup_prop, |_| Ok(false), None).is_err());
+
+        // Differential fuzz over mutated manifests: whenever parse_manifest_direct
+        // returns Some(m), the DOM parser must return Ok((m, _)) with equal Manifest.
+        let mut mutator = crate::test_support::Mutator::new(42);
+        let mut direct_hits = 0usize;
+        for _ in 0..10_000 {
+            let bytes = mutator.mutate(written.as_bytes());
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Some(m) = parse_manifest_direct(text)
+            {
+                let (dom_m, _) = super::super::parse_package(text, |_| Ok(false), None)
+                    .unwrap_or_else(|e| panic!("DOM rejected what direct accepted: {e:#}\n{text}"));
+                assert_eq!(m, dom_m, "direct vs DOM mismatch on:\n{text}");
+                direct_hits += 1;
+            }
+        }
+        assert!(
+            direct_hits > 10,
+            "expected direct parser hits: {direct_hits}"
+        );
+    }
 }

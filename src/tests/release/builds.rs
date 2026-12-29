@@ -640,9 +640,11 @@ publisher "canopa" archive-build-inputs={archive} {{
         )?;
         Ok(())
     };
-    sync_sources(&work.join("wrong-sources"), 2, true)?;
-    let error = fetch(&withdrawn_cache, None).unwrap_err();
-    assert!(format!("{error:#}").contains("signed digest mismatch for source-archives"));
+    let error = sync_sources(&work.join("wrong-sources"), 2, true).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("stored and object metadata disagree"),
+        "{error:#}"
+    );
     assert!(!rebuild_cache.join("sha256").join(&source_hash).exists());
     let source_mirror = work.join("source-mirror");
     sync_sources(&source_mirror, 3, false)?;
@@ -745,7 +747,10 @@ publisher "canopa" archive-build-inputs={archive} {{
     let wrong = work.join("wrong-protected-mirror");
     sign_export(&complete_export, &wrong, 2, fresh, &anchor, &tuf_key)?;
     let error = sync_protected(&wrong).unwrap_err();
-    assert!(format!("{error:#}").contains("signed digest mismatch for source-archives"));
+    assert!(
+        format!("{error:#}").contains("stored and object metadata disagree"),
+        "{error:#}"
+    );
     assert!(!protected_cache.join("current").exists());
     fs::write(
         complete_export.join(mirror_release::INDEX_TARGET),

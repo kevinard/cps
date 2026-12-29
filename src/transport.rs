@@ -132,7 +132,6 @@ pub(crate) fn https_client() -> ClientBuilder {
         .read_timeout(READ_TIMEOUT)
         .http2_initial_stream_window_size(2 * 1024 * 1024)
         .http2_initial_connection_window_size(8 * 1024 * 1024)
-        .http2_adaptive_window(true)
 }
 
 /// Build an HTTPS client configured with optional private CA certificates,

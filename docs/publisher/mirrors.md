@@ -182,6 +182,10 @@ kilobytes regardless of repository size, while enforcing client size limits:
 **1 MiB** for `root.json` and `timestamp.json`, **16 MiB** for `snapshot`,
 `targets`, and `objects`, and **64 MiB** for `objects.index.zst`.
 
+Client caches use format v2 (`cps mirror cache v2`) to match the single
+`objects` role layout; pre-release v1 caches (which trusted the older 16
+`objects-0..f` delegations) must be cleared before syncing from a v2 mirror.
+
 To publish byte-level upgrade patches alongside full payloads, pass one or more
 `--delta-from` baseline catalogs during export:
 

@@ -1275,32 +1275,29 @@ fn store_blob(
                 );
                 systemd::validate_tmpfiles(&bytes)?;
             }
+            let rel = format!("blobs/{hash}");
             let path = parent.join(&hash);
-            let already_verified = VERIFIED_BLOBS
-                .lock()
-                .is_ok_and(|verified| verified.contains(&path));
+            let exists = repo_dir.exists(&rel);
+            let already_verified = exists
+                && VERIFIED_BLOBS
+                    .lock()
+                    .is_ok_and(|verified| verified.contains(&path));
             if !already_verified {
-                let intact = match repo_dir.optional_file(&format!("blobs/{hash}"))? {
-                    Some(existing) => {
-                        existing.metadata()?.len() == size
-                            && digest_reader(existing.take(size.saturating_add(1)))? == hash
+                let intact = if exists {
+                    match repo_dir.optional_file(&rel)? {
+                        Some(existing) => {
+                            existing.metadata()?.len() == size
+                                && digest_reader(existing.take(size.saturating_add(1)))? == hash
+                        }
+                        None => false,
                     }
-                    None => false,
+                } else {
+                    false
                 };
                 if !intact {
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                    {
-                        Ok(mut file) => file.write_all(&bytes)?,
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                            let mut temp = NamedTempFile::new_in(&parent)?;
-                            temp.write_all(&bytes)?;
-                            temp.persist(&path)?;
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
+                    let mut temp = NamedTempFile::new_in(&parent)?;
+                    temp.write_all(&bytes)?;
+                    temp.persist(&path)?;
                 }
                 if let Ok(mut verified) = VERIFIED_BLOBS.lock() {
                     verified.insert(path);
@@ -1390,17 +1387,24 @@ fn store_blob(
     if let Some(bytes) = tmpfiles_buf {
         systemd::validate_tmpfiles(&bytes)?;
     }
+    let rel = format!("blobs/{hash}");
     let path = parent.join(&hash);
-    let already_verified = VERIFIED_BLOBS
-        .lock()
-        .is_ok_and(|verified| verified.contains(&path));
+    let exists = repo_dir.exists(&rel);
+    let already_verified = exists
+        && VERIFIED_BLOBS
+            .lock()
+            .is_ok_and(|verified| verified.contains(&path));
     if !already_verified {
-        let intact = match repo_dir.optional_file(&format!("blobs/{hash}"))? {
-            Some(existing) => {
-                existing.metadata()?.len() == size
-                    && digest_reader(existing.take(size.saturating_add(1)))? == hash
+        let intact = if exists {
+            match repo_dir.optional_file(&rel)? {
+                Some(existing) => {
+                    existing.metadata()?.len() == size
+                        && digest_reader(existing.take(size.saturating_add(1)))? == hash
+                }
+                None => false,
             }
-            None => false,
+        } else {
+            false
         };
         if !intact {
             temp.persist(&path)?;

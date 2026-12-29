@@ -15,7 +15,7 @@ use crate::{
     boot::usr_index,
     image::{
         Image, Managed, Publisher, Settings, State, StateDelta, accounts,
-        root::{self, DirCache, DirSyncs, Fingerprint, ReplacementSource, Root},
+        root::{self, DirSyncs, Fingerprint, ReplacementSource, Root},
     },
     model::{Node, Recorded, copy_payload, digest_reader, validate_digest},
     parallel,
@@ -1860,7 +1860,6 @@ fn write_files(
         interrupted: staged.is_none(),
         payloads,
         syncs: DirSyncs::default(),
-        dir_cache: DirCache::default(),
         built: BTreeMap::new(),
         published: BTreeSet::new(),
         copied_from: BTreeSet::new(),
@@ -1961,7 +1960,6 @@ struct Writer<'a, F> {
     interrupted: bool,
     payloads: BTreeMap<&'a str, Fingerprint>,
     syncs: DirSyncs,
-    dir_cache: DirCache,
     /// Staging entries that hold the finished, durable objects of the
     /// current batch, by the path each one is for.
     built: BTreeMap<&'a str, String>,
@@ -2139,8 +2137,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             return Ok(());
         }
         // Taken in one parent lookup + stat, so a write before replacement shows.
-        let (identity, observed) =
-            root.inspect_with_identity_in(&write.path, &mut self.dir_cache)?;
+        let (identity, observed) = root.inspect_with_identity(&write.path)?;
         // Only restore immutable paths still owned by the pending composition.
         // Removals and edits to preserved or locally moved config remain strict.
         let before = if self.repair
@@ -2196,7 +2193,6 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             write.path
         );
         if write.removes_directory() {
-            self.dir_cache.clear();
             if root.remove_empty_dir(&write.path, &mut self.syncs)? {
                 (self.after_write)(write);
             }
@@ -2211,14 +2207,13 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                     (Node::Hardlink { .. }, None) => anyhow::bail!("missing hard link target"),
                     _ => self.source(write, None)?,
                 };
-                root.replace_in(
+                root.replace(
                     &write.path,
                     node,
                     payload,
                     self.stage.as_file(),
                     identity,
                     &mut self.syncs,
-                    &mut self.dir_cache,
                 )?;
                 self.published.insert(&write.path);
             }
@@ -2257,7 +2252,6 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
     ///   RENAME_EXCHANGE moved the old object aside: whichever object the
     ///   write wants is renamed into place.
     fn transition(&mut self, write: &'a Write, children: Vec<&'a Write>) -> Result<()> {
-        self.dir_cache.clear();
         let (root, stage) = (self.root, self.stage);
         let path = write.path.as_str();
         let into_directory = write.transition() == Some(true);

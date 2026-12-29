@@ -209,8 +209,14 @@ fn tamper_export_standalone(export: &Path, target_name: &str, bytes: &[u8]) -> R
         .iter_mut()
         .find(|r| r.target_name() == target_name)
         .with_context(|| format!("standalone target {target_name} not in objects.index.zst"))?;
-    rec.stored_sha256 = mirror_release::parse_hash_bytes(&digest(bytes))?;
-    rec.stored_length = bytes.len() as u64;
+    let new_hash = mirror_release::parse_hash_bytes(&digest(bytes))?;
+    let new_len = bytes.len() as u64;
+    rec.stored_sha256 = new_hash;
+    rec.stored_length = new_len;
+    if rec.kind == mirror_release::ObjectKind::Delta {
+        rec.obj_sha256 = new_hash;
+        rec.obj_length = new_len;
+    }
     fs::write(&idx_path, index.encode()?)?;
     Ok(())
 }

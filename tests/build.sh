@@ -667,9 +667,60 @@ PYTHON
 
 "$cps" repo export --repo release --trust-root canopa.trust.json --include-sources --output targets
 test -f "targets/source-archives-$(printf 'hello from pinned input\n' | sha256sum | cut -d' ' -f1)"
-test -f "targets/attestations-$(sha first/attestation.json)"
-cmp first/build.kdl "targets/build-inputs-$(sha first/build.kdl)"
-cmp first/templates/manifest.kdl "targets/build-inputs-$(sha first/templates/manifest.kdl)"
+python3 - "targets" "$(sha first/attestation.json)" "$(sha first/build.kdl)" "$(sha first/templates/manifest.kdl)" <<'PYTHON'
+import hashlib
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+targets = Path(sys.argv[1])
+attest_sha, build_sha, manifest_sha = sys.argv[2:5]
+
+def zstd_decompress(data: bytes) -> bytes:
+    try:
+        from compression import zstd
+        return zstd.decompress(data)
+    except ImportError:
+        return subprocess.run(["zstd", "-dc"], input=data, check=True, stdout=subprocess.PIPE).stdout
+
+raw = zstd_decompress((targets / "objects.index.zst").read_bytes())
+assert raw[:8] == b"CPSMI001", raw[:8]
+pos = 8
+(pack_count,) = struct.unpack_from("<I", raw, pos); pos += 4
+packed = {}
+for _ in range(pack_count):
+    pack_sha = raw[pos:pos + 32].hex(); pos += 32
+    pos += 16
+    (entry_count,) = struct.unpack_from("<I", raw, pos); pos += 4
+    for _ in range(entry_count):
+        kind = raw[pos]; pos += 1
+        sha = raw[pos:pos + 32].hex(); pos += 32
+        (length,) = struct.unpack_from("<Q", raw, pos); pos += 8
+        packed[(kind, sha)] = (pack_sha, length)
+
+def read_exported(kind: int, prefix: str, sha: str) -> bytes:
+    standalone = targets / f"{prefix}-{sha}"
+    if standalone.is_file():
+        return standalone.read_bytes()
+    pack_sha, expected_len = packed[(kind, sha)]
+    pack_raw = zstd_decompress((targets / f"pack-{pack_sha}.cpsp").read_bytes())
+    assert pack_raw[:8] == b"CPSP0001"
+    p = 8
+    while p < len(pack_raw):
+        ekind = pack_raw[p]; p += 1
+        esha = pack_raw[p:p + 32].hex(); p += 32
+        (elen,) = struct.unpack_from("<Q", pack_raw, p); p += 8
+        body = pack_raw[p:p + elen]; p += elen
+        if ekind == kind and esha == sha:
+            assert elen == expected_len and hashlib.sha256(body).hexdigest() == sha
+            return body
+    raise AssertionError(f"missing {prefix}-{sha} in pack-{pack_sha}.cpsp")
+
+assert read_exported(3, "attestations", attest_sha)
+assert read_exported(4, "build-inputs", build_sha) == Path("first/build.kdl").read_bytes()
+assert read_exported(4, "build-inputs", manifest_sha) == Path("first/templates/manifest.kdl").read_bytes()
+PYTHON
 test ! -e targets/publish-policy.kdl
 test ! -e targets/builder-public.der
 protected_image() {

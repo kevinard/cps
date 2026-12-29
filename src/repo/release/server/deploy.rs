@@ -396,17 +396,22 @@ impl Session {
     }
 
     /// Verify refreshed TUF metadata (root history, timestamp, snapshot,
-    /// targets, objects index, and `current` pointer) without unpacking every
+    /// targets, objects index, `current` pointer, publisher catalog trust-root
+    /// freshness, and served target presence/lengths) without unpacking every
     /// already-deployed manifest pack.
     fn verify_refresh(&self, metadata: &Path, targets: &Path) -> Result<()> {
-        let metadata = File::open(metadata)?;
-        let targets = File::open(targets)?;
+        let metadata_dir = File::open(metadata)?;
+        let targets_dir = File::open(targets)?;
         let url = |directory: &File| fd_url(directory).map(String::from);
+        let trust_key = crate::repo::read_trust_root(&self.path("trust-root.json"))?;
         let reached = super::super::client::verify_refresh_metadata(
             &self.path("bootstrap-root.json"),
-            &url(&metadata)?,
-            &url(&targets)?,
+            &url(&metadata_dir)?,
+            &url(&targets_dir)?,
+            targets,
             &self.catalog,
+            &self.publisher,
+            &trust_key,
         )
         .context("verifying the refreshed metadata as a new client")?;
         ensure!(
@@ -740,9 +745,10 @@ pub(crate) fn deploy_mirror(
             continue; // served already
         }
         let name = entry.file_name();
-        session.publish_immutable(&entry.path(), &served_targets.join(&name))?;
+        let destination = served_targets.join(&name);
+        session.publish_immutable(&entry.path(), &destination)?;
         if let Ok(name) = name.into_string() {
-            linked.push((name, Stamp::of(&entry.metadata()?)));
+            linked.push((name, Stamp::of(&destination.symlink_metadata()?)));
         }
     }
     for entry in fs::read_dir(&metadata)? {

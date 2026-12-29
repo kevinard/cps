@@ -87,7 +87,9 @@ pub(super) fn profile(
 }
 
 impl super::Image {
-    /// Authenticate one committed package against its archived signed catalog.
+    /// Authenticate one committed package against its archived signed catalog,
+    /// including the primary signed release profile and companion pin when the
+    /// image follows a release profile.
     pub(crate) fn require_catalog_admission(
         &self,
         name: &str,
@@ -99,11 +101,39 @@ impl super::Image {
             .get(&installed.published.manifest.publisher)
             .context("missing installed publisher")?;
         let settings = self.settings()?;
+        let signed = if let Some(profile_name) = publishers.release_profile() {
+            let (mut primary_catalog, primary_hash) =
+                read_primary_parts(&self.db, &settings, &publishers)?
+                    .context("missing primary publisher's catalog checkpoint")?;
+            let signed_profile = profile(
+                &mut primary_catalog,
+                primary_hash,
+                profile_name,
+                &publishers,
+                &settings,
+            )?;
+            if publishers.as_slice()[0].name == publisher.name {
+                primary_catalog.check_installed(&installed.published)?;
+                return Ok(());
+            }
+            Some(signed_profile)
+        } else {
+            None
+        };
         let checkpoint = settings
             .catalog_checkpoints
             .get(&publisher.name)
             .context("missing installed publisher's catalog checkpoint")?;
-        read_checkpoint(&self.db, publisher, checkpoint)?.check_installed(&installed.published)?;
+        let catalog = read_checkpoint(&self.db, publisher, checkpoint)?;
+        if let Some(pin) = signed.as_ref().and_then(|profile| {
+            profile
+                .companions
+                .iter()
+                .find(|pin| pin.publisher == publisher.name)
+        }) {
+            pin.check_archive(&catalog, &checkpoint.catalog)?;
+        }
+        catalog.check_installed(&installed.published)?;
         Ok(())
     }
 

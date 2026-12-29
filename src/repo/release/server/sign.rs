@@ -43,7 +43,7 @@ const MAX_ROLE_KEYS: usize = 32;
 ///
 /// Each entry is `PATH`, `file:PATH`, or `command:DESCRIPTOR`. The root
 /// metadata decides which keys belong to the targets, snapshot, and timestamp
-/// roles and how many signatures each needs. The `objects-*` delegations use
+/// roles and how many signatures each needs. The `objects` delegation uses
 /// `objects` keys with `objects_threshold`, or the first targets key when no
 /// objects keys are given.
 #[derive(Clone, Copy, Debug)]

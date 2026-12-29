@@ -47,7 +47,8 @@ pub(crate) const IMAGE_FORMAT: u32 = 1;
 // Development databases also used format 1 but did not set an application ID.
 const IMAGE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CPSI");
 /// The version of the image database's tables, in SQLite's `user_version`.
-/// A CPS that changes the tables raises it and migrates older databases.
+/// Pre-release schema v2 stores native `paths` columns and Zstandard-compressed
+/// installed manifests; pre-release v1 databases are rejected rather than migrated.
 const IMAGE_SCHEMA_VERSION: i32 = 2;
 /// The image state: the package database, transaction staging, prepared
 /// kernels and vendor configuration proposals. It is a directory of the root
@@ -1368,7 +1369,7 @@ impl Image {
         ensure!(
             schema == IMAGE_SCHEMA_VERSION,
             "image database schema version {schema} is not supported; this cps reads version \
-             {IMAGE_SCHEMA_VERSION}"
+             {IMAGE_SCHEMA_VERSION} (pre-release schema v1 images must be recreated)"
         );
         if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) {
             configure(&db)?;
@@ -1441,22 +1442,49 @@ impl Image {
             .db
             .prepare("SELECT name, sha256, explicit, document FROM installed")?;
         let mut rows = statement.query([])?;
-        let mut raw = Vec::new();
+        let mut result = BTreeMap::new();
+        let mut chunk = Vec::with_capacity(64);
+        // Decode in bounded chunks with bounded concurrency so raw compressed
+        // documents are freed promptly instead of accumulating alongside parsed
+        // manifests.
+        const CHUNK_SIZE: usize = 64;
+        const MANIFEST_DECODERS: usize = 8;
         while let Some(row) = rows.next()? {
-            raw.push((
+            chunk.push((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)? != 0,
                 row.get::<_, Vec<u8>>(3)?,
             ));
+            if chunk.len() >= CHUNK_SIZE {
+                let decoded = crate::parallel::map_on(
+                    MANIFEST_DECODERS,
+                    &chunk,
+                    |(name, sha256, explicit, doc)| {
+                        Ok((
+                            name.clone(),
+                            decode_installed_row(sha256.clone(), *explicit, doc)?,
+                        ))
+                    },
+                )?;
+                result.extend(decoded);
+                chunk.clear();
+            }
         }
-        let decoded = crate::parallel::map(&raw, |(name, sha256, explicit, doc)| {
-            Ok((
-                name.clone(),
-                decode_installed_row(sha256.clone(), *explicit, doc)?,
-            ))
-        })?;
-        Ok(decoded.into_iter().collect())
+        if !chunk.is_empty() {
+            let decoded = crate::parallel::map_on(
+                MANIFEST_DECODERS,
+                &chunk,
+                |(name, sha256, explicit, doc)| {
+                    Ok((
+                        name.clone(),
+                        decode_installed_row(sha256.clone(), *explicit, doc)?,
+                    ))
+                },
+            )?;
+            result.extend(decoded);
+        }
+        Ok(result)
     }
 
     pub(crate) fn installed_package(&self, name: &str) -> Result<Option<Installed>> {
@@ -1859,6 +1887,11 @@ impl Image {
         catalogs::verify(&tx, next)?;
         builds::save(&tx, &next.publishers, receipts)?;
         let journal_json = serde_json::to_string(journal)?;
+        ensure!(
+            journal_json.len() as u64 <= PENDING_DECOMPRESS_LIMIT,
+            "pending transaction journal ({} bytes) exceeds maximum supported size ({PENDING_DECOMPRESS_LIMIT} bytes)",
+            journal_json.len()
+        );
         let progress_json = serde_json::to_string(progress)?;
         if journal_json.len() > PENDING_COMPRESS_THRESHOLD {
             let compressed = crate::io_util::compress_bytes(journal_json.as_bytes(), 1)?;

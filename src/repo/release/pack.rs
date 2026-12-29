@@ -49,6 +49,10 @@ pub(crate) const PACK_OWN_MIN_BYTES: u64 = 128 * 1024;
 pub(crate) const PACK_COALESCE_BYTES: u64 = 512 * 1024;
 /// Target uncompressed byte budget per metadata pack.
 pub(crate) const PACK_META_TARGET_BYTES: u64 = 2 * 1024 * 1024;
+/// Protocol-level caps enforced when decoding any mirror object index.
+pub(crate) const PACK_MAX_COMPRESSED: u64 = 32 * 1024 * 1024;
+pub(crate) const PACK_MAX_UNCOMPRESSED: u64 = 64 * 1024 * 1024;
+pub(crate) const PACK_MAX_ENTRIES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -105,6 +109,21 @@ impl ObjectKind {
             Self::SourceArchives => "source-archives",
             Self::Catalogs => "catalogs",
             Self::Delta => "deltas",
+        }
+    }
+
+    fn max_packed_length(self) -> Result<u64> {
+        match self {
+            Self::Blobs => Ok(PACK_MAX_PAYLOAD),
+            Self::Manifests => Ok(crate::repo::MANIFEST_LIMIT),
+            Self::CatalogShards => Ok(crate::repo::SHARD_LIMIT),
+            Self::Attestations => Ok(crate::attestation::ATTESTATION_LIMIT),
+            Self::BuildInputs => Ok(PACK_MAX_METADATA),
+            Self::FileIndexes => Ok(crate::repo::FILE_INDEX_LIMIT),
+            Self::Catalogs => Ok(crate::repo::CATALOG_ROOT_LIMIT),
+            Self::SourceArchives | Self::Delta => {
+                bail!("{} objects cannot appear inside a pack", self.dir())
+            }
         }
     }
 }
@@ -298,7 +317,128 @@ impl MirrorIndex {
             });
         }
         ensure!(cursor.0.is_empty(), "trailing bytes in mirror object index");
-        Ok(Self { packs, standalone })
+        let index = Self { packs, standalone };
+        index.validate()?;
+        Ok(index)
+    }
+
+    /// Enforce protocol bounds and internal consistency on a decoded index.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let mut seen_objects: HashSet<(ObjectKind, [u8; 32])> = HashSet::new();
+        let mut seen_packs: HashSet<[u8; 32]> = HashSet::new();
+        let mut seen_deltas: HashSet<&str> = HashSet::new();
+        for pack in &self.packs {
+            ensure!(
+                seen_packs.insert(pack.sha256),
+                "duplicate pack {} in mirror object index",
+                hex::encode(pack.sha256)
+            );
+            ensure!(
+                !pack.entries.is_empty(),
+                "empty pack {} in mirror object index",
+                hex::encode(pack.sha256)
+            );
+            ensure!(
+                pack.entries.len() <= PACK_MAX_ENTRIES,
+                "pack {} exceeds {PACK_MAX_ENTRIES} entries",
+                hex::encode(pack.sha256)
+            );
+            ensure!(
+                pack.length > 0 && pack.length <= PACK_MAX_COMPRESSED,
+                "pack {} compressed length {} outside 1..={PACK_MAX_COMPRESSED}",
+                hex::encode(pack.sha256),
+                pack.length
+            );
+            ensure!(
+                pack.uncompressed_length <= PACK_MAX_UNCOMPRESSED,
+                "pack {} uncompressed length {} exceeds {PACK_MAX_UNCOMPRESSED}",
+                hex::encode(pack.sha256),
+                pack.uncompressed_length
+            );
+            let mut expected_uncompressed = PACK_MAGIC.len() as u64;
+            for entry in &pack.entries {
+                let max_len = entry.kind.max_packed_length()?;
+                ensure!(
+                    entry.length <= max_len,
+                    "pack {} entry {}/{} length {} exceeds {max_len}",
+                    hex::encode(pack.sha256),
+                    entry.kind.dir(),
+                    hex::encode(entry.sha256),
+                    entry.length
+                );
+                expected_uncompressed = expected_uncompressed
+                    .checked_add(41)
+                    .and_then(|n| n.checked_add(entry.length))
+                    .context("pack uncompressed length overflow")?;
+                ensure!(
+                    seen_objects.insert((entry.kind, entry.sha256)),
+                    "duplicate object {}/{} in mirror object index",
+                    entry.kind.dir(),
+                    hex::encode(entry.sha256)
+                );
+            }
+            ensure!(
+                expected_uncompressed == pack.uncompressed_length,
+                "pack {} uncompressed length {} does not match entries total {}",
+                hex::encode(pack.sha256),
+                pack.uncompressed_length,
+                expected_uncompressed
+            );
+        }
+        for item in &self.standalone {
+            if item.kind == ObjectKind::Delta {
+                let name = item
+                    .delta_name
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+                    .context("delta entry missing name in mirror object index")?;
+                ensure!(
+                    seen_deltas.insert(name),
+                    "duplicate delta {name} in mirror object index"
+                );
+                ensure!(
+                    !item.compressed,
+                    "delta {name} cannot set compressed flag in mirror object index"
+                );
+                ensure!(
+                    item.stored_sha256 == item.obj_sha256 && item.stored_length == item.obj_length,
+                    "delta {name} stored and object metadata disagree"
+                );
+            } else {
+                ensure!(
+                    item.delta_name.is_none(),
+                    "non-delta object {}/{} has delta name in mirror object index",
+                    item.kind.dir(),
+                    hex::encode(item.obj_sha256)
+                );
+                ensure!(
+                    seen_objects.insert((item.kind, item.obj_sha256)),
+                    "duplicate object {}/{} in mirror object index",
+                    item.kind.dir(),
+                    hex::encode(item.obj_sha256)
+                );
+                if item.compressed {
+                    ensure!(
+                        item.kind == ObjectKind::Blobs,
+                        "only blobs can be stored compressed in mirror object index"
+                    );
+                    ensure!(
+                        item.stored_length > 0 && item.stored_length < item.obj_length,
+                        "invalid compressed length for blobs/{}",
+                        hex::encode(item.obj_sha256)
+                    );
+                } else {
+                    ensure!(
+                        item.stored_sha256 == item.obj_sha256
+                            && item.stored_length == item.obj_length,
+                        "uncompressed object {}/{} stored and object metadata disagree",
+                        item.kind.dir(),
+                        hex::encode(item.obj_sha256)
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn lookup(self) -> Result<MirrorIndexLookup> {
@@ -555,14 +695,17 @@ pub(crate) fn write_pack(
     Ok((record, final_path))
 }
 
+/// Distinguishes corrupt mirror pack streams (retryable against another mirror
+/// and classifiable as security/mirror corruption) from local filesystem I/O
+/// errors such as `ENOSPC`, `EACCES`, or `EROFS`.
+pub(crate) enum ExtractError {
+    Mirror(anyhow::Error),
+    Local(anyhow::Error),
+}
+
 /// Streaming writer that parses the decompressed pack stream on the fly,
 /// verifies every entry's header and SHA-256, and writes only wanted entries
-/// directly into `repo/<kind>/<hash>`.
-///
-/// Entries up to [`PACK_MAX_METADATA`] (which covers 100% of pack entries) are
-/// buffered and SHA-256 verified in memory first, then written in one direct
-/// syscall when the target does not exist (falling back to atomic tempfile
-/// replacement only when repairing an existing file).
+/// atomically (`0o600` tempfile + rename) into `repo/<kind>/<hash>`.
 struct PackExtractWriter<'a> {
     pack: &'a PackRecord,
     wanted: &'a HashSet<(ObjectKind, [u8; 32])>,
@@ -570,6 +713,7 @@ struct PackExtractWriter<'a> {
     state: ExtractState,
     entry_idx: usize,
     entry_buf: Vec<u8>,
+    local_error: Option<io::Error>,
 }
 
 enum ExtractState {
@@ -594,16 +738,10 @@ fn persist_verified_bytes(
 ) -> io::Result<()> {
     let parent = repo.join(kind.dir());
     let dest = parent.join(hex::encode(hash));
-    match OpenOptions::new().write(true).create_new(true).open(&dest) {
-        Ok(mut file) => file.write_all(bytes),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let mut temp = NamedTempFile::new_in(&parent)?;
-            temp.write_all(bytes)?;
-            temp.persist(dest).map_err(|e| e.error)?;
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
+    let mut temp = NamedTempFile::new_in(&parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
 }
 
 impl<'a> PackExtractWriter<'a> {
@@ -619,7 +757,13 @@ impl<'a> PackExtractWriter<'a> {
             state: ExtractState::Magic([0; 8], 0),
             entry_idx: 0,
             entry_buf: Vec::new(),
+            local_error: None,
         }
+    }
+
+    fn record_local(&mut self, err: io::Error) -> io::Error {
+        self.local_error = Some(err);
+        io::Error::other("local pack extraction write failed")
     }
 
     fn start_next_header(&mut self) {
@@ -682,15 +826,20 @@ impl Write for PackExtractWriter<'_> {
                             if actual != hash {
                                 return Err(io::Error::other("empty pack entry digest mismatch"));
                             }
-                            if is_wanted {
-                                persist_verified_bytes(self.repo, kind, hash, &[])?;
+                            if is_wanted
+                                && let Err(err) = persist_verified_bytes(self.repo, kind, hash, &[])
+                            {
+                                return Err(self.record_local(err));
                             }
                             self.start_next_header();
                         } else {
                             let buffered = is_wanted && len <= PACK_MAX_METADATA;
                             let temp = if is_wanted && !buffered {
                                 let parent = self.repo.join(kind.dir());
-                                Some(NamedTempFile::new_in(&parent)?)
+                                match NamedTempFile::new_in(&parent) {
+                                    Ok(temp) => Some(temp),
+                                    Err(err) => return Err(self.record_local(err)),
+                                }
                             } else {
                                 None
                             };
@@ -722,8 +871,10 @@ impl Write for PackExtractWriter<'_> {
                     hasher.update(chunk);
                     if *buffered {
                         self.entry_buf.extend_from_slice(chunk);
-                    } else if let Some(file) = temp.as_mut() {
-                        file.write_all(chunk)?;
+                    } else if let Some(file) = temp.as_mut()
+                        && let Err(err) = file.write_all(chunk)
+                    {
+                        return Err(self.record_local(err));
                     }
                     *remaining -= take as u64;
                     buf = &buf[take..];
@@ -738,10 +889,16 @@ impl Write for PackExtractWriter<'_> {
                         let kind = *kind;
                         let hash = *expected_hash;
                         if *buffered {
-                            persist_verified_bytes(self.repo, kind, hash, &self.entry_buf)?;
+                            if let Err(err) =
+                                persist_verified_bytes(self.repo, kind, hash, &self.entry_buf)
+                            {
+                                return Err(self.record_local(err));
+                            }
                         } else if let Some(temp) = temp.take() {
                             let dest = self.repo.join(kind.dir()).join(hex::encode(hash));
-                            temp.persist(dest).map_err(|e| e.error)?;
+                            if let Err(err) = temp.persist(dest) {
+                                return Err(self.record_local(err.error));
+                            }
                         }
                         self.start_next_header();
                     }
@@ -759,28 +916,31 @@ impl Write for PackExtractWriter<'_> {
     }
 }
 
-/// Verify a compressed pack stream against `pack`'s outer SHA-256 and length
-/// (when `verify_outer` is true), decompress it in a single streaming pass with
-/// the thread-local Zstandard decoder, verify every entry's header and SHA-256,
-/// and write only entries present in `wanted` into `repo/<kind>/<hash>`.
+/// Like [`extract_pack`], for callers that already verified the compressed
+/// pack's exact length and SHA-256 while receiving it. Distinguishes mirror
+/// corruption from local filesystem errors.
+pub(crate) fn extract_verified_pack(
+    compressed: impl Read,
+    pack: &PackRecord,
+    wanted: &HashSet<(ObjectKind, [u8; 32])>,
+    repo: &Path,
+) -> std::result::Result<(), ExtractError> {
+    extract_pack_inner(compressed, pack, wanted, repo, false)
+}
+
+/// Verify a compressed pack stream against `pack`'s outer SHA-256 and length,
+/// decompress it in a single streaming pass with the thread-local Zstandard
+/// decoder, verify every entry's header and SHA-256, and write only entries
+/// present in `wanted` into `repo/<kind>/<hash>`.
 pub(crate) fn extract_pack(
     compressed: impl Read,
     pack: &PackRecord,
     wanted: &HashSet<(ObjectKind, [u8; 32])>,
     repo: &Path,
 ) -> Result<()> {
-    extract_pack_inner(compressed, pack, wanted, repo, true)
-}
-
-/// Like [`extract_pack`], for callers that already verified the compressed
-/// pack's exact length and SHA-256 while receiving it.
-pub(crate) fn extract_verified_pack(
-    compressed: impl Read,
-    pack: &PackRecord,
-    wanted: &HashSet<(ObjectKind, [u8; 32])>,
-    repo: &Path,
-) -> Result<()> {
-    extract_pack_inner(compressed, pack, wanted, repo, false)
+    extract_pack_inner(compressed, pack, wanted, repo, true).map_err(|err| match err {
+        ExtractError::Mirror(e) | ExtractError::Local(e) => e,
+    })
 }
 
 fn extract_pack_inner(
@@ -789,29 +949,37 @@ fn extract_pack_inner(
     wanted: &HashSet<(ObjectKind, [u8; 32])>,
     repo: &Path,
     verify_outer: bool,
-) -> Result<()> {
+) -> std::result::Result<(), ExtractError> {
     let mut writer = PackExtractWriter::new(pack, wanted, repo);
-    if verify_outer {
+    let decompress_res = if verify_outer {
         let mut hashing = Hashing::new(compressed.take(pack.length.saturating_add(1)));
-        crate::io_util::decompress_stream(
+        let res = crate::io_util::decompress_stream(
             &mut hashing,
             &mut writer,
             Some(PAYLOAD_ZSTD_WINDOW_LOG),
             pack.uncompressed_length,
             true,
         )
-        .with_context(|| format!("decompressing pack {}", pack.target_name()))?;
-        // Drain any trailing byte to catch oversized compressed input.
-        with_io_buf(|buf| -> io::Result<()> {
-            while hashing.read(buf)? != 0 {}
-            Ok(())
-        })?;
-        let outer = hashing.finish();
-        ensure!(
-            outer.length == pack.length && outer.sha256 == hex::encode(pack.sha256),
-            "pack {} length or digest mismatch",
-            pack.target_name()
-        );
+        .with_context(|| format!("decompressing pack {}", pack.target_name()));
+        if res.is_ok() {
+            // Drain any trailing byte to catch oversized compressed input.
+            if let Err(err) = with_io_buf(|buf| -> io::Result<()> {
+                while hashing.read(buf)? != 0 {}
+                Ok(())
+            }) {
+                return Err(ExtractError::Local(
+                    anyhow::Error::new(err).context(format!("reading pack {}", pack.target_name())),
+                ));
+            }
+            let outer = hashing.finish();
+            if outer.length != pack.length || outer.sha256 != hex::encode(pack.sha256) {
+                return Err(ExtractError::Mirror(anyhow::anyhow!(
+                    "pack {} length or digest mismatch",
+                    pack.target_name()
+                )));
+            }
+        }
+        res
     } else {
         let mut bounded = compressed.take(pack.length);
         crate::io_util::decompress_stream(
@@ -821,9 +989,17 @@ fn extract_pack_inner(
             pack.uncompressed_length,
             true,
         )
-        .with_context(|| format!("decompressing pack {}", pack.target_name()))?;
+        .with_context(|| format!("decompressing pack {}", pack.target_name()))
+    };
+    if let Err(err) = decompress_res {
+        if let Some(local) = writer.local_error.take() {
+            return Err(ExtractError::Local(anyhow::Error::new(local).context(
+                format!("writing extracted entries from {}", pack.target_name()),
+            )));
+        }
+        return Err(ExtractError::Mirror(err));
     }
-    writer.finish()
+    writer.finish().map_err(ExtractError::Mirror)
 }
 
 /// Verify an existing served pack file's outer digest and every entry inside it.
@@ -874,15 +1050,17 @@ mod tests {
         let (pack, pack_path) = write_pack(&repo_dir, entries, &stage, PACK_PAYLOAD_ZSTD_LEVEL)?;
         verify_pack_file(File::open(&pack_path)?, &pack)?;
 
+        let data_c = b"standalone blob payload\n".repeat(16);
+        let hash_c = crate::model::digest(&data_c);
         let index = MirrorIndex {
             packs: vec![pack.clone()],
             standalone: vec![StandaloneRecord {
                 kind: ObjectKind::Blobs,
                 delta_name: None,
-                obj_sha256: parse_hash_bytes(&hash_a)?,
-                obj_length: data_a.len() as u64,
-                stored_sha256: parse_hash_bytes(&hash_a)?,
-                stored_length: data_a.len() as u64,
+                obj_sha256: parse_hash_bytes(&hash_c)?,
+                obj_length: data_c.len() as u64,
+                stored_sha256: parse_hash_bytes(&hash_c)?,
+                stored_length: data_c.len() as u64,
                 compressed: false,
             }],
         };
@@ -909,10 +1087,99 @@ mod tests {
         let mid = flipped.len() / 2;
         flipped[mid] ^= 1;
         assert!(extract_pack(flipped.as_slice(), &pack, &wanted, &cache).is_err());
-        // A pack whose decompressed entry mismatches its signed index record is rejected.
+        // A pack whose decompressed entry mismatches its signed index record is rejected as Mirror.
         let mut forged_record = pack.clone();
         forged_record.entries[0].sha256[0] ^= 1;
-        assert!(extract_verified_pack(raw.as_slice(), &forged_record, &wanted, &cache).is_err());
+        assert!(matches!(
+            extract_verified_pack(raw.as_slice(), &forged_record, &wanted, &cache),
+            Err(ExtractError::Mirror(_))
+        ));
+        // A missing destination directory is reported as Local, never Mirror.
+        let missing = dir.path().join("does-not-exist");
+        assert!(matches!(
+            extract_verified_pack(raw.as_slice(), &pack, &wanted, &missing),
+            Err(ExtractError::Local(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_index_validation_rejects_malformed_records() -> Result<()> {
+        let hash_a = [0x11u8; 32];
+        let hash_b = [0x22u8; 32];
+        let valid_pack = PackRecord {
+            sha256: [0xaa; 32],
+            length: 100,
+            uncompressed_length: 8 + 41 + 10,
+            entries: vec![PackEntry {
+                kind: ObjectKind::Blobs,
+                sha256: hash_a,
+                length: 10,
+            }],
+        };
+
+        // Duplicate object between pack and standalone.
+        let dup = MirrorIndex {
+            packs: vec![valid_pack.clone()],
+            standalone: vec![StandaloneRecord {
+                kind: ObjectKind::Blobs,
+                delta_name: None,
+                obj_sha256: hash_a,
+                obj_length: 10,
+                stored_sha256: hash_a,
+                stored_length: 10,
+                compressed: false,
+            }],
+        };
+        assert!(MirrorIndex::decode(&dup.encode()?).is_err());
+
+        // Mismatched uncompressed_length vs entries sum.
+        let mut bad_sum = valid_pack.clone();
+        bad_sum.uncompressed_length += 1;
+        let bad_sum_idx = MirrorIndex {
+            packs: vec![bad_sum],
+            standalone: vec![],
+        };
+        assert!(MirrorIndex::decode(&bad_sum_idx.encode()?).is_err());
+
+        // Oversized compressed pack.
+        let mut oversized = valid_pack;
+        oversized.length = PACK_MAX_COMPRESSED + 1;
+        let oversized_idx = MirrorIndex {
+            packs: vec![oversized],
+            standalone: vec![],
+        };
+        assert!(MirrorIndex::decode(&oversized_idx.encode()?).is_err());
+
+        // Uncompressed standalone with mismatched stored_sha256.
+        let bad_raw = MirrorIndex {
+            packs: vec![],
+            standalone: vec![StandaloneRecord {
+                kind: ObjectKind::Blobs,
+                delta_name: None,
+                obj_sha256: hash_a,
+                obj_length: 10,
+                stored_sha256: hash_b,
+                stored_length: 10,
+                compressed: false,
+            }],
+        };
+        assert!(MirrorIndex::decode(&bad_raw.encode()?).is_err());
+
+        // Compressed flag on non-Blob standalone.
+        let bad_flag = MirrorIndex {
+            packs: vec![],
+            standalone: vec![StandaloneRecord {
+                kind: ObjectKind::Manifests,
+                delta_name: None,
+                obj_sha256: hash_a,
+                obj_length: 100,
+                stored_sha256: hash_b,
+                stored_length: 50,
+                compressed: true,
+            }],
+        };
+        assert!(MirrorIndex::decode(&bad_flag.encode()?).is_err());
         Ok(())
     }
 }

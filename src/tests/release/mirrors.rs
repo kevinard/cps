@@ -1698,8 +1698,8 @@ fn tuf_cache_rejects_corruption_replay_and_expiry() -> Result<()> {
     let current = fs::read(cache.join("current"))?;
     let checkpoint = fs::read(cache.join(".tuf/trusted/timestamp.json"))?;
     let record = fs::read_to_string(&origin)?;
-    let unversioned = record.strip_prefix("cps mirror cache v1\n").unwrap();
-    let wrong_version = record.replacen("v1", "v2", 1);
+    let unversioned = record.strip_prefix("cps mirror cache v2\n").unwrap();
+    let wrong_version = record.replacen("v2", "v1", 1);
     for invalid in [unversioned, &wrong_version] {
         fs::write(&origin, invalid)?;
         let error = refresh(&rotated).unwrap_err();

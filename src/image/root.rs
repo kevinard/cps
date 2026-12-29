@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{Read, Seek, Write},
@@ -45,21 +45,6 @@ pub(crate) struct Root {
 struct Labeler {
     base: File,
     loaded: Mutex<Option<Option<Arc<Labels>>>>,
-}
-
-/// Cache of open parent directory descriptors for batched writes against a
-/// [`Root`]. Invalidate whenever a directory is removed or transitions type.
-#[derive(Default)]
-pub(crate) struct DirCache {
-    dirs: HashMap<String, File>,
-}
-
-const DIR_CACHE_LIMIT: usize = 256;
-
-impl DirCache {
-    pub(crate) fn clear(&mut self) {
-        self.dirs.clear();
-    }
 }
 
 pub(crate) enum ReplacementSource<'a> {
@@ -785,38 +770,19 @@ impl Root {
             .with_context(|| format!("inspecting {path}"))
     }
 
-    fn parent_cached<'a, 'c>(
-        &'c self,
-        path: &'a str,
-        cache: &'c mut DirCache,
-    ) -> rustix::io::Result<(&'c File, &'a str)> {
-        let Some((parent, leaf)) = path.rsplit_once('/') else {
-            return Ok((&self.file, path));
-        };
-        if !cache.dirs.contains_key(parent) {
-            if cache.dirs.len() >= DIR_CACHE_LIMIT {
-                cache.dirs.clear();
-            }
-            let dir = self.open_relative(parent, OFlags::RDONLY | OFlags::DIRECTORY)?;
-            cache.dirs.insert(parent.to_owned(), dir);
-        }
-        Ok((cache.dirs.get(parent).expect("cached parent"), leaf))
-    }
-
     /// Inspect `path` and also return its [`Identity`] in a single parent lookup
-    /// and `statat` call, reusing open parent descriptors from `cache`.
-    pub(crate) fn inspect_with_identity_in(
+    /// and `statat` call beneath this root.
+    pub(crate) fn inspect_with_identity(
         &self,
         path: &str,
-        cache: &mut DirCache,
     ) -> Result<(Option<Identity>, Option<Node>)> {
         validate_path(path)?;
-        let (parent, leaf) = match self.parent_cached(path, cache) {
+        let (parent, leaf) = match self.parent(path) {
             Ok(entry) => entry,
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok((None, None)),
             Err(err) => return Err(err).with_context(|| format!("inspecting {path}")),
         };
-        self.inspect_entry(parent, leaf, path, None, false)
+        self.inspect_entry(&parent, leaf, path, None, false)
             .with_context(|| format!("inspecting {path}"))
     }
 
@@ -998,24 +964,9 @@ impl Root {
         expected: Option<Identity>,
         syncs: &mut DirSyncs,
     ) -> Result<()> {
-        let mut cache = DirCache::default();
-        self.replace_in(path, node, payload, staging, expected, syncs, &mut cache)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn replace_in(
-        &self,
-        path: &str,
-        node: &Node,
-        payload: Option<ReplacementSource<'_>>,
-        staging: &File,
-        expected: Option<Identity>,
-        syncs: &mut DirSyncs,
-        cache: &mut DirCache,
-    ) -> Result<()> {
         validate_path(path)?;
         let retired = RETIRED;
-        let (parent, leaf) = self.parent_cached(path, cache)?;
+        let (parent, leaf) = self.parent(path)?;
         syncs.parent_of(path);
         syncs.staging = true;
         // For new paths, a pre-built durable object can be renamed directly
@@ -1031,7 +982,7 @@ impl Root {
                 self.stage_object(staging, WRITING, path, node, payload)?;
                 WRITING
             };
-            renameat_with(staging, temp, parent, leaf, RenameFlags::NOREPLACE)
+            renameat_with(staging, temp, &parent, leaf, RenameFlags::NOREPLACE)
                 .with_context(|| format!("publishing new path {path}"))?;
             return Ok(());
         };
@@ -1039,7 +990,7 @@ impl Root {
         self.stage_object(staging, TEMP, path, node, payload)?;
         remove_entry(staging, retired)?;
         let exchanged = !exchange_unsupported()
-            && match renameat_with(staging, TEMP, parent, leaf, RenameFlags::EXCHANGE) {
+            && match renameat_with(staging, TEMP, &parent, leaf, RenameFlags::EXCHANGE) {
                 Ok(()) => true,
                 Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => false,
                 Err(error) => return Err(error).with_context(|| format!("replacing {path}")),
@@ -1049,18 +1000,18 @@ impl Root {
         } else {
             // Without RENAME_EXCHANGE, keep a link to the replaced object
             // first, so the path never goes missing.
-            linkat(parent, leaf, staging, retired, AtFlags::empty())
+            linkat(&parent, leaf, staging, retired, AtFlags::empty())
                 .with_context(|| format!("keeping the replaced object at {path}"))?;
-            renameat(staging, TEMP, parent, leaf)?;
+            renameat(staging, TEMP, &parent, leaf)?;
         }
         if statat(staging, retired, AtFlags::SYMLINK_NOFOLLOW).map(|info| Identity::of(&info))?
             != expected
         {
             if exchanged {
-                renameat_with(staging, retired, parent, leaf, RenameFlags::EXCHANGE)?;
+                renameat_with(staging, retired, &parent, leaf, RenameFlags::EXCHANGE)?;
                 remove_entry(staging, retired)?;
             } else {
-                renameat(staging, retired, parent, leaf)?;
+                renameat(staging, retired, &parent, leaf)?;
             }
             return Err(PathChanged(path.to_owned()).into());
         }
@@ -1309,13 +1260,15 @@ impl Root {
                 };
                 // Link the checked descriptor, so the target path cannot be
                 // substituted between verification and materialization.
-                linkat(
-                    CWD,
-                    Self::fd_path(&source),
-                    staging,
-                    name,
-                    AtFlags::SYMLINK_FOLLOW,
-                )?;
+                let source_path = Self::fd_path(&source);
+                match linkat(CWD, &source_path, staging, name, AtFlags::SYMLINK_FOLLOW) {
+                    Ok(()) => {}
+                    Err(Errno::EXIST) => {
+                        remove_entry(staging, name)?;
+                        linkat(CWD, &source_path, staging, name, AtFlags::SYMLINK_FOLLOW)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             Node::Special => anyhow::bail!("cannot materialize special file {path}"),
         }
@@ -2130,6 +2083,35 @@ mod tests {
             assert_eq!(root.inspect("dir")?, Some(after.clone()));
             assert!(!root.repair_directory("dir", &before, &after)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hardlink_replace_recovers_from_stale_staging_entry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("root"))?;
+        fs::create_dir(temp.path().join("stage"))?;
+        fs::write(temp.path().join("root/target"), b"shared")?;
+        // Simulate an interrupted hardlink write that left `WRITING` behind in staging.
+        fs::hard_link(
+            temp.path().join("root/target"),
+            temp.path().join("stage").join(WRITING),
+        )?;
+        let root = Root::open(&temp.path().join("root"))?;
+        let stage = Root::open(&temp.path().join("stage"))?;
+        let source = root.file("target")?;
+        let mut syncs = DirSyncs::default();
+        root.replace(
+            "alias",
+            &Node::Hardlink {
+                target: "target".to_owned(),
+            },
+            Some(ReplacementSource::Staged(source)),
+            stage.as_file(),
+            None,
+            &mut syncs,
+        )?;
+        assert!(root.shares_inode("alias", &root.file("target")?)?);
         Ok(())
     }
 }
