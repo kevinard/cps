@@ -1846,6 +1846,18 @@ fn write_files(
         };
         payloads.insert(sha256.as_str(), fingerprint);
     }
+    // Only a transaction that is being resumed or undone finds payloads that
+    // another process staged. That process may have left objects it built.
+    let interrupted = staged.is_none();
+    if interrupted {
+        for entry in std::fs::read_dir(Root::fd_path(stage.as_file()))? {
+            if let Ok(name) = entry?.file_name().into_string()
+                && name.starts_with(BUILT)
+            {
+                stage.remove_staged(&name)?;
+            }
+        }
+    }
     let Target { paths, generated } = target;
     let mut writer = Writer {
         root,
@@ -1853,9 +1865,7 @@ fn write_files(
         paths,
         generated,
         repair,
-        // Only a transaction that is being resumed or undone finds payloads
-        // that another process staged.
-        interrupted: staged.is_none(),
+        interrupted,
         payloads,
         syncs: DirSyncs::default(),
         built: BTreeMap::new(),
@@ -1908,6 +1918,9 @@ const FEW: usize = 32;
 /// extra space until they are published where files cannot share blocks.
 const BATCH_WRITES: usize = 4096;
 const BATCH_BYTES: u64 = 512 << 20;
+
+/// The prefix of the staging entries of objects built in a batch.
+const BUILT: &str = "built-";
 
 /// How many of `writes`, at least one, to build before publishing any.
 fn batch_length(writes: &[Write]) -> usize {
@@ -1970,7 +1983,7 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
                 continue;
             }
             let payload = self.source(write, None)?;
-            let name = format!("built-{}", self.built.len());
+            let name = format!("{BUILT}{}", self.built.len());
             self.root
                 .build_object(self.stage.as_file(), &name, &write.path, node, payload)?;
             self.built.insert(&write.path, name);

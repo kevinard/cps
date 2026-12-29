@@ -207,9 +207,11 @@ impl<W: Write> Write for Hashing<W> {
 fn copy_buffered(source: &mut impl Read, destination: &mut impl Write) -> io::Result<()> {
     let mut buffer = vec![0; 128 * 1024];
     loop {
-        match source.read(&mut buffer)? {
-            0 => return Ok(()),
-            count => destination.write_all(&buffer[..count])?,
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => destination.write_all(&buffer[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }

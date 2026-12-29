@@ -132,7 +132,7 @@ impl Stamp {
 
     /// Whether both are the same file with the same contents, although hard
     /// links to it may have come and gone.
-    fn same_file(&self, other: &Self) -> bool {
+    pub(super) fn same_file(&self, other: &Self) -> bool {
         let key = |stamp: &Self| (stamp.0, stamp.1, stamp.2, stamp.3, stamp.4);
         key(self) == key(other)
     }
@@ -163,15 +163,19 @@ impl Verified {
     }
 
     /// Record files of the served directory `targets`, each with its stamp
-    /// from when it was checked. A file replaced since then is left out, so
-    /// the next run checks it.
+    /// from when it was checked, so that the next run checks any that changed
+    /// since. Only files that this run hard-linked, in `linked`, may have
+    /// another change time by now.
     pub(crate) fn record(
         path: &Path,
         targets: &Path,
-        checked: impl IntoIterator<Item = (String, Stamp)>,
+        reused: impl IntoIterator<Item = (String, Stamp)>,
+        linked: impl IntoIterator<Item = (String, Stamp)>,
     ) -> Result<()> {
-        let mut verified = Self::default();
-        for (name, checked) in checked {
+        let mut verified = Self {
+            targets: reused.into_iter().collect(),
+        };
+        for (name, checked) in linked {
             let Ok(metadata) = targets.join(&name).symlink_metadata() else {
                 continue;
             };

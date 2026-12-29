@@ -2192,7 +2192,7 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
             Ok((name, mirror_release::Stamp::of(&metadata)))
         })
         .collect::<Result<Vec<_>>>()?;
-    mirror_release::Verified::record(&record, &targets, stamps.clone())?;
+    mirror_release::Verified::record(&record, &targets, stamps.clone(), [])?;
     assert_eq!(export_again("recorded")?, objects);
     let payload = format!("blobs-{}", digest(b"short"));
     let path = targets.join(format!("{}.{payload}", digest(b"short")));
@@ -2201,7 +2201,7 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
     others.remove(&payload);
     assert_eq!(export_again("changed")?, others);
     // Nor does it take in a file that changed between the check and the record.
-    mirror_release::Verified::record(&record, &targets, stamps)?;
+    mirror_release::Verified::record(&record, &targets, [], stamps)?;
     assert_eq!(export_again("changed-before-the-record")?, others);
     let damaged = reuse("damaged", &|bytes| {
         if let Some(byte) = bytes.last_mut() {

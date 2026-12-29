@@ -706,11 +706,12 @@ pub(crate) fn deploy_mirror(
     // An immutable name must never lead to a file that a power loss truncated
     // or left unreadable.
     session.batch.sync()?;
-    // The served files with their stamps from when they were checked here.
-    let mut verified: Vec<_> = checked
+    // Target files with their stamps from when they were checked here.
+    let reused: Vec<_> = checked
         .into_iter()
         .filter_map(|(name, target)| Some((format!("{}.{name}", target.sha256), target.served?.1)))
         .collect();
+    let mut linked = Vec::new();
     for entry in fs::read_dir(&signed_targets)? {
         let entry = entry?;
         if entry.file_type()?.is_symlink() {
@@ -719,7 +720,7 @@ pub(crate) fn deploy_mirror(
         let name = entry.file_name();
         session.publish_immutable(&entry.path(), &served_targets.join(&name))?;
         if let Ok(name) = name.into_string() {
-            verified.push((name, Stamp::of(&entry.metadata()?)));
+            linked.push((name, Stamp::of(&entry.metadata()?)));
         }
     }
     for entry in fs::read_dir(&metadata)? {
@@ -752,6 +753,16 @@ pub(crate) fn deploy_mirror(
     for directory in [&served_targets, &served_metadata, mirror] {
         File::open(directory)?.sync_all()?;
     }
+    // Reused targets were checked in place, so make sure that they still are.
+    for (name, stamp) in &reused {
+        ensure!(
+            served_targets
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|metadata| Stamp::of(&metadata).same_file(stamp)),
+            "served target {name} was removed or replaced during the deployment; deploy again"
+        );
+    }
     session.replace(
         &metadata.join("timestamp.json"),
         &served_metadata.join("timestamp.json"),
@@ -775,7 +786,7 @@ pub(crate) fn deploy_mirror(
         .stage
         .close()
         .map_err(Into::into)
-        .and_then(|()| Verified::record(&served_record, &served_targets, verified))
+        .and_then(|()| Verified::record(&served_record, &served_targets, reused, linked))
     {
         eprintln!("warning: the next deployment will check every served file: {error:#}");
     }

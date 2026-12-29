@@ -87,7 +87,7 @@ pub(crate) fn cache_sources(recipe: &Path, cache: &Path, input: SourceInput<'_>)
             // only after a failure.
             let mut failures = Vec::new();
             for url in urls {
-                match fetch_url(runtime, client, *budget, url, temp.as_file_mut(), pin) {
+                match fetch_url(runtime, client, budget, url, temp.as_file_mut(), pin) {
                     Ok(()) => {
                         failures.clear();
                         break;
@@ -204,7 +204,7 @@ enum DownloadError {
 fn fetch_url(
     runtime: &Runtime,
     client: &Client,
-    budget: TransferBudget,
+    budget: &TransferBudget,
     url: &Url,
     file: &mut File,
     pin: &FileDigest,
@@ -297,14 +297,14 @@ impl From<TransferError> for DownloadError {
 
 async fn download(
     client: &Client,
-    budget: TransferBudget,
+    budget: &TransferBudget,
     url: &Url,
     file: &mut File,
     pin: &FileDigest,
 ) -> std::result::Result<(), DownloadError> {
     let response = transport::send(
         client.get(url.clone()).header(ACCEPT_ENCODING, "identity"),
-        Some(&budget),
+        Some(budget),
     )
     .await?;
     let status = response.status();
@@ -330,7 +330,7 @@ async fn download(
     }
     let mut hasher = Sha256::new();
     let mut written = 0u64;
-    transport::stream_body::<DownloadError>(response, Some(&budget), Some(pin.size), |chunk| {
+    transport::stream_body::<DownloadError>(response, Some(budget), Some(pin.size), |chunk| {
         file.write_all(chunk)
             .map_err(|err| DownloadError::Permanent(err.into()))?;
         hasher.update(chunk);

@@ -2000,7 +2000,7 @@ fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<()> {
 }
 
 /// Store a content-addressed publication object. Objects are written without
-/// a per-object fsync: [`sync_objects`] makes a publication's objects durable
+/// a per-object fsync: [`Batch`] makes a publication's objects durable
 /// at once, before the signed root that references them.
 fn store(repo: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     let hash = digest(bytes);

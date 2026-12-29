@@ -463,7 +463,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
     let recorded = stage
         .close()
         .map_err(anyhow::Error::from)
-        .and_then(|()| Verified::record(&record, &web.join("targets"), checked));
+        .and_then(|()| Verified::record(&record, &web.join("targets"), [], checked));
     if let Err(error) = recorded {
         eprintln!("Warning: recording the verified targets: {error:#}");
     }

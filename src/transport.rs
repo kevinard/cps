@@ -5,6 +5,10 @@ use std::{
     io::{self, Read},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -234,7 +238,8 @@ fn read_bounded_file(path: &Path, limit: u64, private: bool, label: &str) -> Res
 /// Bounds for one mirror operation that holds a repository lock.
 ///
 /// The deadline covers the whole operation, including every metadata and payload
-/// request. The throughput floor applies separately to each response body.
+/// request. The throughput floor applies to all response bodies together: many
+/// downloads that share a slow connection are each slow, but not stalled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TransferLimits {
     pub deadline: Duration,
@@ -286,15 +291,18 @@ impl TransferLimits {
         TransferBudget {
             deadline: Instant::now() + self.deadline,
             limits: self,
+            received: Arc::default(),
         }
     }
 }
 
 /// A started operation deadline shared by every request in that operation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TransferBudget {
     deadline: Instant,
     limits: TransferLimits,
+    /// Bytes of every response body so far.
+    received: Arc<AtomicU64>,
 }
 
 impl TransferBudget {
@@ -317,24 +325,26 @@ impl TransferBudget {
     }
 
     pub(crate) fn meter(&self) -> RateMeter {
-        RateMeter::new(*self, Instant::now())
+        RateMeter::new(self.clone(), Instant::now())
     }
 }
 
-/// Enforces the operation deadline and the throughput floor for one response body.
+/// Enforces the operation deadline and the throughput floor while one response
+/// body arrives.
 #[derive(Debug)]
 pub(crate) struct RateMeter {
     budget: TransferBudget,
     window_start: Instant,
-    window_bytes: u64,
+    /// What the operation had received when the window started.
+    received_before: u64,
 }
 
 impl RateMeter {
     fn new(budget: TransferBudget, now: Instant) -> Self {
         Self {
+            received_before: budget.received.load(Ordering::Relaxed),
             budget,
             window_start: now,
-            window_bytes: 0,
         }
     }
 
@@ -348,7 +358,8 @@ impl RateMeter {
         if now >= self.budget.deadline {
             return Err(self.budget.deadline_error());
         }
-        self.window_bytes = self.window_bytes.saturating_add(bytes as u64);
+        let bytes = bytes as u64;
+        let received = self.budget.received.fetch_add(bytes, Ordering::Relaxed) + bytes;
         let elapsed = now.saturating_duration_since(self.window_start);
         if elapsed >= RATE_WINDOW {
             let required = self
@@ -357,7 +368,7 @@ impl RateMeter {
                 .min_rate
                 .saturating_mul(RATE_WINDOW.as_secs());
             // Count the chunk that ends the window, but not a long stall before it.
-            if self.window_bytes < required {
+            if received - self.received_before < required {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -367,7 +378,7 @@ impl RateMeter {
                 ));
             }
             self.window_start = now;
-            self.window_bytes = 0;
+            self.received_before = received;
         }
         Ok(())
     }
@@ -549,8 +560,9 @@ mod tests {
         let budget = TransferBudget {
             deadline: start + limits.deadline,
             limits,
+            received: Arc::default(),
         };
-        let mut meter = RateMeter::new(budget, start);
+        let mut meter = RateMeter::new(budget.clone(), start);
         // A fast first window cannot buy time for a later trickle.
         meter
             .record_at(1_000_000, start + Duration::from_secs(1))
@@ -566,7 +578,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 
-        let mut meter = RateMeter::new(budget, start);
+        // Other downloads of the operation count towards the floor.
+        let mut slow = RateMeter::new(budget.clone(), start);
+        budget.received.fetch_add(6000, Ordering::Relaxed);
+        slow.record_at(1, start + Duration::from_secs(60)).unwrap();
+        slow.record_at(1, start + Duration::from_secs(120))
+            .unwrap_err();
+
+        let mut meter = RateMeter::new(budget.clone(), start);
         meter
             .record_at(6000, start + Duration::from_secs(60))
             .expect("exactly the floor");
@@ -646,6 +665,7 @@ mod tests {
         let expired = TransferBudget {
             deadline: Instant::now() - Duration::from_secs(1),
             limits: TransferLimits::default(),
+            received: Arc::default(),
         };
         let url = Url::parse("http://127.0.0.1:1/never").unwrap();
         let err = rt

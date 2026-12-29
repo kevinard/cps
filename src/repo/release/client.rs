@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -105,7 +105,7 @@ struct RoleCache {
     next: PathBuf,
     /// Whether to download every role, whatever is saved.
     fresh: AtomicBool,
-    reused: AtomicBool,
+    reused: Mutex<BTreeSet<String>>,
     downloaded: AtomicBool,
 }
 
@@ -117,7 +117,7 @@ impl RoleCache {
             saved: state.join("roles"),
             next,
             fresh: AtomicBool::new(false),
-            reused: AtomicBool::new(false),
+            reused: Mutex::default(),
             downloaded: AtomicBool::new(false),
         })
     }
@@ -142,7 +142,7 @@ impl RoleCache {
         let saved = self.saved.join(name);
         let bytes = read_limited(File::open(&saved).ok()?, ROLE_LIMIT).ok()?;
         std::fs::hard_link(saved, self.next.join(name)).ok()?;
-        self.reused.store(true, Ordering::Relaxed);
+        self.reused.lock().unwrap().insert(name.to_owned());
         Some(bytes)
     }
 
@@ -160,6 +160,15 @@ impl RoleCache {
             std::fs::rename(&self.next, &self.saved)?;
         }
         Ok(())
+    }
+
+    /// Whether loading failed on a saved role, rather than on what the mirror
+    /// served. The TUF library reports a digest mismatch as a failed transfer.
+    fn caused(&self, error: &tough::error::Error) -> bool {
+        let tough::error::Error::Transport { url, .. } = error else {
+            return false;
+        };
+        Self::role_name(url).is_some_and(|name| self.reused.lock().unwrap().contains(name))
     }
 
     /// Start over and download every role. The saved ones stay until new ones
@@ -211,7 +220,7 @@ impl MirrorTransport {
                 TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
             })?
             .ok_or_else(|| error(TransportErrorKind::FileNotFound))?;
-        let budget = self.budget;
+        let budget = self.budget.clone();
         Ok(Box::pin(response.bytes_stream().map_err(move |err| {
             TransportError::new_with_cause(
                 TransportErrorKind::Other,
@@ -1316,7 +1325,7 @@ async fn load_mirror(
             .await
     };
     let mut result = load(root).await;
-    if result.is_err() && roles.reused.load(Ordering::Relaxed) {
+    if result.as_ref().is_err_and(|error| roles.caused(error)) {
         // A saved role may be damaged, or belong to other metadata that was
         // published under the same version. Go on from the root that the
         // first attempt reached, or this one could go back to a revoked key.
