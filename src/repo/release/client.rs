@@ -2473,6 +2473,24 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await?
 }
 
+struct TrackedReader<R> {
+    inner: R,
+    local_error: Option<std::io::Error>,
+}
+
+impl<R: Read> Read for TrackedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
+            Err(err) => {
+                self.local_error = Some(err);
+                Err(std::io::Error::other("local read failed"))
+            }
+        }
+    }
+}
+
 struct TrackedWriter<W> {
     inner: W,
     local_error: Option<std::io::Error>,
@@ -2482,6 +2500,7 @@ impl<W: Write> Write for TrackedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self.inner.write(buf) {
             Ok(n) => Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
             Err(err) => {
                 self.local_error = Some(err);
                 Err(std::io::Error::other("local write failed"))
@@ -2492,6 +2511,7 @@ impl<W: Write> Write for TrackedWriter<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         match self.inner.flush() {
             Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
             Err(err) => {
                 self.local_error = Some(err);
                 Err(std::io::Error::other("local flush failed"))
@@ -2506,15 +2526,23 @@ pub(crate) fn copy_compressed_payload(
     hash: &str,
     length: u64,
 ) -> Result<()> {
-    let mut tracked = TrackedWriter {
+    let mut tracked_src = TrackedReader {
+        inner: source,
+        local_error: None,
+    };
+    let mut tracked_dst = TrackedWriter {
         inner: destination,
         local_error: None,
     };
-    let mut hashing = Hashing::new(&mut tracked);
-    let decode_res = decode_payload(source, &mut hashing, hash, length);
+    let mut hashing = Hashing::new(&mut tracked_dst);
+    let decode_res = decode_payload(&mut tracked_src, &mut hashing, hash, length);
     let actual = hashing.finish().sha256;
     if let Err(err) = decode_res {
-        if let Some(local) = tracked.local_error.take() {
+        if let Some(local) = tracked_src
+            .local_error
+            .take()
+            .or_else(|| tracked_dst.local_error.take())
+        {
             return Err(local.into());
         }
         return Err(MirrorContent(format!("{err:#}")).into());

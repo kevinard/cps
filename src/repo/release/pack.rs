@@ -943,6 +943,24 @@ pub(crate) fn extract_pack(
     })
 }
 
+struct TrackedSource<R> {
+    inner: R,
+    local_error: Option<io::Error>,
+}
+
+impl<R: Read> Read for TrackedSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => Err(err),
+            Err(err) => {
+                self.local_error = Some(err);
+                Err(io::Error::other("local pack source read failed"))
+            }
+        }
+    }
+}
+
 fn extract_pack_inner(
     compressed: impl Read,
     pack: &PackRecord,
@@ -950,9 +968,13 @@ fn extract_pack_inner(
     repo: &Path,
     verify_outer: bool,
 ) -> std::result::Result<(), ExtractError> {
+    let mut source = TrackedSource {
+        inner: compressed,
+        local_error: None,
+    };
     let mut writer = PackExtractWriter::new(pack, wanted, repo);
     let decompress_res = if verify_outer {
-        let mut hashing = Hashing::new(compressed.take(pack.length.saturating_add(1)));
+        let mut hashing = Hashing::new((&mut source).take(pack.length.saturating_add(1)));
         let res = crate::io_util::decompress_stream(
             &mut hashing,
             &mut writer,
@@ -967,6 +989,7 @@ fn extract_pack_inner(
                 while hashing.read(buf)? != 0 {}
                 Ok(())
             }) {
+                let err = source.local_error.take().unwrap_or(err);
                 return Err(ExtractError::Local(
                     anyhow::Error::new(err).context(format!("reading pack {}", pack.target_name())),
                 ));
@@ -981,7 +1004,7 @@ fn extract_pack_inner(
         }
         res
     } else {
-        let mut bounded = compressed.take(pack.length);
+        let mut bounded = (&mut source).take(pack.length);
         crate::io_util::decompress_stream(
             &mut bounded,
             &mut writer,
@@ -992,6 +1015,11 @@ fn extract_pack_inner(
         .with_context(|| format!("decompressing pack {}", pack.target_name()))
     };
     if let Err(err) = decompress_res {
+        if let Some(local) = source.local_error.take() {
+            return Err(ExtractError::Local(
+                anyhow::Error::new(local).context(format!("reading pack {}", pack.target_name())),
+            ));
+        }
         if let Some(local) = writer.local_error.take() {
             return Err(ExtractError::Local(anyhow::Error::new(local).context(
                 format!("writing extracted entries from {}", pack.target_name()),
