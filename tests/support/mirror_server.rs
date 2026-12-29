@@ -12,7 +12,10 @@ use std::{
     future::poll_fn,
     net::Ipv4Addr,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,7 +23,7 @@ use bytes::Bytes;
 use h2::{RecvStream, server::SendResponse};
 use http::{Request, Response, StatusCode};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     time::{Instant, sleep, sleep_until},
 };
@@ -44,11 +47,14 @@ struct Mirror {
     bytes_per_second: f64,
     /// When the simulated link has sent everything accepted so far.
     link_free: Mutex<Instant>,
+    requests: AtomicU64,
+    bytes_sent: AtomicU64,
 }
 
 impl Mirror {
     /// Wait until the link has carried `count` more bytes.
     async fn transmit(&self, count: usize) {
+        self.bytes_sent.fetch_add(count as u64, Ordering::Relaxed);
         if self.bytes_per_second > 0.0 {
             let done = {
                 let mut free = self.link_free.lock().unwrap();
@@ -65,6 +71,7 @@ impl Mirror {
         request: Request<RecvStream>,
         mut respond: SendResponse<Bytes>,
     ) -> Result<()> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
         sleep(self.latency).await;
         let relative = Path::new(request.uri().path().trim_start_matches('/'));
         let safe = relative
@@ -110,15 +117,21 @@ fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    let stats_mode = arguments.first().is_some_and(|arg| arg == "--stats");
+    if stats_mode {
+        arguments.remove(0);
+    }
     let [root, certificate, key, latency, mbit] = arguments.as_slice() else {
-        return Err("usage: mirror-server ROOT CERT KEY LATENCY_MS MBIT".into());
+        return Err("usage: mirror-server [--stats] ROOT CERT KEY LATENCY_MS MBIT".into());
     };
     let mirror = Arc::new(Mirror {
         root: root.into(),
         latency: Duration::from_millis(latency.parse()?),
         bytes_per_second: mbit.parse::<f64>()? * 125_000.0,
         link_free: Mutex::new(Instant::now()),
+        requests: AtomicU64::new(0),
+        bytes_sent: AtomicU64::new(0),
     });
     let mut tls = ServerConfig::builder()
         .with_no_client_auth()
@@ -129,7 +142,23 @@ async fn serve() -> Result<()> {
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    println!("{}", listener.local_addr()?.port());
+    if stats_mode {
+        let stats_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let stats_port = stats_listener.local_addr()?.port();
+        let stats_mirror = mirror.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = stats_listener.accept().await {
+                let reqs = stats_mirror.requests.swap(0, Ordering::Relaxed);
+                let bytes = stats_mirror.bytes_sent.swap(0, Ordering::Relaxed);
+                let _ = stream
+                    .write_all(format!("{reqs} {bytes}\n").as_bytes())
+                    .await;
+            }
+        });
+        println!("{} {}", listener.local_addr()?.port(), stats_port);
+    } else {
+        println!("{}", listener.local_addr()?.port());
+    }
     loop {
         let (socket, _) = listener.accept().await?;
         socket.set_nodelay(true)?;
