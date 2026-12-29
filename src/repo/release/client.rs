@@ -107,6 +107,8 @@ struct RoleCache {
     fresh: AtomicBool,
     reused: Mutex<BTreeSet<String>>,
     downloaded: AtomicBool,
+    /// Whether a downloaded role could not be saved.
+    incomplete: AtomicBool,
 }
 
 impl RoleCache {
@@ -119,6 +121,7 @@ impl RoleCache {
             fresh: AtomicBool::new(false),
             reused: Mutex::default(),
             downloaded: AtomicBool::new(false),
+            incomplete: AtomicBool::new(false),
         })
     }
 
@@ -146,14 +149,25 @@ impl RoleCache {
         Some(bytes)
     }
 
-    fn save(&self, name: &str) -> std::io::Result<File> {
+    /// Create the file for a downloaded role. Saving only makes the next load
+    /// faster, so a full disk must not look like a failed mirror.
+    fn save(&self, name: &str) -> Option<File> {
         self.downloaded.store(true, Ordering::Relaxed);
-        File::create_new(self.next.join(name))
+        let file = File::create_new(self.next.join(name)).ok();
+        if file.is_none() {
+            self.give_up();
+        }
+        file
+    }
+
+    /// Leave the saved roles as they are, because a new one was not saved.
+    fn give_up(&self) {
+        self.incomplete.store(true, Ordering::Relaxed);
     }
 
     /// Replace the saved roles once the library has verified the new ones.
     fn keep(&self) -> Result<()> {
-        if self.downloaded.load(Ordering::Relaxed) {
+        if self.downloaded.load(Ordering::Relaxed) && !self.incomplete.load(Ordering::Relaxed) {
             if path_present(&self.saved)? {
                 std::fs::remove_dir_all(&self.saved)?;
             }
@@ -175,6 +189,7 @@ impl RoleCache {
     /// are verified.
     fn start_over(&self) -> Result<()> {
         self.fresh.store(true, Ordering::Relaxed);
+        self.incomplete.store(false, Ordering::Relaxed);
         std::fs::remove_dir_all(&self.next)?;
         std::fs::create_dir(&self.next)?;
         Ok(())
@@ -238,12 +253,7 @@ impl Transport for MirrorTransport {
         if let Some(bytes) = role.and_then(|(roles, name)| roles.reuse(name)) {
             return Ok(Box::pin(stream::iter([Ok(bytes.into())])));
         }
-        let mut save = role
-            .map(|(roles, name)| roles.save(name))
-            .transpose()
-            .map_err(|err| {
-                TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
-            })?;
+        let mut save = role.and_then(|(roles, name)| Some((Arc::clone(roles), roles.save(name)?)));
         let metadata = url.path().ends_with(".json");
         let mut count = 0u64;
         let mut meter = self.budget.meter();
@@ -265,10 +275,11 @@ impl Transport for MirrorTransport {
                     MetadataTooLarge,
                 ));
             }
-            if let Some(file) = &mut save {
-                file.write_all(&chunk).map_err(|err| {
-                    TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
-                })?;
+            if let Some((roles, file)) = &mut save
+                && file.write_all(&chunk).is_err()
+            {
+                roles.give_up();
+                save = None;
             }
             Ok(chunk)
         })))
@@ -2202,6 +2213,32 @@ mod tests {
             classify_refresh_failure(&error),
             RefreshFailure::Expired
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_role_that_cannot_be_saved_is_still_served() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let served = dir.path().join("7.targets.json");
+        std::fs::write(&served, "role")?;
+        let saved = dir.path().join("roles");
+        std::fs::create_dir(&saved)?;
+        std::fs::write(saved.join("6.targets.json"), "old")?;
+        let scratch = tempfile::tempdir_in(&dir)?;
+        let roles = Arc::new(RoleCache::new(dir.path(), scratch.path())?);
+        // The name is taken, so the download cannot be saved.
+        std::fs::create_dir(roles.next.join("7.targets.json"))?;
+        let mut transport = MirrorTransport::new(None)?;
+        transport.roles = Some(Arc::clone(&roles));
+
+        let url = Url::from_file_path(&served).unwrap();
+        let bytes = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { transport.fetch(url).await?.into_vec().await })?;
+        assert_eq!(bytes, b"role");
+        roles.keep()?;
+        assert!(saved.join("6.targets.json").exists());
         Ok(())
     }
 

@@ -132,7 +132,7 @@ impl Stamp {
 
     /// Whether both are the same file with the same contents, although hard
     /// links to it may have come and gone.
-    pub(super) fn same_file(&self, other: &Self) -> bool {
+    fn same_file(&self, other: &Self) -> bool {
         let key = |stamp: &Self| (stamp.0, stamp.1, stamp.2, stamp.3, stamp.4);
         key(self) == key(other)
     }

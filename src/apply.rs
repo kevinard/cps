@@ -909,13 +909,14 @@ fn resume_pending(
         !work.files_ready || !matches!(after, AfterFiles::None),
         "pending transaction has an invalid final phase"
     );
+    let stage = image.stage()?;
+    remove_built(&stage)?;
     if let AfterFiles::Live(jobs) = &after
         && pending.progress.forward.live_jobs.is_none()
     {
         pending.progress.forward.live_jobs = Some(jobs.clone());
         image.update_pending(&pending.progress)?;
     }
-    let stage = image.stage()?;
     triggers::recover(&image.root, &stage)?;
     keep_interrupted_replacement(&stage, &pending.recorded_plan()?.writes)?;
     let transaction = Transaction {
@@ -1010,6 +1011,7 @@ fn abort_pending(
     let inverse = plan.inverse(base, &next)?;
     let stage = image.stage()?;
     triggers::recover(&image.root, &stage)?;
+    remove_built(&stage)?;
     keep_interrupted_replacement(&stage, &plan.writes)?;
     keep_displaced_by(&stage, &plan.writes)?;
     let mut payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
@@ -1846,18 +1848,6 @@ fn write_files(
         };
         payloads.insert(sha256.as_str(), fingerprint);
     }
-    // Only a transaction that is being resumed or undone finds payloads that
-    // another process staged. That process may have left objects it built.
-    let interrupted = staged.is_none();
-    if interrupted {
-        for entry in std::fs::read_dir(Root::fd_path(stage.as_file()))? {
-            if let Ok(name) = entry?.file_name().into_string()
-                && name.starts_with(BUILT)
-            {
-                stage.remove_staged(&name)?;
-            }
-        }
-    }
     let Target { paths, generated } = target;
     let mut writer = Writer {
         root,
@@ -1865,7 +1855,9 @@ fn write_files(
         paths,
         generated,
         repair,
-        interrupted,
+        // Only a transaction that is being resumed or undone finds payloads
+        // that another process staged.
+        interrupted: staged.is_none(),
         payloads,
         syncs: DirSyncs::default(),
         built: BTreeMap::new(),
@@ -1921,6 +1913,20 @@ const BATCH_BYTES: u64 = 512 << 20;
 
 /// The prefix of the staging entries of objects built in a batch.
 const BUILT: &str = "built-";
+
+/// Remove the objects that an interrupted transaction built but did not
+/// publish. Do this before recovery stages anything, because they can take
+/// up the space it needs.
+fn remove_built(stage: &Root) -> Result<()> {
+    for entry in fs::read_dir(Root::fd_path(stage.as_file()))? {
+        if let Ok(name) = entry?.file_name().into_string()
+            && name.starts_with(BUILT)
+        {
+            stage.remove_staged(&name)?;
+        }
+    }
+    Ok(())
+}
 
 /// How many of `writes`, at least one, to build before publishing any.
 fn batch_length(writes: &[Write]) -> usize {

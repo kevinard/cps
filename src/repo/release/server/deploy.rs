@@ -747,21 +747,22 @@ pub(crate) fn deploy_mirror(
     if !replace_descriptor {
         session.publish_immutable(&session.path(DESCRIPTOR), &mirror.join(DESCRIPTOR))?;
     }
-    // A new root may revoke the old timestamp key, so it appears just before the timestamp.
-    session.publish_immutable(&roots.join(&active), &served_metadata.join(&active))?;
-    // Everything the timestamp leads to must survive a power loss before it does.
-    for directory in [&served_targets, &served_metadata, mirror] {
-        File::open(directory)?.sync_all()?;
-    }
-    // Reused targets were checked in place, so make sure that they still are.
+    // Reused targets were checked in place, so make sure that they still are
+    // while clients can still use the previous release.
     for (name, stamp) in &reused {
         ensure!(
             served_targets
                 .join(name)
                 .symlink_metadata()
-                .is_ok_and(|metadata| Stamp::of(&metadata).same_file(stamp)),
-            "served target {name} was removed or replaced during the deployment; deploy again"
+                .is_ok_and(|metadata| Stamp::of(&metadata) == *stamp),
+            "served target {name} changed during the deployment; deploy again"
         );
+    }
+    // A new root may revoke the old timestamp key, so it appears just before the timestamp.
+    session.publish_immutable(&roots.join(&active), &served_metadata.join(&active))?;
+    // Everything the timestamp leads to must survive a power loss before it does.
+    for directory in [&served_targets, &served_metadata, mirror] {
+        File::open(directory)?.sync_all()?;
     }
     session.replace(
         &metadata.join("timestamp.json"),
