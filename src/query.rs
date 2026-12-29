@@ -717,7 +717,9 @@ fn verify_installed(
     publishers: &Publishers,
 ) -> Result<()> {
     let entries: Vec<_> = installed.iter().collect();
-    crate::parallel::map(&entries, |(name, package)| package.verify(name, publishers))?;
+    crate::parallel::map_on(8, &entries, |(name, package)| {
+        package.verify(name, publishers)
+    })?;
     Ok(())
 }
 

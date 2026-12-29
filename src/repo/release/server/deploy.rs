@@ -34,7 +34,9 @@ use super::{
     DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
     RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget, export_for_web_root,
     export_mirror_list, refresh_metadata, sign_export,
-    web_files::{Stamp, Verified, copy_public, create_public_dir, fd_url, same_contents},
+    web_files::{
+        Stamp, Verified, copy_public, create_public_dir, fd_url, open_served, same_file_contents,
+    },
 };
 use crate::{
     model::digest,
@@ -423,19 +425,25 @@ impl Session {
 
     /// Expose an immutable file beside the served ones, or check that it is
     /// unchanged. The staged file must be complete, world-readable, and
-    /// durable already, because it is published by hard link.
-    fn publish_immutable(&self, source: &Path, destination: &Path) -> Result<()> {
+    /// durable already, because it is published by hard link. Returns the
+    /// verified [`Stamp`] of the exact inode that is now served (from the
+    /// private staged file for new links, or from the opened and byte-verified
+    /// descriptor when the destination already existed).
+    fn publish_immutable(&self, source: &Path, destination: &Path) -> Result<Stamp> {
         match fs::hard_link(source, destination) {
+            Ok(()) => Ok(Stamp::of(&source.symlink_metadata()?)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (mut existing, metadata) = open_served(destination)?.with_context(|| {
+                    format!("conflicting web root object {}", destination.display())
+                })?;
                 ensure!(
-                    destination.symlink_metadata()?.is_file()
-                        && same_contents(source, destination)?,
+                    same_file_contents(&mut File::open(source)?, &mut existing)?,
                     "conflicting web root object {}",
                     destination.display()
                 );
-                Ok(())
+                Ok(Stamp::of(&metadata))
             }
-            result => Ok(result?),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -746,9 +754,9 @@ pub(crate) fn deploy_mirror(
         }
         let name = entry.file_name();
         let destination = served_targets.join(&name);
-        session.publish_immutable(&entry.path(), &destination)?;
+        let stamp = session.publish_immutable(&entry.path(), &destination)?;
         if let Ok(name) = name.into_string() {
-            linked.push((name, Stamp::of(&destination.symlink_metadata()?)));
+            linked.push((name, stamp));
         }
     }
     for entry in fs::read_dir(&metadata)? {

@@ -355,7 +355,7 @@ pub(crate) fn manifest_paths_since(
                 .is_some_and(|old| old.published == package.published)
         })
         .collect();
-    crate::parallel::map(&to_verify, |(name, package)| {
+    crate::parallel::map_on(8, &to_verify, |(name, package)| {
         package.verify(name, &state.publishers)
     })?;
     let paths = effective_paths(&state.settings, &state.installed)?;

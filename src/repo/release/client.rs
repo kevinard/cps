@@ -539,6 +539,22 @@ pub(super) fn verify_refresh_metadata(
         .await?;
         let index =
             MirrorIndex::decode(&idx_bytes).context("decoding refreshed mirror object index")?;
+        // Verify every top-level signed target (current, publisher,
+        // trust-root.json, retained, mirrors, etc.) exists in the served
+        // targets directory with its exact signed length.
+        for (name, target) in &verified.targets().signed.targets {
+            let served_name = format!(
+                "{}.{}",
+                hex::encode(target.hashes.sha256.as_ref()),
+                name.raw()
+            );
+            let meta = std::fs::symlink_metadata(targets_dir.join(&served_name))
+                .with_context(|| format!("missing served mirror target {served_name}"))?;
+            ensure!(
+                meta.is_file() && meta.len() == target.length,
+                "served mirror target {served_name} has unexpected type or length"
+            );
+        }
         // Verify every served pack/standalone file listed by the index exists
         // in the served targets directory with its exact signed length.
         for (served_name, expected_len, _) in index.served_files() {
@@ -793,6 +809,20 @@ fn rolled_back(error: &anyhow::Error) -> bool {
             Some(tough::error::Error::OlderMetadata { .. })
         )
     })
+}
+
+/// Error precedence when draining concurrent downloads:
+/// 0 = local/system failure (must never be masked by a mirror failure),
+/// 1 = mirror verification/security failure,
+/// 2 = transient transport/network failure.
+fn download_error_priority(error: &anyhow::Error) -> u8 {
+    if !mirror_failure(error) {
+        0
+    } else if error.chain().any(|cause| cause.is::<TransportError>()) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Whether an error came from what a mirror served, rather than from local state.
@@ -1522,10 +1552,13 @@ impl LoadedMirror {
 
         // Drain all already-started downloads and blocking extractions before
         // returning an error so no background task can outlive a failed mirror
-        // attempt and write concurrently with the next mirror.
+        // attempt and write concurrently with the next mirror. Prioritize local
+        // errors > verification/security errors > transport outages so a pack
+        // transport failure can never mask a concurrent local disk error or
+        // digest mismatch.
         let cancelled = AtomicBool::new(false);
         let packs_fut = async {
-            let mut first_err: Option<anyhow::Error> = None;
+            let mut errs = Vec::new();
             if !packs_needed.is_empty() {
                 let mut pack_list: Vec<_> = packs_needed.into_iter().collect();
                 pack_list.sort_by_key(|&(idx, _)| std::cmp::Reverse(index.index.packs[idx].length));
@@ -1547,13 +1580,13 @@ impl LoadedMirror {
                     .buffer_unordered(PACK_DOWNLOADS)
                     .collect()
                     .await;
-                first_err = results.into_iter().find_map(Result::err);
+                errs.extend(results.into_iter().filter_map(Result::err));
             }
-            first_err
+            errs
         };
 
         let standalone_fut = async {
-            let mut first_err: Option<anyhow::Error> = None;
+            let mut errs = Vec::new();
             if !standalone_needed.is_empty() {
                 standalone_needed.sort_by_key(|(rec, _)| std::cmp::Reverse(rec.stored_length));
                 let results: Vec<Result<()>> = stream::iter(standalone_needed)
@@ -1573,14 +1606,18 @@ impl LoadedMirror {
                     .buffer_unordered(STANDALONE_DOWNLOADS)
                     .collect()
                     .await;
-                first_err = results.into_iter().find_map(Result::err);
+                errs.extend(results.into_iter().filter_map(Result::err));
             }
-            first_err
+            errs
         };
 
-        let (pack_err, standalone_err) =
+        let (pack_errs, standalone_errs) =
             futures_util::future::join(packs_fut, standalone_fut).await;
-        if let Some(err) = pack_err.or(standalone_err) {
+        if let Some(err) = pack_errs
+            .into_iter()
+            .chain(standalone_errs)
+            .min_by_key(download_error_priority)
+        {
             return Err(err);
         }
         Ok(())
@@ -1650,24 +1687,31 @@ impl LoadedMirror {
     fn verify_payload_listed(&self, hash: &str, length: u64) -> Result<()> {
         validate_digest(hash)?;
         if let Some(index) = &self.index {
-            let loc = index
-                .find(ObjectKind::Blobs, hash)?
-                .with_context(|| format!("checking TUF payload blobs/{hash}"))?;
+            let loc = index.find(ObjectKind::Blobs, hash)?.ok_or_else(|| {
+                MirrorContent(format!(
+                    "checking TUF payload blobs/{hash}: missing in mirror index"
+                ))
+            })?;
             match loc {
                 ObjectLocation::Packed { length: len, .. } => {
-                    ensure!(len == length, "invalid signed length for blobs/{hash}");
+                    ensure!(
+                        len == length,
+                        MirrorContent(format!("invalid signed length for blobs/{hash}"))
+                    );
                 }
                 ObjectLocation::Standalone(idx) => {
                     let rec = &index.index.standalone[idx];
                     ensure!(
                         rec.obj_length == length,
-                        "invalid signed length for blobs/{hash}"
+                        MirrorContent(format!("invalid signed length for blobs/{hash}"))
                     );
                     if rec.compressed {
                         ensure!(
                             rec.stored_length > 0 && rec.stored_length < length,
-                            "invalid signed length for {}",
-                            rec.target_name()
+                            MirrorContent(format!(
+                                "invalid signed length for {}",
+                                rec.target_name()
+                            ))
                         );
                     }
                 }
@@ -1682,18 +1726,28 @@ impl LoadedMirror {
         if let Some(index) = &self.index {
             let loc = index
                 .find(ObjectKind::SourceArchives, sha256)?
-                .with_context(|| format!("checking archived source {sha256} on the mirror"))?;
+                .ok_or_else(|| {
+                    MirrorContent(format!(
+                        "checking archived source {sha256} on the mirror: missing in mirror index"
+                    ))
+                })?;
             let ObjectLocation::Standalone(idx) = loc else {
-                anyhow::bail!("unexpected packed source archive {sha256}");
+                return Err(
+                    MirrorContent(format!("unexpected packed source archive {sha256}")).into(),
+                );
             };
             let rec = &index.index.standalone[idx];
             ensure!(
                 rec.stored_sha256 == rec.obj_sha256,
-                "signed digest mismatch for source-archives/{sha256}"
+                MirrorContent(format!(
+                    "signed digest mismatch for source-archives/{sha256}"
+                ))
             );
             ensure!(
                 rec.obj_length == size && rec.stored_length == size,
-                "invalid signed length for source-archives/{sha256}"
+                MirrorContent(format!(
+                    "invalid signed length for source-archives/{sha256}"
+                ))
             );
             return Ok(());
         }
@@ -2045,10 +2099,9 @@ async fn load_mirror_index(
         "signed mirror object index exceeds {INDEX_LIMIT} bytes"
     );
     let expected_hash = hex::encode(target.hashes.sha256.as_ref());
-    let cache_dir = state.join("index");
-    let cached_path = cache_dir.join(&expected_hash);
-    if path_present(&cached_path)?
-        && let Ok(file) = File::open(&cached_path)
+    if let Ok(state_root) = Root::open(state)
+        && let Ok(index_root) = state_root.subdir("index")
+        && let Ok(file) = index_root.file(&expected_hash)
         && file.metadata().is_ok_and(|m| m.len() == target.length)
         && let Ok(bytes) = read_limited(file, INDEX_LIMIT)
         && digest(&bytes) == expected_hash
@@ -2062,12 +2115,27 @@ async fn load_mirror_index(
         anyhow::Error::new(MirrorContent(format!("invalid {INDEX_TARGET}: {err:#}")))
     })?;
     let lookup = Arc::new(index.lookup()?);
-    if std::fs::create_dir_all(&cache_dir).is_ok() {
-        let _ = write_atomic(&cached_path, &bytes, false);
-        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_str() != Some(expected_hash.as_str()) {
-                    let _ = std::fs::remove_file(entry.path());
+    if let Ok(state_root) = Root::open(state) {
+        let _ = rustix::fs::mkdirat(
+            state_root.as_file(),
+            "index",
+            rustix::fs::Mode::from_raw_mode(0o700),
+        );
+        if let Ok(index_root) = state_root.subdir("index") {
+            let dir_path = Root::fd_path(index_root.as_file());
+            let _ = write_atomic(&dir_path.join(&expected_hash), &bytes, false);
+            if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                for entry in entries.flatten() {
+                    if let Ok(name) = entry.file_name().into_string()
+                        && name != expected_hash
+                        && validate_digest(&name).is_ok()
+                    {
+                        let _ = rustix::fs::unlinkat(
+                            index_root.as_file(),
+                            &name,
+                            rustix::fs::AtFlags::empty(),
+                        );
+                    }
                 }
             }
         }
@@ -2164,6 +2232,10 @@ fn fetch_payload_set<'a>(
         }
     }
     if missing.is_empty() {
+        if path_present(&repo.join(SYNC_DIRTY))? {
+            let _lock = lock_repo(repo)?;
+            sync_if_needed(repo, &Batch::new(repo)?, false, false)?;
+        }
         return Ok(());
     }
     let state = repo.join(".tuf");
@@ -2593,8 +2665,10 @@ async fn materialize(
         if !defer_checkpoint {
             if !ephemeral {
                 // Pointer is advancing: always make all cached objects durable
-                // before recording the new checkpoint.
+                // before recording the new checkpoint, and reset `wrote_any` so
+                // later writes in this sync recreate `.sync-dirty`.
                 sync_if_needed(repo, &batch, true, mirror.wrote_any.load(Ordering::Relaxed))?;
+                mirror.wrote_any.store(false, Ordering::Relaxed);
             }
             record_catalog_checkpoint(repo, &hash)?;
         }

@@ -64,9 +64,8 @@ pub(super) fn link_or_copy(source: &Path, destination: &Path) -> Result<()> {
 }
 
 /// Compare two files without reading either into memory.
-pub(super) fn same_contents(left: &Path, right: &Path) -> Result<bool> {
+pub(super) fn same_file_contents(left: &mut File, right: &mut File) -> Result<bool> {
     use std::io::Read;
-    let (mut left, mut right) = (File::open(left)?, File::open(right)?);
     let (a, b) = (left.metadata()?, right.metadata()?);
     if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
         return Ok(true);
