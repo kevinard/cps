@@ -35,9 +35,20 @@ tough = "0.24"
 url = "2"
 zstd = { version = "0.13.3", default-features = false }
 
+[dev-dependencies]
+bytes = "1"
+h2 = "0.4"
+http = "1"
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
+
 [[example]]
 name = "tuf-fixture"
 path = "tests/support/tuf_fixture.rs"
+
+[[example]]
+name = "mirror-server"
+path = "tests/support/mirror_server.rs"
 
 [lints.rust]
 # cargo-fuzz builds the crate with `--cfg fuzzing`; see fuzz/README.md.
