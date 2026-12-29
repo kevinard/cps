@@ -155,25 +155,32 @@ cps repo sign-export --tuf-root root.json \
     --timestamp-expires 2026-11-17T00:00:00Z --output signed release-targets
 ```
 
-Export compresses payloads with Zstandard when smaller (`blobs-SHA256.zst`) and
-includes `trust-root.json` (newest trust root version) plus active catalogs,
-shards, file indexes, manifests, attestations, and build inputs. Pass
-`--retain-catalog SHA256` (up to 32 times, also on `cps repo deploy`) if a primary release profile still
-pins an older companion catalog; see [Archive and verify build evidence](rebuilds.md)
-for `--include-sources` and `--archive-catalog`.
+Export packs small objects into content-addressed Zstandard packs
+(`pack-<SHA256>.cpsp`, grouping blobs up to 512 KiB by package and metadata up
+to 2 MiB), compresses large standalone payloads with Zstandard when smaller
+(`blobs-SHA256.zst`), writes a compact Zstandard-compressed binary object index
+(`objects.index.zst`), and includes `trust-root.json` (newest trust root
+version) plus active catalogs, shards, file indexes, manifests, attestations,
+and build inputs. Pass `--retain-catalog SHA256` (up to 32 times, also on
+`cps repo deploy`) if a primary release profile still pins an older companion
+catalog; see [Archive and verify build evidence](rebuilds.md) for
+`--include-sources` and `--archive-catalog`.
 
 Always use a `--version` strictly higher than any previously published or
 reserved version, and upload `targets/` and versioned `metadata/` **before**
 replacing `metadata/timestamp.json`.
 
-## Sharded targets and delta payloads
+## Object index, packs, and delta payloads
 
 `sign-export` keeps `current`, `publisher`, `trust-root.json`, `mirrors`, and
-`retained` in top-level `targets` and splits all other targets across 16
-delegated roles (`objects-0` through `objects-f`) by the first hex digit of the
-target name's SHA-256. Every release signs all 16 roles (including empty ones)
-and enforces client size limits: **1 MiB** for `root.json` and `timestamp.json`,
-and **16 MiB** for `snapshot`, `targets`, and each `objects-*` role.
+`retained` in top-level `targets` and delegates `objects.index.zst` to a single
+`objects` role. All pack files (`pack-<SHA256>.cpsp`) and standalone object
+files live under `targets/<SHA256>.<name>` and are authenticated by the signed
+`objects.index.zst` (verified against the TUF `objects` role) as well as by the
+publisher's signed catalog and manifests. This keeps TUF JSON metadata to a few
+kilobytes regardless of repository size, while enforcing client size limits:
+**1 MiB** for `root.json` and `timestamp.json`, **16 MiB** for `snapshot`,
+`targets`, and `objects`, and **64 MiB** for `objects.index.zst`.
 
 To publish byte-level upgrade patches alongside full payloads, pass one or more
 `--delta-from` baseline catalogs during export:
@@ -255,7 +262,7 @@ radius:
 
 | Role | Needed for | Compromise allows |
 | --- | --- | --- |
-| `targets` and `objects-*` | Content-changing releases | Signing mirror targets (packages still require publisher catalog signatures) |
+| `targets` and `objects` | Content-changing releases | Signing mirror targets and the object index (packages still require publisher catalog signatures) |
 | `snapshot` | Releases and pre-expiry refreshes | Mixing role versions (limited by client rollback checks) |
 | `timestamp` | Releases and daily refreshes | Freezing clients until `snapshot` and `targets` expire |
 
@@ -267,7 +274,7 @@ radius:
 `sign-export` and `refresh-metadata` accept key files (`PATH` or `file:PATH` for
 PKCS#8 Ed25519/ECDSA P-256 DER/PEM or RSA PEM) or external signers
 (`command:DESCRIPTOR`). Repeat role flags to satisfy multi-signature thresholds,
-and pass `--objects-key` / `--objects-threshold` to delegate `objects-*` away
+and pass `--objects-key` / `--objects-threshold` to delegate `objects` away
 from the default `targets` key.
 
 `deploy` and `refresh` auto-discover keys inside `--key-dir` by filename

@@ -288,10 +288,12 @@ Three Python scripts emit JSON timings under `TMPDIR` (always build
 - **Catalog and mirror ([`tests/benchmark-catalog.py`](../../tests/benchmark-catalog.py)):** times publishing, install/upgrade, verification, file search, and TUF export/sync with peak RSS (`--packages`, `--versions`, `--files`, `--batch`, `--closure`, `--seed`, `--skip-mirror`, `--work DIR`).
 - **Transactions and verify ([`tests/benchmark-apply.py`](../../tests/benchmark-apply.py)):** provisions a 50,000-file image and times install, remove, upgrade, and full/`--quick` verify; repeat `--cps` to compare builds (`--packages`, `--files`, `--size`, `--repeat`, `--work DIR`).
 - **Release and fetch ([`tests/benchmark-mirror.py`](../../tests/benchmark-mirror.py)):** publishes distinct files with a distribution's size spread, then times first, unchanged, and one-package deployments, refresh, repository verification, replication, and syncing and installing over HTTPS with added latency. Reports wall and CPU time, peak RSS, and storage I/O; repeat `--cps` to compare builds (`--packages`, `--files`, `--latency-ms`, `--mbit`, `--seed`, `--work DIR`). `--repository DIR --publisher NAME --install PACKAGE` measures a copy of an existing repository instead, with throwaway TUF keys; run that under `unshare --map-auto --map-root-user` to include applying the install. Use a disk, since tmpfs hides the cost of flushing.
+- **End-to-end suite ([`tests/benchmark-suite.py`](../../tests/benchmark-suite.py)):** measures all 27 core operations (publish, deploy, refresh, verify-repo, replicate, sync, plan, fetch, apply, verify, queries, incremental upgrade) with wall/CPU time, peak RSS, disk I/O, HTTP request/byte counts, and on-disk footprints; repeat `--cps` to compare builds.
 
 ```sh
 cargo build --locked --release --bin cps --example tuf-fixture --example mirror-server
 python3 tests/benchmark-catalog.py --release --packages 30000 --versions 3 --files 40
 python3 tests/benchmark-apply.py --cps old/cps --cps target/release/cps
 TMPDIR=~/.cache python3 tests/benchmark-mirror.py --cps old/cps --cps target/release/cps
+python3 tests/benchmark-suite.py --cps old/cps --cps target/release/cps --work .bench/suite
 ```

@@ -162,6 +162,10 @@ impl Verified {
         self.targets.get(name) == Some(&Stamp::of(metadata))
     }
 
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.targets.contains_key(name)
+    }
+
     /// Record files of the served directory `targets`, each with its stamp
     /// from when it was checked, so that the next run checks any that changed
     /// since. Only files that this run hard-linked, in `linked`, may have

@@ -101,7 +101,7 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(metadata: &str, targets: &str) -> Result<Self> {
+    pub(super) fn new(metadata: &str, targets: &str) -> Result<Self> {
         Ok(Self {
             metadata: endpoint(metadata)?,
             targets: endpoint(targets)?,

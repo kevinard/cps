@@ -80,10 +80,7 @@ fn publisher_rotation_survives_partial_sync_and_preserves_pinned_plans() -> Resu
     let second = fs::read_to_string(&current)?;
     let mirror = sign(2)?;
     let blob = digest(b"new");
-    fs::write(
-        mirror.join("targets").join(format!("{blob}.blobs-{blob}")),
-        b"bad",
-    )?;
+    let _ = corrupt_same_length(&served_target_for_blob(&mirror, &blob)?)?;
     let error = refresh(&cache, &mirror).unwrap_err();
     assert!(format!("{error:#}").contains("Hash mismatch"));
     assert_eq!(fs::read_to_string(cache.join("current"))?.trim(), initial);

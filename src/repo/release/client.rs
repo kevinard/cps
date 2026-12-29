@@ -32,12 +32,12 @@ use crate::{
 };
 
 use crate::repo::{
-    Batch, CATALOG_ROOT_LIMIT, Catalog, CatalogEntry, CatalogPin, FILE_INDEX_LIMIT,
-    FILE_INDEX_OBJECTS, MANIFEST_LIMIT, Published, Root, SHARD_LIMIT, SHARD_OBJECTS,
-    catalog_shards, current_trust_root, lock_repo, parse_current, path_present, prepare_objects,
-    read_catalog, read_current, read_fresh_catalog, read_limited, read_pointer, read_trust_root,
-    rebuild, source_archive, write_atomic,
+    Batch, CATALOG_ROOT_LIMIT, Catalog, CatalogEntry, CatalogPin, FILE_INDEX_LIMIT, MANIFEST_LIMIT,
+    Published, Root, SHARD_LIMIT, catalog_shards, current_trust_root, lock_repo, parse_current,
+    path_present, prepare_objects, read_catalog, read_current, read_fresh_catalog, read_limited,
+    read_pointer, read_trust_root, rebuild, source_archive, write_atomic,
 };
+use sha2::Digest;
 
 use crate::attestation::ATTESTATION_LIMIT;
 use crate::repo::keys::trust::TrustRootExpired;
@@ -45,8 +45,14 @@ use crate::repo::keys::trust::TrustRootExpired;
 use super::{
     ARCHIVE, DOWNLOADS, Hashing, MAX_RETAINED, PAYLOAD_ZSTD_WINDOW_LOG, PUBLISHER_NAME_TARGET,
     RETAINED, ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS,
-    catalog_payloads, compressed_payload_name, delta, read_tuf_root,
+    catalog_payloads, compressed_payload_name, delta,
+    pack::{
+        self, INDEX_LIMIT, INDEX_TARGET, MirrorIndex, MirrorIndexLookup, ObjectKind,
+        ObjectLocation, PackRecord, StandaloneRecord, parse_hash_bytes,
+    },
+    read_tuf_root,
 };
+use std::collections::{HashMap, HashSet};
 
 mod archive;
 mod bootstrap;
@@ -71,7 +77,13 @@ pub(crate) use profile::sync_profile;
 pub(crate) use profile::{ProfilePayloads, sync_profile_for_image, sync_profile_with_payloads};
 
 /// Compressed payloads up to this size are decoded from memory.
-const COMPRESSED_IN_MEMORY: usize = 1 << 20;
+const COMPRESSED_IN_MEMORY: usize = 256 << 10;
+/// Compressed packs up to this size are buffered in memory before extraction.
+const PACK_IN_MEMORY: usize = 2 << 20;
+/// Maximum concurrent pack downloads (bounds peak memory while saturating HTTP/2).
+const PACK_DOWNLOADS: usize = 6;
+/// Maximum concurrent large standalone downloads alongside pack streams.
+const STANDALONE_DOWNLOADS: usize = 32;
 const CACHE_FORMAT: &str = "cps mirror cache v1\n";
 const PUBLISHER_CHECKPOINT: &str = ".tuf/catalog";
 const PROFILE_BINDING: &str = "profile";
@@ -125,13 +137,13 @@ impl RoleCache {
         })
     }
 
-    /// The file name of a versioned targets role, such as `7.objects-a.json`.
+    /// The file name of a versioned targets role, such as `7.objects.json`.
     fn role_name(url: &Url) -> Option<&str> {
         let name = url.path_segments()?.next_back()?;
         let (version, role) = name.strip_suffix(".json")?.split_once('.')?;
         (!version.is_empty()
             && version.bytes().all(|byte| byte.is_ascii_digit())
-            && (role == "targets" || role.starts_with("objects-"))
+            && (role == "targets" || role == "objects" || role.starts_with("objects-"))
             && role
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
@@ -426,6 +438,77 @@ pub(crate) enum SyncTarget<'a> {
 
 /// Verify and cache a release from the first mirror that can serve it.
 pub(crate) fn sync_release(request: SyncRequest<'_>) -> Result<String> {
+    sync_release_inner(request, false)
+}
+
+/// Like [`sync_release`], for verifying a staged mirror into an ephemeral
+/// scratch directory that is deleted immediately afterwards (skips `syncfs`).
+pub(super) fn verify_release(request: SyncRequest<'_>) -> Result<String> {
+    sync_release_inner(request, true)
+}
+
+/// Verify a refreshed mirror's TUF root history, timestamp, snapshot, targets,
+/// `objects` index, and `current` catalog pointer without re-extracting every
+/// manifest and shard (used by `cps repo refresh`, which only re-signs
+/// timestamp/snapshot over already-deployed targets).
+pub(super) fn verify_refresh_metadata(
+    trusted_root: &Path,
+    metadata_url: &str,
+    targets_url: &str,
+    expected_catalog: &str,
+) -> Result<u64> {
+    let anchor = read_tuf_root(trusted_root)?;
+    let endpoint = Endpoint::new(metadata_url, targets_url)?;
+    let scratch = tempfile::tempdir()?;
+    let runtime = crate::transport::runtime()?;
+    runtime.block_on(async {
+        let transport = MirrorTransport::new(None)?;
+        let verified =
+            RepositoryLoader::new(&anchor, endpoint.metadata.clone(), endpoint.targets.clone())
+                .transport(transport)
+                .limits(TUF_LIMITS)
+                .datastore(scratch.path())
+                .load()
+                .await
+                .context("verifying refreshed TUF metadata")?;
+        let (current_name, current_target) = checked_target(&verified, "current", 65, None, None)?;
+        let mut current_bytes = Vec::with_capacity(current_target.length as usize);
+        download_target(
+            &verified,
+            "current",
+            &current_name,
+            current_target,
+            &mut current_bytes,
+        )
+        .await?;
+        let hash = parse_current(&String::from_utf8(current_bytes)?)?;
+        ensure!(
+            hash == expected_catalog,
+            "refreshed mirror advertises catalog {hash}, not {expected_catalog}"
+        );
+        // Verify objects.index.zst is present, matches its TUF digest, and decodes.
+        let index_name = TargetName::new(INDEX_TARGET)?;
+        if let Ok(index_target) = verified.targets().signed.find_target(&index_name, false) {
+            ensure!(
+                index_target.length <= INDEX_LIMIT,
+                "signed mirror object index exceeds {INDEX_LIMIT} bytes"
+            );
+            let mut idx_bytes = Vec::with_capacity(index_target.length as usize);
+            download_target(
+                &verified,
+                INDEX_TARGET,
+                &index_name,
+                index_target,
+                &mut idx_bytes,
+            )
+            .await?;
+            MirrorIndex::decode(&idx_bytes).context("decoding refreshed mirror object index")?;
+        }
+        Ok(verified.root().signed.version.get())
+    })
+}
+
+fn sync_release_inner(request: SyncRequest<'_>, ephemeral: bool) -> Result<String> {
     let SyncRequest {
         repo,
         trusted_root,
@@ -441,7 +524,13 @@ pub(crate) fn sync_release(request: SyncRequest<'_>) -> Result<String> {
             validate_digest(catalog)?;
             let source = SyncSource::new(trusted_root, sources, publisher, trust_key)?;
             let _lock = lock_repo(repo)?;
-            stage_release(repo, &source, !index_only, SyncSelection::Archive(catalog))?;
+            stage_release_inner(
+                repo,
+                &source,
+                !index_only,
+                SyncSelection::Archive(catalog),
+                ephemeral,
+            )?;
             source.sources.record(repo, &open_state(repo)?)?;
             return Ok(catalog.to_owned());
         }
@@ -469,7 +558,20 @@ pub(crate) fn sync_release(request: SyncRequest<'_>) -> Result<String> {
         guard.check_source(&source)?;
     }
     let _lock = lock_repo(repo)?;
-    sync_current_locked(repo, &source, !index_only, &pins, guard.as_ref())
+    let (release, _) = stage_release_inner(
+        repo,
+        &source,
+        !index_only,
+        SyncSelection::Current {
+            binding: None,
+            required: &pins,
+            guard: guard.as_ref(),
+            defer_checkpoint: false,
+        },
+        ephemeral,
+    )?;
+    source.promote(repo, &release, None)?;
+    Ok(release.current)
 }
 
 /// Sync the catalogs a rebuild needs into a cache of its own at `repo`, from
@@ -1069,21 +1171,422 @@ enum SignedMirrors {
     Absent,
 }
 
-struct StagedMirror {
+struct LoadedMirror {
     verified: Repository,
+    targets_base: Url,
+    transport: MirrorTransport,
+    index: Option<Arc<MirrorIndexLookup>>,
+    wrote_any: AtomicBool,
     _scratch: TempDir,
+}
+
+struct WantedObject {
+    kind: ObjectKind,
+    hash: String,
+    limit: u64,
+    exact_len: Option<u64>,
+}
+
+impl LoadedMirror {
+    async fn download_served_file(
+        &self,
+        served_name: &str,
+        expected_len: u64,
+        expected_sha256: Option<&[u8; 32]>,
+        output: &mut impl Write,
+    ) -> Result<()> {
+        let url = self.targets_base.join(served_name)?;
+        let stream = self
+            .transport
+            .open(url)
+            .await
+            .with_context(|| format!("reading target {served_name}"))?;
+        pin_mut!(stream);
+        let mut meter = self.transport.budget.meter();
+        let mut hashing = expected_sha256.map(|_| sha2::Sha256::new());
+        let mut written = 0u64;
+        while let Some(bytes) = stream
+            .try_next()
+            .await
+            .with_context(|| format!("reading target {served_name}"))?
+        {
+            meter.record(bytes.len()).map_err(anyhow::Error::new)?;
+            written = written
+                .checked_add(bytes.len() as u64)
+                .filter(|length| *length <= expected_len)
+                .ok_or_else(|| {
+                    MirrorContent(format!("download exceeds signed length for {served_name}"))
+                })?;
+            if let Some(hasher) = &mut hashing {
+                sha2::Digest::update(hasher, &bytes);
+            }
+            output.write_all(&bytes)?;
+        }
+        ensure!(
+            written == expected_len,
+            MirrorContent(format!("short download for {served_name}"))
+        );
+        if let (Some(expected), Some(hasher)) = (expected_sha256, hashing) {
+            let actual: [u8; 32] = sha2::Digest::finalize(hasher).into();
+            ensure!(
+                actual == *expected,
+                MirrorContent(format!("Hash mismatch for {served_name}"))
+            );
+        }
+        Ok(())
+    }
+
+    async fn fetch_pack(
+        &self,
+        pack: &PackRecord,
+        wanted: HashSet<(ObjectKind, [u8; 32])>,
+        repo: &Path,
+    ) -> Result<()> {
+        let served = pack.served_name();
+        let mut spooled = spooled_tempfile_in(PACK_IN_MEMORY, repo);
+        self.download_served_file(&served, pack.length, Some(&pack.sha256), &mut spooled)
+            .await?;
+        let pack_owned = pack.clone();
+        let repo_owned = repo.to_owned();
+        if !wanted.is_empty() {
+            self.wrote_any.store(true, Ordering::Relaxed);
+        }
+        blocking(move || {
+            spooled.rewind()?;
+            pack::extract_verified_pack(spooled, &pack_owned, &wanted, &repo_owned).map_err(|err| {
+                let msg = format!("{err:#}");
+                let label = if msg.contains("digest mismatch") || msg.contains("length or digest") {
+                    format!("Hash mismatch extracting pack {served}: {msg}")
+                } else {
+                    format!("extracting pack {served}: {msg}")
+                };
+                anyhow::Error::new(MirrorContent(label))
+            })
+        })
+        .await
+    }
+
+    async fn fetch_standalone(
+        &self,
+        record: &StandaloneRecord,
+        repo: &Path,
+        hash: &str,
+    ) -> Result<()> {
+        let served = record.served_name();
+        let parent = repo.join(record.kind.dir());
+        let destination = parent.join(hash);
+        if record.kind == ObjectKind::Blobs && record.compressed {
+            ensure!(
+                record.stored_length > 0 && record.stored_length < record.obj_length,
+                "invalid signed length for {}",
+                record.target_name()
+            );
+            let mut compressed = spooled_tempfile_in(COMPRESSED_IN_MEMORY, &parent);
+            self.download_served_file(
+                &served,
+                record.stored_length,
+                Some(&record.stored_sha256),
+                &mut compressed,
+            )
+            .await?;
+            let mut result = NamedTempFile::new_in(&parent)?;
+            let digest_hex = hash.to_owned();
+            let obj_length = record.obj_length;
+            let name = record.target_name();
+            result = blocking(move || {
+                compressed.rewind()?;
+                copy_compressed_payload(compressed, result.as_file_mut(), &digest_hex, obj_length)
+                    .with_context(|| format!("decoding {name}"))?;
+                Ok(result)
+            })
+            .await?;
+            result.persist(destination)?;
+            self.wrote_any.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        ensure!(
+            record.stored_length == record.obj_length && record.stored_sha256 == record.obj_sha256,
+            "signed digest or length mismatch for {}/{}",
+            record.kind.dir(),
+            hash
+        );
+        let mut temp = NamedTempFile::new_in(&parent)?;
+        self.download_served_file(
+            &served,
+            record.stored_length,
+            Some(&record.stored_sha256),
+            &mut temp,
+        )
+        .await?;
+        temp.persist(destination)?;
+        self.wrote_any.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn fetch_objects_batch(
+        &self,
+        repo: &Path,
+        wanted: Vec<WantedObject>,
+        expand_catalog_pack: bool,
+    ) -> Result<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let Some(index) = self.index.as_ref() else {
+            return self.fetch_objects_legacy(repo, wanted).await;
+        };
+        let mut resolved = Vec::with_capacity(wanted.len());
+        let mut seen = HashSet::with_capacity(wanted.len());
+        for item in wanted {
+            validate_digest(&item.hash)?;
+            let hash_bytes = parse_hash_bytes(&item.hash)?;
+            if !seen.insert((item.kind, hash_bytes)) {
+                continue;
+            }
+            let location = index.find(item.kind, &item.hash)?.ok_or_else(|| {
+                MirrorContent(format!(
+                    "missing object {}/{} in signed mirror index",
+                    item.kind.dir(),
+                    item.hash
+                ))
+            })?;
+            let signed_len = match location {
+                ObjectLocation::Packed { length, .. } => length,
+                ObjectLocation::Standalone(idx) => index.index.standalone[idx].obj_length,
+            };
+            ensure!(
+                signed_len <= item.limit && item.exact_len.is_none_or(|len| signed_len == len),
+                "invalid signed length for {}/{}",
+                item.kind.dir(),
+                item.hash
+            );
+            resolved.push((item.kind, item.hash, hash_bytes, signed_len, location));
+        }
+
+        // Check locally cached objects in parallel via RepoDir (avoids Root::open overhead).
+        let check_items: Vec<(String, String, u64)> = resolved
+            .iter()
+            .map(|(kind, hash, _, len, _)| (format!("{}/{}", kind.dir(), hash), hash.clone(), *len))
+            .collect();
+        let repo_owned = repo.to_owned();
+        let cached_flags = blocking(move || {
+            let repo_dir = crate::io_util::RepoDir::open(&repo_owned)?;
+            parallel::map(&check_items, |(name, hash, len)| {
+                cached_object_in(&repo_dir, name, hash, *len)
+            })
+        })
+        .await?;
+
+        let mut packs_needed: HashMap<usize, HashSet<(ObjectKind, [u8; 32])>> = HashMap::new();
+        let mut standalone_needed: Vec<(&StandaloneRecord, String)> = Vec::new();
+        for ((kind, hash, hash_bytes, _, location), is_cached) in
+            resolved.into_iter().zip(cached_flags)
+        {
+            if is_cached {
+                continue;
+            }
+            match location {
+                ObjectLocation::Packed { pack_index, .. } => {
+                    packs_needed
+                        .entry(pack_index)
+                        .or_default()
+                        .insert((kind, hash_bytes));
+                }
+                ObjectLocation::Standalone(idx) => {
+                    standalone_needed.push((&index.index.standalone[idx], hash));
+                }
+            }
+        }
+
+        if expand_catalog_pack && !packs_needed.is_empty() {
+            let repo_dir = crate::io_util::RepoDir::open(repo)?;
+            for (&pack_index, set) in &mut packs_needed {
+                for entry in &index.index.packs[pack_index].entries {
+                    let limit = match entry.kind {
+                        ObjectKind::Catalogs => CATALOG_ROOT_LIMIT,
+                        ObjectKind::CatalogShards => SHARD_LIMIT,
+                        ObjectKind::FileIndexes => FILE_INDEX_LIMIT,
+                        _ => continue,
+                    };
+                    if entry.length <= limit {
+                        let name = format!("{}/{}", entry.kind.dir(), hex::encode(entry.sha256));
+                        if !repo_dir.exists(&name) {
+                            set.insert((entry.kind, entry.sha256));
+                        }
+                    }
+                }
+            }
+        }
+
+        let packs_fut = async {
+            if !packs_needed.is_empty() {
+                let mut pack_list: Vec<_> = packs_needed.into_iter().collect();
+                pack_list.sort_by_key(|&(idx, _)| std::cmp::Reverse(index.index.packs[idx].length));
+                stream::iter(pack_list)
+                    .map(|(pack_idx, wanted_set)| {
+                        let pack = &index.index.packs[pack_idx];
+                        self.fetch_pack(pack, wanted_set, repo)
+                    })
+                    .buffer_unordered(PACK_DOWNLOADS)
+                    .try_for_each(|()| async { Ok(()) })
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+
+        let standalone_fut = async {
+            if !standalone_needed.is_empty() {
+                standalone_needed.sort_by_key(|(rec, _)| std::cmp::Reverse(rec.stored_length));
+                stream::iter(standalone_needed)
+                    .map(|(record, hash)| async move {
+                        self.fetch_standalone(record, repo, &hash).await
+                    })
+                    .buffer_unordered(STANDALONE_DOWNLOADS)
+                    .try_for_each(|()| async { Ok(()) })
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+
+        futures_util::future::try_join(packs_fut, standalone_fut).await?;
+        Ok(())
+    }
+
+    async fn fetch_objects_legacy(&self, repo: &Path, wanted: Vec<WantedObject>) -> Result<()> {
+        let mut blobs = Vec::new();
+        let mut others = Vec::new();
+        for item in wanted {
+            if item.kind == ObjectKind::Blobs {
+                let len = item
+                    .exact_len
+                    .context("payload fetch requires exact signed length")?;
+                blobs.push((item.hash, len));
+            } else {
+                others.push(item);
+            }
+        }
+        if !others.is_empty() {
+            self.wrote_any.store(true, Ordering::Relaxed);
+            stream::iter(others)
+                .map(|item| async move {
+                    fetch_object(
+                        &self.verified,
+                        repo,
+                        item.kind.dir(),
+                        &item.hash,
+                        item.limit,
+                        item.exact_len,
+                    )
+                    .await
+                })
+                .buffer_unordered(DOWNLOADS)
+                .try_for_each(|()| async { Ok(()) })
+                .await?;
+        }
+        if !blobs.is_empty() {
+            self.wrote_any.store(true, Ordering::Relaxed);
+            stream::iter(blobs)
+                .map(|(hash, len)| async move {
+                    fetch_verified_payload(&self.verified, repo, &hash, len).await
+                })
+                .buffer_unordered(DOWNLOADS)
+                .try_for_each(|()| async { Ok(()) })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_payloads<'a>(
+        &self,
+        repo: &Path,
+        blobs: impl IntoIterator<Item = (&'a str, u64)>,
+    ) -> Result<()> {
+        let wanted = blobs
+            .into_iter()
+            .map(|(hash, len)| WantedObject {
+                kind: ObjectKind::Blobs,
+                hash: hash.to_owned(),
+                limit: len,
+                exact_len: Some(len),
+            })
+            .collect();
+        self.fetch_objects_batch(repo, wanted, false).await
+    }
+
+    fn verify_payload_listed(&self, hash: &str, length: u64) -> Result<()> {
+        validate_digest(hash)?;
+        if let Some(index) = &self.index {
+            let loc = index
+                .find(ObjectKind::Blobs, hash)?
+                .with_context(|| format!("checking TUF payload blobs/{hash}"))?;
+            match loc {
+                ObjectLocation::Packed { length: len, .. } => {
+                    ensure!(len == length, "invalid signed length for blobs/{hash}");
+                }
+                ObjectLocation::Standalone(idx) => {
+                    let rec = &index.index.standalone[idx];
+                    ensure!(
+                        rec.obj_length == length,
+                        "invalid signed length for blobs/{hash}"
+                    );
+                    if rec.compressed {
+                        ensure!(
+                            rec.stored_length > 0 && rec.stored_length < length,
+                            "invalid signed length for {}",
+                            rec.target_name()
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+        checked_payload_target(&self.verified, hash, length).map(drop)
+    }
+
+    fn verify_source_archive_listed(&self, sha256: &str, size: u64) -> Result<()> {
+        validate_digest(sha256)?;
+        if let Some(index) = &self.index {
+            let loc = index
+                .find(ObjectKind::SourceArchives, sha256)?
+                .with_context(|| format!("checking archived source {sha256} on the mirror"))?;
+            let ObjectLocation::Standalone(idx) = loc else {
+                anyhow::bail!("unexpected packed source archive {sha256}");
+            };
+            let rec = &index.index.standalone[idx];
+            ensure!(
+                rec.stored_sha256 == rec.obj_sha256,
+                "signed digest mismatch for source-archives/{sha256}"
+            );
+            ensure!(
+                rec.obj_length == size && rec.stored_length == size,
+                "invalid signed length for source-archives/{sha256}"
+            );
+            return Ok(());
+        }
+        let name = format!("{}/{}", source_archive::OBJECTS, sha256);
+        checked_target(&self.verified, &name, size, Some(sha256), Some(size))
+            .with_context(|| format!("checking archived source {sha256} on the mirror"))
+            .map(drop)
+    }
+}
+
+struct StagedMirror {
+    mirror: LoadedMirror,
     runtime: tokio::runtime::Runtime,
 }
 
 impl StagedMirror {
     fn fetch_payloads(&self, repo: &Path, blobs: &BTreeMap<String, u64>) -> Result<()> {
         let batch = Batch::new(repo)?;
-        self.runtime.block_on(fetch_verified_payloads(
-            &self.verified,
+        self.mirror.wrote_any.store(false, Ordering::Relaxed);
+        self.runtime.block_on(self.mirror.fetch_payloads(
             repo,
             blobs.iter().map(|(hash, length)| (hash.as_str(), *length)),
         ))?;
-        batch.sync()
+        if self.mirror.wrote_any.load(Ordering::Relaxed) {
+            batch.sync()?;
+        }
+        Ok(())
     }
 }
 
@@ -1245,17 +1748,27 @@ fn stage_release(
     full: bool,
     selection: SyncSelection<'_>,
 ) -> Result<(StagedRelease, StagedMirror)> {
+    stage_release_inner(repo, source, full, selection, false)
+}
+
+fn stage_release_inner(
+    repo: &Path,
+    source: &SyncSource<'_>,
+    full: bool,
+    selection: SyncSelection<'_>,
+    ephemeral: bool,
+) -> Result<(StagedRelease, StagedMirror)> {
     let state = repo.join(".tuf");
     let directory = initialize_cache(repo, source, &selection)?;
     let mirror = source.sources.resolve(&directory)?;
     let runtime = crate::transport::runtime()?;
     let batch = Batch::new(repo)?;
-    let (release, verified, scratch) = try_mirrors(source.publisher, &mirror, |endpoint| {
+    let (release, loaded) = try_mirrors(source.publisher, &mirror, |endpoint| {
         let auth = source
             .sources
             .resolved_auth_for_endpoint(&directory, endpoint)?;
         runtime.block_on(async {
-            let (verified, scratch) = load_mirror(
+            let loaded = load_mirror(
                 &state,
                 &directory,
                 endpoint,
@@ -1273,29 +1786,35 @@ fn stage_release(
                 } => {
                     materialize(
                         repo,
-                        &verified,
+                        &loaded,
                         source,
-                        full,
-                        required,
-                        guard,
-                        defer_checkpoint,
+                        MaterializeOptions {
+                            full,
+                            required,
+                            guard,
+                            defer_checkpoint,
+                            ephemeral,
+                        },
                     )
                     .await
                 }
                 SyncSelection::Archive(pin) => {
-                    materialize_archive(repo, &verified, source, full, pin).await
+                    materialize_archive(repo, &loaded, source, full, pin).await
                 }
             }?;
-            // The caller is about to promote what was cached.
-            batch.sync()?;
-            Ok((release, verified, scratch))
+            // The caller is about to promote what was cached. Skip syncfs when
+            // nothing was written (unchanged sync) or when verifying into a
+            // disposable scratch directory.
+            if !ephemeral && loaded.wrote_any.load(Ordering::Relaxed) {
+                batch.sync()?;
+            }
+            Ok((release, loaded))
         })
     })?;
     Ok((
         release,
         StagedMirror {
-            verified,
-            _scratch: scratch,
+            mirror: loaded,
             runtime,
         },
     ))
@@ -1308,7 +1827,7 @@ async fn load_mirror(
     endpoint: &Endpoint,
     anchor: Option<Vec<u8>>,
     auth: Option<&MirrorAuth>,
-) -> Result<(Repository, TempDir)> {
+) -> Result<LoadedMirror> {
     let scratch = TempDir::new_in(state)?;
     // Each attempt has its own deadline, so a stalled mirror leaves time for the next.
     let mut transport = MirrorTransport::new(
@@ -1354,7 +1873,59 @@ async fn load_mirror(
     }
     let verified = result.context("verifying TUF metadata")?;
     roles.keep()?;
-    Ok((verified, scratch))
+
+    let index = load_mirror_index(state, &verified).await?;
+    Ok(LoadedMirror {
+        verified,
+        targets_base: endpoint.targets.clone(),
+        transport,
+        index,
+        wrote_any: AtomicBool::new(false),
+        _scratch: scratch,
+    })
+}
+
+async fn load_mirror_index(
+    state: &Path,
+    verified: &Repository,
+) -> Result<Option<Arc<MirrorIndexLookup>>> {
+    let target_name = TargetName::new(INDEX_TARGET)?;
+    let Ok(target) = verified.targets().signed.find_target(&target_name, false) else {
+        return Ok(None);
+    };
+    ensure!(
+        target.length <= INDEX_LIMIT,
+        "signed mirror object index exceeds {INDEX_LIMIT} bytes"
+    );
+    let expected_hash = hex::encode(target.hashes.sha256.as_ref());
+    let cache_dir = state.join("index");
+    let cached_path = cache_dir.join(&expected_hash);
+    if path_present(&cached_path)?
+        && let Ok(file) = File::open(&cached_path)
+        && file.metadata().is_ok_and(|m| m.len() == target.length)
+        && let Ok(bytes) = read_limited(file, INDEX_LIMIT)
+        && digest(&bytes) == expected_hash
+        && let Ok(index) = MirrorIndex::decode(&bytes)
+    {
+        return Ok(Some(Arc::new(index.lookup()?)));
+    }
+    let mut bytes = Vec::with_capacity(target.length as usize);
+    download_target(verified, INDEX_TARGET, &target_name, target, &mut bytes).await?;
+    let index = MirrorIndex::decode(&bytes).map_err(|err| {
+        anyhow::Error::new(MirrorContent(format!("invalid {INDEX_TARGET}: {err:#}")))
+    })?;
+    let lookup = Arc::new(index.lookup()?);
+    if std::fs::create_dir_all(&cache_dir).is_ok() {
+        let _ = write_atomic(&cached_path, &bytes, false);
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_str() != Some(expected_hash.as_str()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(Some(lookup))
 }
 
 fn check_mirror_mode(state: &Path, verified: &Repository) -> Result<()> {
@@ -1432,12 +2003,19 @@ fn fetch_payload_set<'a>(
     root: Option<&Root>,
 ) -> Result<()> {
     let mut missing: Vec<_> = blobs.into_iter().collect();
-    let mut cached = parallel::map(&missing, |&(hash, length, _)| {
-        validate_digest(hash)?;
-        cached_object(repo, &format!("blobs/{hash}"), hash, length)
-    })?
-    .into_iter();
-    missing.retain(|_| cached.next() == Some(false));
+    if path_present(repo)? {
+        let repo_dir = crate::io_util::RepoDir::open(repo)?;
+        let mut cached = parallel::map(&missing, |&(hash, length, _)| {
+            validate_digest(hash)?;
+            cached_object_in(&repo_dir, &format!("blobs/{hash}"), hash, length)
+        })?
+        .into_iter();
+        missing.retain(|_| cached.next() == Some(false));
+    } else {
+        for &(hash, _, _) in &missing {
+            validate_digest(hash)?;
+        }
+    }
     if missing.is_empty() {
         return Ok(());
     }
@@ -1456,34 +2034,41 @@ fn fetch_payload_set<'a>(
         mirrors::local_list_path(&image_config_dir(&Root::fd_path(root.as_file())), publisher)
     });
     let runtime = crate::transport::runtime()?;
+    let repo_dir = crate::io_util::RepoDir::open(repo)?;
+    let mut wrote_any = false;
     try_mirrors(publisher, &mirror, |endpoint| {
         let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, local_list.as_deref())?;
         runtime.block_on(async {
-            let (verified, _scratch) =
-                load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
+            let loaded = load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
             let mut full = Vec::new();
             for &(hash, length, base) in &missing {
                 // An earlier mirror may have delivered it before failing.
-                if cached_object(repo, &format!("blobs/{hash}"), hash, length)? {
+                if cached_object_in(&repo_dir, &format!("blobs/{hash}"), hash, length)? {
                     continue;
                 }
                 if let (Some(root), Some(base)) = (root, base)
-                    && try_delta(&verified, repo, root, base, hash, length)
+                    && try_delta(&loaded, repo, root, base, hash, length)
                         .await
                         .is_ok()
                 {
+                    loaded.wrote_any.store(true, Ordering::Relaxed);
                     continue;
                 }
                 full.push((hash, length));
             }
-            fetch_verified_payloads(&verified, repo, full).await
+            loaded.fetch_payloads(repo, full).await?;
+            wrote_any |= loaded.wrote_any.load(Ordering::Relaxed);
+            Ok(())
         })
     })?;
-    batch.sync()
+    if wrote_any {
+        batch.sync()?;
+    }
+    Ok(())
 }
 
 async fn try_delta(
-    verified: &Repository,
+    mirror: &LoadedMirror,
     repo: &Path,
     image: &Root,
     base: DeltaBase<'_>,
@@ -1493,20 +2078,52 @@ async fn try_delta(
     ensure!(base.hash != hash, "delta base and result are identical");
     validate_digest(base.hash)?;
     let name = delta::target_name(base.hash, hash);
-    let (target_name, target) =
-        checked_target(verified, &name, delta::patch_limit(length), None, None)?;
-    let full = checked_payload_target(verified, hash, length)?;
-    ensure!(
-        target.length < full.metadata.length,
-        "delta is no smaller than the full payload"
-    );
     let base_file = Root::open(repo)?
         .file(&format!("blobs/{}", base.hash))
         .and_then(|file| delta::verified_file(file, base.hash, base.length))
         .or_else(|_| delta::verified_file(image.file(base.path)?, base.hash, base.length))?;
     let parent = repo.join("blobs");
     let mut patch = NamedTempFile::new_in(&parent)?;
-    download_target(verified, &name, &target_name, target, &mut patch).await?;
+    if let Some(index) = &mirror.index {
+        let delta_rec = index
+            .find_delta(&name)
+            .context("delta not listed in mirror index")?;
+        ensure!(
+            delta_rec.stored_length <= delta::patch_limit(length),
+            "delta exceeds patch limit"
+        );
+        let full_wire_len = match index.find(ObjectKind::Blobs, hash)? {
+            Some(ObjectLocation::Standalone(idx)) => index.index.standalone[idx].stored_length,
+            Some(ObjectLocation::Packed { length: len, .. }) => len,
+            None => anyhow::bail!("missing payload in mirror index"),
+        };
+        ensure!(
+            delta_rec.stored_length < full_wire_len,
+            "delta is no smaller than the full payload"
+        );
+        mirror
+            .download_served_file(
+                &delta_rec.served_name(),
+                delta_rec.stored_length,
+                Some(&delta_rec.stored_sha256),
+                &mut patch,
+            )
+            .await?;
+    } else {
+        let (target_name, target) = checked_target(
+            &mirror.verified,
+            &name,
+            delta::patch_limit(length),
+            None,
+            None,
+        )?;
+        let full = checked_payload_target(&mirror.verified, hash, length)?;
+        ensure!(
+            target.length < full.metadata.length,
+            "delta is no smaller than the full payload"
+        );
+        download_target(&mirror.verified, &name, &target_name, target, &mut patch).await?;
+    }
     let mut result = NamedTempFile::new_in(&parent)?;
     delta::reconstruct(
         &base_file,
@@ -1522,21 +2139,6 @@ async fn try_delta(
     );
     result.persist(parent.join(hash))?;
     Ok(())
-}
-
-/// Download payloads into the cache without flushing them. A power loss may
-/// leave some damaged under their final name, which `cached_object` detects,
-/// so callers flush once, after the last one.
-async fn fetch_verified_payloads<'a>(
-    verified: &Repository,
-    repo: &Path,
-    blobs: impl IntoIterator<Item = (&'a str, u64)>,
-) -> Result<()> {
-    stream::iter(blobs)
-        .map(|(hash, length)| fetch_verified_payload(verified, repo, hash, length))
-        .buffer_unordered(DOWNLOADS)
-        .try_for_each(|()| async { Ok(()) })
-        .await
 }
 
 struct PayloadTarget<'a> {
@@ -1659,18 +2261,19 @@ pub(super) fn check_compressed_payload(source: impl Read, hash: &str, length: u6
 }
 
 fn decode_payload(
-    source: impl Read,
+    mut source: impl Read,
     destination: &mut impl Write,
     hash: &str,
     length: u64,
 ) -> Result<()> {
-    let mut decoder = zstd::stream::read::Decoder::new(source)?;
-    decoder.window_log_max(PAYLOAD_ZSTD_WINDOW_LOG)?;
-    let copied = std::io::copy(&mut decoder.by_ref().take(length), destination)?;
-    ensure!(
-        copied == length && decoder.read(&mut [0])? == 0,
-        "decompressed payload length mismatch for {hash}"
-    );
+    crate::io_util::decompress_stream(
+        &mut source,
+        destination,
+        Some(PAYLOAD_ZSTD_WINDOW_LOG),
+        length,
+        true,
+    )
+    .with_context(|| format!("decompressed payload length mismatch for {hash}"))?;
     Ok(())
 }
 
@@ -1695,10 +2298,9 @@ pub(in crate::repo) fn fetch_source_archives(
     try_mirrors(publisher, &mirror, |endpoint| {
         let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, None)?;
         runtime.block_on(async {
-            let (verified, _scratch) =
-                load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
+            let loaded = load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
             let output = Root::fd_path(destination.as_file());
-            let verified = &verified;
+            let loaded = &loaded;
             let output = &output;
             // An earlier mirror may have delivered some before failing.
             let mut wanted = Vec::new();
@@ -1709,19 +2311,41 @@ pub(in crate::repo) fn fetch_source_archives(
             }
             stream::iter(wanted)
                 .map(|pin| async move {
-                    let name = format!("{}/{}", source_archive::OBJECTS, pin.sha256);
-                    let (target_name, target) = checked_target(
-                        verified,
-                        &name,
-                        pin.size,
-                        Some(&pin.sha256),
-                        Some(pin.size),
-                    )
-                    .with_context(|| {
-                        format!("checking archived source {} on the mirror", pin.sha256)
-                    })?;
                     let mut temp = NamedTempFile::new_in(output)?;
-                    download_target(verified, &name, &target_name, target, &mut temp).await?;
+                    if let Some(index) = &loaded.index {
+                        loaded.verify_source_archive_listed(&pin.sha256, pin.size)?;
+                        let Some(ObjectLocation::Standalone(idx)) =
+                            index.find(ObjectKind::SourceArchives, &pin.sha256)?
+                        else {
+                            anyhow::bail!(
+                                "missing archived source {} in signed mirror index",
+                                pin.sha256
+                            );
+                        };
+                        let rec = &index.index.standalone[idx];
+                        loaded
+                            .download_served_file(
+                                &rec.served_name(),
+                                rec.stored_length,
+                                Some(&rec.stored_sha256),
+                                &mut temp,
+                            )
+                            .await?;
+                    } else {
+                        let name = format!("{}/{}", source_archive::OBJECTS, pin.sha256);
+                        let (target_name, target) = checked_target(
+                            &loaded.verified,
+                            &name,
+                            pin.size,
+                            Some(&pin.sha256),
+                            Some(pin.size),
+                        )
+                        .with_context(|| {
+                            format!("checking archived source {} on the mirror", pin.sha256)
+                        })?;
+                        download_target(&loaded.verified, &name, &target_name, target, &mut temp)
+                            .await?;
+                    }
                     publish_verified(destination, temp, pin)
                 })
                 .buffer_unordered(DOWNLOADS)
@@ -1748,24 +2372,50 @@ fn check_cache_origin(directory: &Root, publisher: &str, key: &[u8]) -> Result<(
     validate_digest(anchor)
 }
 
+struct MaterializeOptions<'a> {
+    full: bool,
+    required: &'a [&'a CatalogPin],
+    guard: Option<&'a ImageGuard>,
+    defer_checkpoint: bool,
+    ephemeral: bool,
+}
+
 async fn materialize(
     repo: &Path,
-    verified: &Repository,
+    mirror: &LoadedMirror,
     source: &SyncSource<'_>,
-    full: bool,
-    required: &[&CatalogPin],
-    guard: Option<&ImageGuard>,
-    defer_checkpoint: bool,
+    options: MaterializeOptions<'_>,
 ) -> Result<StagedRelease> {
+    let MaterializeOptions {
+        full,
+        required,
+        guard,
+        defer_checkpoint,
+        ephemeral,
+    } = options;
+    let verified = &mirror.verified;
     let publisher = source.publisher;
     let key = &source.key;
     let batch = Batch::new(repo)?;
-    let pointer = download(verified, "current", repo, 65, None, None)
-        .await?
-        .context("missing catalog pointer download")?;
-    let hash = parse_current(&String::from_utf8(read_limited(pointer.reopen()?, 65)?)?)?;
+    let (current_name, current_target) = checked_target(verified, "current", 65, None, None)?;
+    let current_sha256 = hex::encode(current_target.hashes.sha256.as_ref());
+    let hash = if cached_object(repo, "current", &current_sha256, current_target.length)? {
+        let bytes = read_limited(File::open(repo.join("current"))?, 65)?;
+        parse_current(&String::from_utf8(bytes)?)?
+    } else {
+        let mut bytes = Vec::with_capacity(current_target.length as usize);
+        download_target(
+            verified,
+            "current",
+            &current_name,
+            current_target,
+            &mut bytes,
+        )
+        .await?;
+        parse_current(&String::from_utf8(bytes)?)?
+    };
     let signed_mirrors = signed_mirror_list(verified, repo).await?;
-    fetch_catalog(verified, repo, &hash).await?;
+    fetch_catalog(mirror, repo, &hash).await?;
     // A current catalog becomes the rollback anchor, so its trust root must
     // be unexpired. Retained and archived catalogs are historical pins.
     let catalog = read_fresh_catalog(repo, &hash, publisher, key)?;
@@ -1782,14 +2432,16 @@ async fn materialize(
         }
         // Remember the signed catalog even when its payloads cannot be fetched.
         if !defer_checkpoint {
-            batch.sync()?;
+            if !ephemeral && mirror.wrote_any.load(Ordering::Relaxed) {
+                batch.sync()?;
+            }
             record_catalog_checkpoint(repo, &hash)?;
         }
     }
     for pin in required.iter().filter(|pin| pin.sha256 == hash) {
         pin.check_lineage(&catalog)?;
     }
-    cache_file_index(verified, repo, &catalog).await?;
+    cache_file_index(mirror, repo, &catalog).await?;
     let mut entries = BTreeMap::new();
     let mut attestations = BTreeSet::new();
     let mut rebuild_objects = BTreeMap::new();
@@ -1806,7 +2458,7 @@ async fn materialize(
         let document = String::from_utf8(read_limited(file.reopen()?, RETAINED_LIMIT)?)?;
         let retained = retained_catalogs(document.lines(), &hash)?;
         for pin in retained {
-            fetch_catalog(verified, repo, pin).await?;
+            fetch_catalog(mirror, repo, pin).await?;
             let previous = read_catalog(repo, pin, publisher, key)?;
             previous.check_successor(&catalog).with_context(|| {
                 format!("checking retained catalog {pin} against current {hash}")
@@ -1814,7 +2466,7 @@ async fn materialize(
             for required in required.iter().filter(|required| required.sha256 == pin) {
                 required.check_lineage(&previous)?;
             }
-            cache_file_index(verified, repo, &previous).await?;
+            cache_file_index(mirror, repo, &previous).await?;
             collect_rebuild_objects(&previous, &mut rebuild_objects, &mut attestations);
             entries.extend(previous.entries);
             attestations.extend(previous.attestations.into_values());
@@ -1831,10 +2483,21 @@ async fn materialize(
         );
     }
     collect_rebuild_objects(&catalog, &mut rebuild_objects, &mut attestations);
-    cache_rebuild_objects(verified, repo, &catalog, rebuild_objects).await?;
-    entries.extend(catalog.entries);
-    attestations.extend(catalog.attestations.into_values());
-    cache_objects(verified, repo, publisher, entries, attestations, full).await?;
+    entries.extend(catalog.entries.clone());
+    attestations.extend(catalog.attestations.values().cloned());
+    cache_release_metadata_and_objects(
+        mirror,
+        repo,
+        publisher,
+        &catalog,
+        ReleaseMetadataSet {
+            rebuild_objects,
+            entries,
+            attestations,
+        },
+        full,
+    )
+    .await?;
     Ok(StagedRelease {
         current: hash,
         retained: retained_hashes,
@@ -1873,25 +2536,29 @@ async fn signed_mirror_list(verified: &Repository, repo: &Path) -> Result<Signed
 
 async fn materialize_archive(
     repo: &Path,
-    verified: &Repository,
+    mirror: &LoadedMirror,
     source: &SyncSource<'_>,
     full: bool,
     hash: &str,
 ) -> Result<StagedRelease> {
-    fetch_catalog(verified, repo, hash).await?;
+    fetch_catalog(mirror, repo, hash).await?;
     let catalog = read_catalog(repo, hash, source.publisher, &source.key)?;
-    cache_file_index(verified, repo, &catalog).await?;
+    cache_file_index(mirror, repo, &catalog).await?;
     let mut rebuild_objects = BTreeMap::new();
     let mut attestations = BTreeSet::new();
     collect_rebuild_objects(&catalog, &mut rebuild_objects, &mut attestations);
-    cache_rebuild_objects(verified, repo, &catalog, rebuild_objects).await?;
-    attestations.extend(catalog.attestations.into_values());
-    cache_objects(
-        verified,
+    attestations.extend(catalog.attestations.values().cloned());
+    let entries = catalog.entries.clone();
+    cache_release_metadata_and_objects(
+        mirror,
         repo,
         source.publisher,
-        catalog.entries,
-        attestations,
+        &catalog,
+        ReleaseMetadataSet {
+            rebuild_objects,
+            entries,
+            attestations,
+        },
         full,
     )
     .await?;
@@ -1904,49 +2571,94 @@ async fn materialize_archive(
 
 /// Fetch a signed catalog root and the shards it commits to. Shards already
 /// cached under their digest are not transferred again.
-async fn fetch_catalog(verified: &Repository, repo: &Path, hash: &str) -> Result<()> {
-    fetch_object(verified, repo, "catalogs", hash, CATALOG_ROOT_LIMIT, None).await?;
-    let shards = catalog_shards(repo, hash)?;
-    stream::iter(shards)
-        .map(|shard| async move {
-            fetch_object(verified, repo, SHARD_OBJECTS, &shard, SHARD_LIMIT, None).await
-        })
-        .buffer_unordered(DOWNLOADS)
-        .try_for_each(|()| async { Ok(()) })
-        .await
-}
-
-async fn cache_file_index(verified: &Repository, repo: &Path, catalog: &Catalog) -> Result<()> {
-    stream::iter(catalog.file_indexes())
-        .map(|hash| async move {
-            fetch_object(
-                verified,
-                repo,
-                FILE_INDEX_OBJECTS,
-                &hash,
-                FILE_INDEX_LIMIT,
-                None,
-            )
-            .await
-        })
-        .buffer_unordered(DOWNLOADS)
-        .try_for_each(|()| async { Ok(()) })
-        .await
-}
-
-async fn cache_rebuild_objects(
-    verified: &Repository,
-    repo: &Path,
-    catalog: &Catalog,
-    rebuild_objects: BTreeMap<String, u64>,
-) -> Result<()> {
-    stream::iter(rebuild_objects)
-        .map(|(hash, limit)| async move {
-            fetch_object(verified, repo, rebuild::OBJECTS, &hash, limit, None).await
-        })
-        .buffer_unordered(DOWNLOADS)
-        .try_for_each(|()| async { Ok(()) })
+async fn fetch_catalog(mirror: &LoadedMirror, repo: &Path, hash: &str) -> Result<()> {
+    mirror
+        .fetch_objects_batch(
+            repo,
+            vec![WantedObject {
+                kind: ObjectKind::Catalogs,
+                hash: hash.to_owned(),
+                limit: CATALOG_ROOT_LIMIT,
+                exact_len: None,
+            }],
+            true,
+        )
         .await?;
+    let shards = catalog_shards(repo, hash)?;
+    let wanted = shards
+        .into_iter()
+        .map(|shard| WantedObject {
+            kind: ObjectKind::CatalogShards,
+            hash: shard,
+            limit: SHARD_LIMIT,
+            exact_len: None,
+        })
+        .collect();
+    mirror.fetch_objects_batch(repo, wanted, true).await
+}
+
+async fn cache_file_index(mirror: &LoadedMirror, repo: &Path, catalog: &Catalog) -> Result<()> {
+    let wanted = catalog
+        .file_indexes()
+        .into_iter()
+        .map(|hash| WantedObject {
+            kind: ObjectKind::FileIndexes,
+            hash,
+            limit: FILE_INDEX_LIMIT,
+            exact_len: None,
+        })
+        .collect();
+    mirror.fetch_objects_batch(repo, wanted, true).await
+}
+
+struct ReleaseMetadataSet {
+    rebuild_objects: BTreeMap<String, u64>,
+    entries: BTreeMap<String, CatalogEntry>,
+    attestations: BTreeSet<String>,
+}
+
+async fn cache_release_metadata_and_objects(
+    mirror: &LoadedMirror,
+    repo: &Path,
+    publisher: &str,
+    catalog: &Catalog,
+    objects: ReleaseMetadataSet,
+    full: bool,
+) -> Result<()> {
+    let ReleaseMetadataSet {
+        rebuild_objects,
+        entries,
+        attestations,
+    } = objects;
+    // Batch all package-level metadata (manifests, attestations, build-inputs)
+    // together so shared metadata packs are downloaded at most once.
+    let mut meta = Vec::with_capacity(rebuild_objects.len() + entries.len() + attestations.len());
+    for (hash, limit) in rebuild_objects {
+        meta.push(WantedObject {
+            kind: ObjectKind::BuildInputs,
+            hash,
+            limit,
+            exact_len: None,
+        });
+    }
+    for entry in entries.values() {
+        meta.push(WantedObject {
+            kind: ObjectKind::Manifests,
+            hash: entry.manifest_digest().to_owned(),
+            limit: MANIFEST_LIMIT,
+            exact_len: None,
+        });
+    }
+    for sha256 in attestations {
+        meta.push(WantedObject {
+            kind: ObjectKind::Attestations,
+            hash: sha256,
+            limit: ATTESTATION_LIMIT,
+            exact_len: None,
+        });
+    }
+    mirror.fetch_objects_batch(repo, meta, false).await?;
+
     if catalog.source_archives_required {
         let recipes: BTreeMap<_, _> = catalog
             .build_inputs
@@ -1956,8 +2668,8 @@ async fn cache_rebuild_objects(
         let recipes: Vec<_> = recipes.into_values().collect();
         parallel::map(&recipes, |inputs| {
             for pin in source_archive::archived_pins(repo, inputs)? {
-                let name = format!("{}/{}", source_archive::OBJECTS, pin.sha256);
-                checked_target(verified, &name, pin.size, Some(&pin.sha256), Some(pin.size))
+                mirror
+                    .verify_source_archive_listed(&pin.sha256, pin.size)
                     .with_context(|| {
                         format!(
                             "checking required archived source {} on the mirror",
@@ -1966,6 +2678,23 @@ async fn cache_rebuild_objects(
                     })?;
             }
             Ok(())
+        })?;
+    }
+
+    let payloads = catalog_payloads(repo, publisher, &entries)?;
+    if full {
+        mirror
+            .fetch_payloads(
+                repo,
+                payloads
+                    .iter()
+                    .map(|(hash, length)| (hash.as_str(), *length)),
+            )
+            .await?;
+    } else {
+        let payloads: Vec<_> = payloads.iter().collect();
+        parallel::map(&payloads, |&(sha256, length)| {
+            mirror.verify_payload_listed(sha256, *length)
         })?;
     }
     Ok(())
@@ -1996,57 +2725,6 @@ fn record_catalog_checkpoint(repo: &Path, hash: &str) -> Result<()> {
         format!("{hash}\n").as_bytes(),
         false,
     )
-}
-
-async fn cache_objects(
-    verified: &Repository,
-    repo: &Path,
-    publisher: &str,
-    entries: BTreeMap<String, CatalogEntry>,
-    attestations: BTreeSet<String>,
-    full: bool,
-) -> Result<()> {
-    stream::iter(entries.values())
-        .map(|entry| {
-            fetch_object(
-                verified,
-                repo,
-                "manifests",
-                entry.manifest_digest(),
-                MANIFEST_LIMIT,
-                None,
-            )
-        })
-        .buffer_unordered(DOWNLOADS)
-        .try_for_each(|()| async { Ok(()) })
-        .await?;
-    let payloads = catalog_payloads(repo, publisher, &entries)?;
-    let payloads = payloads
-        .iter()
-        .map(|(hash, length)| (hash.as_str(), *length));
-    if full {
-        fetch_verified_payloads(verified, repo, payloads).await?;
-    } else {
-        let payloads: Vec<_> = payloads.collect();
-        parallel::map(&payloads, |&(sha256, length)| {
-            checked_payload_target(verified, sha256, length).map(drop)
-        })?;
-    }
-    stream::iter(attestations)
-        .map(|sha256| async move {
-            fetch_object(
-                verified,
-                repo,
-                "attestations",
-                &sha256,
-                ATTESTATION_LIMIT,
-                None,
-            )
-            .await
-        })
-        .buffer_unordered(DOWNLOADS)
-        .try_for_each(|()| async { Ok(()) })
-        .await
 }
 
 /// Cache a metadata object without flushing it: `stage_release` does that
@@ -2094,10 +2772,22 @@ fn checked_target<'a>(
 }
 
 pub(crate) fn cached_object(repo: &Path, name: &str, hash: &str, length: u64) -> Result<bool> {
-    if !path_present(&repo.join(name))? {
+    if !path_present(repo)? {
         return Ok(false);
     }
-    let existing = Root::open(repo)?.file(name)?;
+    let repo_dir = crate::io_util::RepoDir::open(repo)?;
+    cached_object_in(&repo_dir, name, hash, length)
+}
+
+fn cached_object_in(
+    repo_dir: &crate::io_util::RepoDir,
+    name: &str,
+    hash: &str,
+    length: u64,
+) -> Result<bool> {
+    let Some(existing) = repo_dir.optional_file(name)? else {
+        return Ok(false);
+    };
     Ok(existing.metadata()?.len() == length
         && digest_reader(existing.take(length.saturating_add(1)))? == hash)
 }

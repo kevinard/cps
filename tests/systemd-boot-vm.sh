@@ -815,6 +815,42 @@ if $profiled; then
         trial_payload=$(sha256sum proto/etc/cps-vm-state | cut -d' ' -f1)
         cached_payload="mirror-cache/$fixture_publisher/blobs/$trial_payload"
         target="mirrors/$fixture_publisher/targets/$trial_payload.blobs-$trial_payload"
+        if [[ ! -e $target ]]; then
+            # Small payloads are packed; find the exact pack containing $trial_payload
+            # from the mirror's signed objects.index.zst.
+            meta_file="mirrors/$fixture_publisher/metadata/4.objects.json"
+            if [[ ! -e $meta_file ]]; then
+                meta_file="mirrors/$fixture_publisher/metadata/4.targets.json"
+            fi
+            index_hash=$(jq -er '.signed.targets["objects.index.zst"].hashes.sha256' "$meta_file")
+            target=$(python3 - "mirrors/$fixture_publisher/targets/$index_hash.objects.index.zst" \
+                "mirrors/$fixture_publisher/targets" "$trial_payload" <<'PY'
+import struct, subprocess, sys
+index_path, targets_dir, wanted_hex = sys.argv[1:4]
+wanted = bytes.fromhex(wanted_hex)
+try:
+    from compression import zstd
+    raw = zstd.decompress(open(index_path, "rb").read())
+except ImportError:
+    raw = subprocess.check_output(["zstd", "-dc", index_path])
+assert raw[:8] == b"CPSMI001", raw[:8]
+pos = 8
+(pack_count,) = struct.unpack_from("<I", raw, pos); pos += 4
+for _ in range(pack_count):
+    pack_sha = raw[pos:pos + 32].hex(); pos += 32
+    pos += 16  # length, uncompressed_length
+    (entry_count,) = struct.unpack_from("<I", raw, pos); pos += 4
+    for _ in range(entry_count):
+        kind = raw[pos]; pos += 1
+        sha = raw[pos:pos + 32]; pos += 32
+        pos += 8  # length
+        if kind == 0 and sha == wanted:
+            print(f"{targets_dir}/{pack_sha}.pack-{pack_sha}.cpsp")
+            sys.exit(0)
+sys.exit(f"payload {wanted_hex} not found in {index_path}")
+PY
+            )
+        fi
         test ! -e "$cached_payload"
         prefetch=(repo sync-profile --config image.kdl --profile-payloads --root base)
         mv -- "$target" unavailable-target
@@ -822,7 +858,7 @@ if $profiled; then
             echo 'Profile sync promoted a release with a missing payload' >&2
             exit 1
         fi
-        grep -F "reading target blobs/$trial_payload" missing-target.log || { cat missing-target.log >&2; exit 1; }
+        grep -F "reading target " missing-target.log || { cat missing-target.log >&2; exit 1; }
         cmp base-catalog "$primary_pointer"
         cp -- unavailable-target "$target"
         printf 'x' | dd of="$target" bs=1 conv=notrunc status=none

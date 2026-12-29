@@ -31,9 +31,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, PAYLOADS, ROLE_LIMIT,
-    ROOT_LIMIT, RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget,
-    export_for_web_root, export_mirror_list, refresh_metadata, sign_export, sync_release,
+    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
+    RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget, export_for_web_root,
+    export_mirror_list, refresh_metadata, sign_export,
     web_files::{Stamp, Verified, copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
@@ -375,7 +375,7 @@ impl Session {
         let targets = File::open(targets)?;
         let url = |directory: &File| fd_url(directory).map(String::from);
         let cache = self.path("verified");
-        sync_release(SyncRequest {
+        super::super::client::verify_release(SyncRequest {
             repo: &cache,
             trusted_root: &self.path("bootstrap-root.json"),
             sources: MirrorSources::explicit(Mirror::new(&url(&metadata)?, &url(&targets)?)?),
@@ -390,6 +390,27 @@ impl Session {
         .context("verifying the signed metadata as a new client")?;
         ensure!(
             root_version(&cache.join(".tuf/trusted/root.json"))? == self.root_version,
+            "verification did not reach the active TUF root through the published root history"
+        );
+        Ok(())
+    }
+
+    /// Verify refreshed TUF metadata (root history, timestamp, snapshot,
+    /// targets, objects index, and `current` pointer) without unpacking every
+    /// already-deployed manifest pack.
+    fn verify_refresh(&self, metadata: &Path, targets: &Path) -> Result<()> {
+        let metadata = File::open(metadata)?;
+        let targets = File::open(targets)?;
+        let url = |directory: &File| fd_url(directory).map(String::from);
+        let reached = super::super::client::verify_refresh_metadata(
+            &self.path("bootstrap-root.json"),
+            &url(&metadata)?,
+            &url(&targets)?,
+            &self.catalog,
+        )
+        .context("verifying the refreshed metadata as a new client")?;
+        ensure!(
+            reached == self.root_version,
             "verification did not reach the active TUF root through the published root history"
         );
         Ok(())
@@ -462,6 +483,7 @@ fn has_versioned_metadata(metadata: &Path) -> Result<bool> {
         if name.ends_with(".root.json")
             || name.ends_with(".snapshot.json")
             || name.ends_with(".targets.json")
+            || name.ends_with(".objects.json")
             || name.contains(".objects-")
         {
             return Ok(true);
@@ -653,9 +675,9 @@ pub(crate) fn deploy_mirror(
     }
     // The verification below reads every target but the payloads.
     let signed_targets = signed.join("targets");
-    for (name, target) in &checked {
+    for target in checked.values() {
         if let Some((served, _)) = &target.served
-            && !name.starts_with(PAYLOADS)
+            && !target.is_payload
         {
             symlink(
                 served,
@@ -697,7 +719,7 @@ pub(crate) fn deploy_mirror(
     for directory in [&signed_targets, &metadata, &roots] {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
+            if entry.file_type()?.is_file() && entry.metadata()?.mode() & 0o777 != 0o644 {
                 make_public(&entry.path())?;
             }
         }
@@ -727,7 +749,9 @@ pub(crate) fn deploy_mirror(
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&format!("{version}.objects-")) {
+        if name == format!("{version}.objects.json")
+            || name.starts_with(&format!("{version}.objects-"))
+        {
             session.publish_immutable(&entry.path(), &served_metadata.join(&*name))?;
         }
     }
@@ -983,7 +1007,7 @@ pub(crate) fn refresh_mirror(
         let entry = entry?;
         fs::copy(entry.path(), staged.join(entry.file_name()))?;
     }
-    session.verify(&staged, &mirror.join("targets"))?;
+    session.verify_refresh(&staged, &mirror.join("targets"))?;
 
     let next_snapshot = refreshed.join(format!("{version}.snapshot.json"));
     let snapshot_record = match &next_snapshot_expires {

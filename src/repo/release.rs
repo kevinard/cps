@@ -2,6 +2,7 @@
 
 mod client;
 mod delta;
+mod pack;
 mod server;
 
 use std::{
@@ -35,6 +36,8 @@ pub(crate) use client::{
 };
 #[cfg(fuzzing)]
 pub(crate) use delta::fuzz as fuzz_delta;
+#[cfg(test)]
+pub(crate) use pack::{INDEX_TARGET, MirrorIndex, ObjectKind, ObjectLocation, parse_hash_bytes};
 pub(crate) use server::{
     CheckedTargets, Lifetimes, Mount, Publication, RefreshMetadata, ReleaseKeys, SignExport,
     WebConfig, WebServer, copy_catalog_objects, deploy_mirror, export_archive, export_mirror_list,
@@ -118,8 +121,134 @@ fn release_blobs<'a>(
     Ok(blobs)
 }
 
-/// The size of every payload a catalog's packages contain. Manifests are
-/// dropped as they are read: together they need hundreds of megabytes.
+/// Deterministic packing affinity for one payload blob.
+///
+/// Grouping by `(is_older, facet, package_id)` keeps runtime files separated
+/// from optional facets (`devel`, `doc`, `debug`, `locale`) and keeps latest
+/// package versions separated from older versions in the same catalog, so
+/// installing a runtime package set never downloads unrelated facets or old
+/// versions.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct BlobAffinity {
+    /// `false` for the highest version of `(name, arch)` in the catalog,
+    /// `true` for older versions. Ordering prefers `false` when shared.
+    is_older: bool,
+    /// Top-level facet group (`""` for default runtime, else e.g. `"devel"`,
+    /// `"doc"`, `"debug"`, `"locale"`). Ordering prefers `""` when shared.
+    facet: String,
+    /// Package category prefix (e.g. `"system"`, `"desktop"`).
+    category: String,
+    /// Exact package ID (`name@version`) so versions never mix in a pack.
+    package_id: String,
+}
+
+fn facet_group(facet: Option<&str>) -> String {
+    match facet {
+        None | Some("") => String::new(),
+        Some(f) => f.split('.').next().unwrap_or(f).to_owned(),
+    }
+}
+
+/// The size and deterministic packing affinity of every payload a catalog's
+/// packages contain. Manifests are dropped as they are read: together they need
+/// hundreds of megabytes.
+fn catalog_payloads_with_affinity(
+    repo: &Path,
+    publisher: &str,
+    entries: &BTreeMap<String, CatalogEntry>,
+) -> Result<BTreeMap<String, (u64, BlobAffinity)>> {
+    // Identify the latest version for each (package name, architecture).
+    let mut latest: BTreeMap<(&str, Option<&str>), crate::model::Version> = BTreeMap::new();
+    for (id, entry) in entries {
+        let spec = crate::model::PackageSpec::parse(id)?;
+        let Some(version) = spec.version else {
+            continue;
+        };
+        let key = (spec.name, entry.architecture());
+        latest
+            .entry(key)
+            .and_modify(|best| {
+                if version > *best {
+                    *best = version.clone();
+                }
+            })
+            .or_insert(version);
+    }
+
+    let packages = map_packages(repo, publisher, entries, |package| {
+        let manifest = &package.manifest;
+        let is_older = latest
+            .get(&(manifest.name.as_str(), manifest.architecture.as_deref()))
+            .is_some_and(|best| manifest.version < *best);
+        let category = manifest.name.split('/').next().unwrap_or("").to_owned();
+        let package_id = manifest.id();
+        let mut per_pkg: BTreeMap<&str, (u64, String)> = BTreeMap::new();
+        for action in &manifest.action {
+            if let Action::File {
+                sha256: Some(hash),
+                size: Some(length),
+                facet,
+                ..
+            } = action
+            {
+                let fg = facet_group(facet.as_deref());
+                match per_pkg.entry(hash.as_str()) {
+                    Entry::Vacant(e) => {
+                        e.insert((*length, fg));
+                    }
+                    Entry::Occupied(mut e) => {
+                        let (saved_len, saved_fg) = e.get_mut();
+                        ensure!(
+                            *saved_len == *length,
+                            "conflicting payload lengths for {hash}"
+                        );
+                        if fg < *saved_fg {
+                            *saved_fg = fg;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(per_pkg
+            .into_iter()
+            .map(|(hash, (length, facet))| {
+                (
+                    hash.to_owned(),
+                    length,
+                    BlobAffinity {
+                        is_older,
+                        facet,
+                        category: category.clone(),
+                        package_id: package_id.clone(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>())
+    })?;
+
+    let mut payloads: BTreeMap<String, (u64, BlobAffinity)> = BTreeMap::new();
+    for (hash, length, affinity) in packages.into_iter().flatten() {
+        match payloads.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert((length, affinity));
+            }
+            Entry::Occupied(mut entry) => {
+                let (saved_len, saved_affinity) = entry.get_mut();
+                ensure!(
+                    *saved_len == length,
+                    "conflicting payload lengths for {}",
+                    entry.key()
+                );
+                if affinity < *saved_affinity {
+                    *saved_affinity = affinity;
+                }
+            }
+        }
+    }
+    Ok(payloads)
+}
+
+/// The size of every payload a catalog's packages contain.
 fn catalog_payloads(
     repo: &Path,
     publisher: &str,
@@ -203,15 +332,8 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
-/// `io::copy` with a buffer that suits files of many megabytes.
+/// `io::copy` with a thread-local 128 KiB buffer that avoids per-file allocation.
 fn copy_buffered(source: &mut impl Read, destination: &mut impl Write) -> io::Result<()> {
-    let mut buffer = vec![0; 128 * 1024];
-    loop {
-        match source.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(count) => destination.write_all(&buffer[..count])?,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
+    crate::io_util::copy_buffered(source, destination)?;
+    Ok(())
 }

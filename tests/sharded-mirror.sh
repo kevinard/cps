@@ -41,7 +41,10 @@ for version in 1 2 3; do
     sync_mirror
     jq -e '.signed.targets | keys == ["current", "publisher", "trust-root.json"]' \
         "public/metadata/$version.targets.json"
-    jq -e '.signed.meta | length == 17' "public/metadata/$version.snapshot.json"
+    jq -e '.signed.meta | keys == ["objects.json", "targets.json"]' \
+        "public/metadata/$version.snapshot.json"
+    jq -e '.signed.targets | keys == ["objects.index.zst"]' \
+        "public/metadata/$version.objects.json"
 done
 state=repo/.tuf-publication.json
 jq -e '.format == 1 and .version == 3' "$state"
