@@ -158,6 +158,9 @@ const MAX_DEPTH: usize = 16;
 /// The `kdl` crate parses about 1 MB/s, which made package manifests the
 /// largest CPU cost of most commands. CPS writes manifests in canonical form,
 /// so this reads them in one pass without backtracking.
+///
+/// The result does not keep the text's formatting. Parse a document that will
+/// be edited and written back with [`document`](super::document).
 pub(crate) fn read(text: &str) -> Option<KdlDocument> {
     let mut reader = Reader { rest: text };
     let doc = reader.nodes(0)?;

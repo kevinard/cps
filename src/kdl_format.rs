@@ -199,12 +199,7 @@ fn one<'a>(doc: &'a KdlDocument, name: &str) -> Result<&'a KdlNode> {
 }
 
 /// Parse KDL 2.0 only, whatever features other crates enable on `kdl`.
-///
-/// Text in CPS's own canonical form takes a much faster path.
 pub(crate) fn document(text: &str) -> Result<KdlDocument> {
-    if let Some(doc) = canonical::read(text) {
-        return Ok(doc);
-    }
     KdlDocument::parse_v2(text).map_err(|error| anyhow::anyhow!("invalid KDL: {error:?}"))
 }
 
@@ -220,7 +215,7 @@ pub(crate) fn parse_package(
     mut extra: impl FnMut(&KdlNode) -> Result<bool>,
     default_version: Option<&crate::model::Version>,
 ) -> Result<(Manifest, bool)> {
-    let doc = document(text)?;
+    let doc = canonical::read(text).map_or_else(|| document(text), Ok)?;
     schema(&doc, Kind::PackageManifest)?;
     let package = one(&doc, "package")?;
     ensure!(
