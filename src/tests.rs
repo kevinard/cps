@@ -171,6 +171,43 @@ fn resume_with_repair_restores_damaged_pending_writes() -> Result<()> {
 }
 
 #[test]
+fn resume_with_repair_restores_a_directory_before_reading_its_files() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, panic};
+
+    let fixture = Fixture::new()?;
+    let mut entries = "    dir \"usr/share/many\" mode=\"0755\"\n".to_owned();
+    // Enough files to be built in one batch.
+    for index in 0..40 {
+        entries += &fixture.file(&format!("usr/share/many/{index}"), "new", "0644", "")?;
+    }
+    fixture.package("test/app", "1.0.0-0", entries)?;
+    fixture.create()?;
+    let install = plan(
+        &fixture.root,
+        Request::Install {
+            packages: vec!["test/app".into()],
+        },
+    )?;
+    let interrupted = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        apply_with(&fixture.root, &install, |write| {
+            if write.path == "usr/share/many/0" {
+                panic!("interrupted after publishing the first file");
+            }
+        })
+        .unwrap();
+    }));
+    assert!(interrupted.is_err());
+    let directory = fixture.root.join("usr/share/many");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o400))?;
+    assert_eq!(
+        crate::apply::repair_pending_transaction(&fixture.root)?,
+        Some(1)
+    );
+    assert!(verify(&fixture.root)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn live_resume_repairs_unrelated_drift_in_the_pending_image() -> Result<()> {
     use std::{collections::BTreeSet, os::unix::fs::MetadataExt, panic};
 

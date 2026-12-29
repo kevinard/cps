@@ -1990,7 +1990,14 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             return Ok(());
         }
         for (write, node) in batch {
-            if self.interrupted && self.root.inspect(&write.path)? == write.after {
+            // Skip what is done already. A path that cannot be read may lie
+            // below a directory that an earlier write of the batch repairs.
+            if self.interrupted
+                && self
+                    .root
+                    .inspect(&write.path)
+                    .map_or(true, |observed| observed == write.after)
+            {
                 continue;
             }
             let payload = self.source(write, None)?;
