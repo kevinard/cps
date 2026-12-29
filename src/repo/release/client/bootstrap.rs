@@ -11,10 +11,7 @@ use super::{
 };
 use crate::{
     model::{digest, validate_publisher},
-    repo::{
-        keys::trust::{self, TRUST_ROOT_LIMIT},
-        read_limited,
-    },
+    repo::keys::trust::{self, TRUST_ROOT_LIMIT},
     transport::{MirrorAuth, https_client_with_auth},
 };
 
@@ -56,7 +53,7 @@ impl PublisherBootstrap {
                 .load()
                 .await
                 .context("verifying TUF metadata for publisher discovery")?;
-            verified_identity(&verified, scratch.path()).await
+            verified_identity(&verified).await
         })?;
         Ok(Self {
             name,
@@ -83,21 +80,13 @@ impl PublisherBootstrap {
     }
 }
 
-async fn verified_identity(verified: &Repository, scratch: &Path) -> Result<(String, Vec<u8>)> {
+async fn verified_identity(verified: &Repository) -> Result<(String, Vec<u8>)> {
     checked_target(verified, "current", 65, None, None)
         .context("publisher discovery requires a live mirror")?;
-    let name = read_target(
-        verified,
-        scratch,
-        PUBLISHER_NAME_TARGET,
-        PUBLISHER_NAME_LIMIT,
-        None,
-    )
-    .await?;
+    let name = read_target(verified, PUBLISHER_NAME_TARGET, PUBLISHER_NAME_LIMIT, None).await?;
     let name = String::from_utf8(name).context("reading TUF publisher name")?;
     validate_publisher(&name)?;
-    let trust_root =
-        read_target(verified, scratch, TRUST_ROOT_TARGET, TRUST_ROOT_LIMIT, None).await?;
+    let trust_root = read_target(verified, TRUST_ROOT_TARGET, TRUST_ROOT_LIMIT, None).await?;
     let pinned =
         trust::decode_file(&trust_root).context("checking the TUF publisher trust root")?;
     ensure!(
@@ -110,15 +99,15 @@ async fn verified_identity(verified: &Repository, scratch: &Path) -> Result<(Str
 
 async fn read_target(
     verified: &Repository,
-    scratch: &Path,
     name: &str,
     limit: u64,
     length: Option<u64>,
 ) -> Result<Vec<u8>> {
     let (target_name, target) = checked_target(verified, name, limit, None, length)
         .context("checking TUF publisher enrollment targets")?;
-    let file = download_target(verified, name, &target_name, target, scratch).await?;
-    read_limited(file.reopen()?, limit)
+    let mut bytes = Vec::new();
+    download_target(verified, name, &target_name, target, &mut bytes).await?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -184,7 +173,7 @@ mod tests {
                 .map_err(anyhow::Error::from)
         };
         let verified = load()?;
-        let identity = runtime.block_on(verified_identity(&verified, scratch.path()))?;
+        let identity = runtime.block_on(verified_identity(&verified))?;
         assert_eq!(identity, ("extras".to_owned(), key.clone()));
 
         let bootstrap = PublisherBootstrap {
@@ -210,11 +199,7 @@ mod tests {
         let last = tampered.len() - 3;
         tampered[last] ^= 1;
         fs::write(&key_target, tampered)?;
-        assert!(
-            runtime
-                .block_on(verified_identity(&verified, scratch.path()))
-                .is_err()
-        );
+        assert!(runtime.block_on(verified_identity(&verified)).is_err());
 
         fs::remove_file(export.join(TRUST_ROOT_TARGET))?;
         tuf::sign_export(
@@ -227,11 +212,7 @@ mod tests {
             PathExists::Skip,
         )?;
         let legacy = load()?;
-        assert!(
-            runtime
-                .block_on(verified_identity(&legacy, scratch.path()))
-                .is_err()
-        );
+        assert!(runtime.block_on(verified_identity(&legacy)).is_err());
         Ok(())
     }
 }

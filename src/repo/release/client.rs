@@ -4,7 +4,11 @@ use std::{
     fs::{File, Permissions},
     io::{Read, Seek, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -12,8 +16,7 @@ use futures_util::{StreamExt, TryStreamExt, pin_mut, stream};
 use reqwest::Client;
 use rustix::fs::{RenameFlags, renameat_with};
 use rustix::process::geteuid;
-use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::{NamedTempFile, TempDir, spooled_tempfile_in};
 use tough::{
     FilesystemTransport, Repository, RepositoryLoader, TargetName, Transport, TransportError,
     TransportErrorKind, TransportStream, async_trait,
@@ -24,6 +27,7 @@ use crate::{
     build::sources::publish_verified,
     image::{Image, Publisher, State},
     model::{FileDigest, digest, digest_reader, validate_digest, validate_publisher},
+    parallel,
     transport::{self, MirrorAuth, TransferBudget, TransferLimits, https_client_with_auth},
 };
 
@@ -31,17 +35,17 @@ use crate::repo::{
     CATALOG_ROOT_LIMIT, Catalog, CatalogEntry, CatalogPin, FILE_INDEX_LIMIT, FILE_INDEX_OBJECTS,
     MANIFEST_LIMIT, Published, Root, SHARD_LIMIT, SHARD_OBJECTS, catalog_shards,
     current_trust_root, lock_repo, parse_current, path_present, prepare_objects, read_catalog,
-    read_current, read_fresh_catalog, read_limited, read_package, read_pointer, read_trust_root,
-    rebuild, source_archive, write_atomic,
+    read_current, read_fresh_catalog, read_limited, read_pointer, read_trust_root, rebuild,
+    source_archive, sync_objects, write_atomic,
 };
 
 use crate::attestation::ATTESTATION_LIMIT;
 use crate::repo::keys::trust::TrustRootExpired;
 
 use super::{
-    ARCHIVE, MAX_RETAINED, PAYLOAD_ZSTD_WINDOW_LOG, PUBLISHER_NAME_TARGET, RETAINED, ROLE_LIMIT,
-    ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS, compressed_payload_name, delta,
-    read_tuf_root,
+    ARCHIVE, DOWNLOADS, Hashing, MAX_RETAINED, PAYLOAD_ZSTD_WINDOW_LOG, PUBLISHER_NAME_TARGET,
+    RETAINED, ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS,
+    catalog_payloads, compressed_payload_name, delta, read_tuf_root,
 };
 
 mod archive;
@@ -66,8 +70,8 @@ pub(crate) use mirrors::{SIGNED_MIRRORS_TARGET, image_config_dir};
 pub(crate) use profile::sync_profile;
 pub(crate) use profile::{ProfilePayloads, sync_profile_for_image, sync_profile_with_payloads};
 
-const METADATA_DOWNLOADS: usize = 8;
-const PAYLOAD_DOWNLOADS: usize = 8;
+/// Compressed payloads up to this size are decoded from memory.
+const COMPRESSED_IN_MEMORY: usize = 1 << 20;
 const CACHE_FORMAT: &str = "cps mirror cache v1\n";
 const PUBLISHER_CHECKPOINT: &str = ".tuf/catalog";
 const PROFILE_BINDING: &str = "profile";
@@ -87,6 +91,77 @@ const CHECKPOINT_FILES: [(&str, u64); 4] = [
 struct MirrorTransport {
     client: Option<Client>,
     budget: TransferBudget,
+    roles: Option<Arc<RoleCache>>,
+}
+
+/// The targets metadata of the release loaded last, tens of megabytes for a
+/// large repository, so that the next load downloads only what changed. The
+/// signed snapshot pins the digest of every role, and the TUF library checks
+/// it whether a role was saved or downloaded.
+#[derive(Debug)]
+struct RoleCache {
+    saved: PathBuf,
+    /// The roles of the load in progress.
+    next: PathBuf,
+    reused: AtomicBool,
+    downloaded: AtomicBool,
+}
+
+impl RoleCache {
+    fn new(state: &Path, scratch: &Path) -> Result<Self> {
+        let next = scratch.join("roles");
+        std::fs::create_dir(&next)?;
+        Ok(Self {
+            saved: state.join("roles"),
+            next,
+            reused: AtomicBool::new(false),
+            downloaded: AtomicBool::new(false),
+        })
+    }
+
+    /// The file name of a versioned targets role, such as `7.objects-a.json`.
+    fn role_name(url: &Url) -> Option<&str> {
+        let name = url.path_segments()?.next_back()?;
+        let (version, role) = name.strip_suffix(".json")?.split_once('.')?;
+        (version.bytes().all(|byte| byte.is_ascii_digit())
+            && (role == "targets" || role.starts_with("objects-"))
+            && role
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+        .then_some(name)
+    }
+
+    fn reuse(&self, name: &str) -> Option<Vec<u8>> {
+        let saved = self.saved.join(name);
+        let bytes = read_limited(File::open(&saved).ok()?, ROLE_LIMIT).ok()?;
+        std::fs::hard_link(saved, self.next.join(name)).ok()?;
+        self.reused.store(true, Ordering::Relaxed);
+        Some(bytes)
+    }
+
+    fn save(&self, name: &str) -> std::io::Result<File> {
+        self.downloaded.store(true, Ordering::Relaxed);
+        File::create_new(self.next.join(name))
+    }
+
+    /// Replace the saved roles once the library has verified the new ones.
+    fn keep(&self) -> Result<()> {
+        if self.downloaded.load(Ordering::Relaxed) {
+            if path_present(&self.saved)? {
+                std::fs::remove_dir_all(&self.saved)?;
+            }
+            std::fs::rename(&self.next, &self.saved)?;
+        }
+        Ok(())
+    }
+
+    /// Start over without the saved roles.
+    fn clear(&self) -> Result<()> {
+        std::fs::remove_dir_all(&self.saved)?;
+        std::fs::remove_dir_all(&self.next)?;
+        std::fs::create_dir(&self.next)?;
+        Ok(())
+    }
 }
 
 impl MirrorTransport {
@@ -94,6 +169,7 @@ impl MirrorTransport {
         Ok(Self {
             client,
             budget: TransferLimits::from_env()?.start(),
+            roles: None,
         })
     }
 
@@ -104,6 +180,7 @@ impl MirrorTransport {
         Ok(Self {
             client,
             budget: limits.start(),
+            roles: None,
         })
     }
 
@@ -140,6 +217,16 @@ impl MirrorTransport {
 #[async_trait]
 impl Transport for MirrorTransport {
     async fn fetch(&self, url: Url) -> std::result::Result<TransportStream, TransportError> {
+        let role = self.roles.as_ref().zip(RoleCache::role_name(&url));
+        if let Some(bytes) = role.and_then(|(roles, name)| roles.reuse(name)) {
+            return Ok(Box::pin(stream::iter([Ok(bytes.into())])));
+        }
+        let mut save = role
+            .map(|(roles, name)| roles.save(name))
+            .transpose()
+            .map_err(|err| {
+                TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
+            })?;
         let metadata = url.path().ends_with(".json");
         let mut count = 0u64;
         let mut meter = self.budget.meter();
@@ -160,6 +247,11 @@ impl Transport for MirrorTransport {
                     url.as_str(),
                     MetadataTooLarge,
                 ));
+            }
+            if let Some(file) = &mut save {
+                file.write_all(&chunk).map_err(|err| {
+                    TransportError::new_with_cause(TransportErrorKind::Other, url.as_str(), err)
+                })?;
             }
             Ok(chunk)
         })))
@@ -961,7 +1053,8 @@ impl StagedMirror {
             &self.verified,
             repo,
             blobs.iter().map(|(hash, length)| (hash.as_str(), *length)),
-        ))
+        ))?;
+        sync_objects(repo)
     }
 }
 
@@ -1163,6 +1256,8 @@ fn stage_release(
                     materialize_archive(repo, &verified, source, full, pin).await
                 }
             }?;
+            // The caller is about to promote what was cached.
+            sync_objects(repo)?;
             Ok((release, verified, scratch))
         })
     })?;
@@ -1186,7 +1281,7 @@ async fn load_mirror(
 ) -> Result<(Repository, TempDir)> {
     let scratch = TempDir::new_in(state)?;
     // Each attempt has its own deadline, so a stalled mirror leaves time for the next.
-    let transport = MirrorTransport::new(
+    let mut transport = MirrorTransport::new(
         (endpoint.metadata.scheme() == "https" || endpoint.targets.scheme() == "https")
             .then(|| -> Result<Client> { Ok(https_client_with_auth(auth)?.build()?) })
             .transpose()?,
@@ -1200,14 +1295,25 @@ async fn load_mirror(
     } else {
         anchor.context("TUF cache is missing its trusted metadata")?
     };
-    let result = RepositoryLoader::new(&root, endpoint.metadata.clone(), endpoint.targets.clone())
-        .transport(transport)
-        .limits(TUF_LIMITS)
-        .datastore(scratch.path())
-        .load()
-        .await;
+    let roles = Arc::new(RoleCache::new(state, scratch.path())?);
+    transport.roles = Some(Arc::clone(&roles));
+    let load = || {
+        RepositoryLoader::new(&root, endpoint.metadata.clone(), endpoint.targets.clone())
+            .transport(transport.clone())
+            .limits(TUF_LIMITS)
+            .datastore(scratch.path())
+            .load()
+    };
+    let mut result = load().await;
+    if result.is_err() && roles.reused.load(Ordering::Relaxed) {
+        // A saved role may be damaged, or belong to other metadata that was
+        // published under the same version.
+        roles.clear()?;
+        result = load().await;
+    }
     if let Ok(verified) = &result {
         check_mirror_mode(state, verified)?;
+        roles.keep()?;
     }
     // The library writes root, timestamp and snapshot only after verifying each role.
     // Retain that progress even when a later role or the release contents fail to download.
@@ -1292,13 +1398,13 @@ fn fetch_payload_set<'a>(
     blobs: impl IntoIterator<Item = (&'a str, u64, Option<DeltaBase<'a>>)>,
     root: Option<&Root>,
 ) -> Result<()> {
-    let mut missing = Vec::new();
-    for (hash, length, base) in blobs {
+    let mut missing: Vec<_> = blobs.into_iter().collect();
+    let mut cached = parallel::map(&missing, |&(hash, length, _)| {
         validate_digest(hash)?;
-        if !cached_object(repo, &format!("blobs/{hash}"), hash, length)? {
-            missing.push((hash, length, base));
-        }
-    }
+        cached_object(repo, &format!("blobs/{hash}"), hash, length)
+    })?
+    .into_iter();
+    missing.retain(|_| cached.next() == Some(false));
     if missing.is_empty() {
         return Ok(());
     }
@@ -1338,7 +1444,8 @@ fn fetch_payload_set<'a>(
             }
             fetch_verified_payloads(&verified, repo, full).await
         })
-    })
+    })?;
+    sync_objects(repo)
 }
 
 async fn try_delta(
@@ -1364,7 +1471,8 @@ async fn try_delta(
         .and_then(|file| delta::verified_file(file, base.hash, base.length))
         .or_else(|_| delta::verified_file(image.file(base.path)?, base.hash, base.length))?;
     let parent = repo.join("blobs");
-    let patch = download_target(verified, &name, &target_name, target, &parent).await?;
+    let mut patch = NamedTempFile::new_in(&parent)?;
+    download_target(verified, &name, &target_name, target, &mut patch).await?;
     let mut result = NamedTempFile::new_in(&parent)?;
     delta::reconstruct(
         &base_file,
@@ -1378,12 +1486,13 @@ async fn try_delta(
         digest_reader(result.as_file_mut())? == hash,
         "reconstructed payload digest mismatch"
     );
-    result.as_file().sync_all()?;
     result.persist(parent.join(hash))?;
-    File::open(&parent)?.sync_all()?;
     Ok(())
 }
 
+/// Download payloads into the cache without flushing them. A power loss may
+/// leave some damaged under their final name, which `cached_object` detects,
+/// so callers flush once, after the last one.
 async fn fetch_verified_payloads<'a>(
     verified: &Repository,
     repo: &Path,
@@ -1391,7 +1500,7 @@ async fn fetch_verified_payloads<'a>(
 ) -> Result<()> {
     stream::iter(blobs)
         .map(|(hash, length)| fetch_verified_payload(verified, repo, hash, length))
-        .buffer_unordered(PAYLOAD_DOWNLOADS)
+        .buffer_unordered(DOWNLOADS)
         .try_for_each(|()| async { Ok(()) })
         .await
 }
@@ -1441,40 +1550,51 @@ async fn fetch_verified_payload(
     length: u64,
 ) -> Result<()> {
     let target = checked_payload_target(verified, hash, length)?;
-    if cached_object(repo, &format!("blobs/{hash}"), hash, length)? {
+    let parent = repo.join("blobs");
+    let destination = parent.join(hash);
+    let (cache, digest) = (repo.to_owned(), hash.to_owned());
+    if blocking(move || cached_object(&cache, &format!("blobs/{digest}"), &digest, length)).await? {
         return Ok(());
     }
-    let parent = repo.join("blobs");
-    let file = download_target(
-        verified,
-        &target.name,
-        &target.tuf_name,
-        target.metadata,
-        &parent,
-    )
-    .await?;
-    let result = if target.compressed {
-        decompress_payload(file, &parent, hash, length)
-            .with_context(|| format!("decoding {}", target.name))?
+    let mut result = NamedTempFile::new_in(&parent)?;
+    if target.compressed {
+        let mut compressed = spooled_tempfile_in(COMPRESSED_IN_MEMORY, &parent);
+        download_target(
+            verified,
+            &target.name,
+            &target.tuf_name,
+            target.metadata,
+            &mut compressed,
+        )
+        .await?;
+        let digest = hash.to_owned();
+        blocking(move || {
+            compressed.rewind()?;
+            copy_compressed_payload(compressed, result.as_file_mut(), &digest, length)
+                .with_context(|| format!("decoding {}", target.name))?;
+            result.persist(destination)?;
+            Ok(())
+        })
+        .await
     } else {
-        file
-    };
-    result.persist(parent.join(hash))?;
-    File::open(&parent)?.sync_all()?;
-    Ok(())
+        download_target(
+            verified,
+            &target.name,
+            &target.tuf_name,
+            target.metadata,
+            &mut result,
+        )
+        .await?;
+        result.persist(destination)?;
+        Ok(())
+    }
 }
 
-fn decompress_payload(
-    mut compressed: NamedTempFile,
-    parent: &Path,
-    hash: &str,
-    length: u64,
-) -> Result<NamedTempFile> {
-    compressed.as_file_mut().rewind()?;
-    let mut result = NamedTempFile::new_in(parent)?;
-    copy_compressed_payload(compressed.as_file_mut(), result.as_file_mut(), hash, length)?;
-    result.as_file().sync_all()?;
-    Ok(result)
+/// Hash or decode on another thread, so that downloads go on meanwhile.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
 }
 
 pub(crate) fn copy_compressed_payload(
@@ -1483,10 +1603,10 @@ pub(crate) fn copy_compressed_payload(
     hash: &str,
     length: u64,
 ) -> Result<()> {
-    decode_payload(source, destination, hash, length)?;
-    destination.rewind()?;
+    let mut destination = Hashing::new(destination);
+    decode_payload(source, &mut destination, hash, length)?;
     ensure!(
-        digest_reader(destination)? == hash,
+        destination.finish().sha256 == hash,
         "decompressed payload digest mismatch for {hash}"
     );
     Ok(())
@@ -1494,10 +1614,10 @@ pub(crate) fn copy_compressed_payload(
 
 /// Check a compressed payload without storing what it decodes to.
 pub(super) fn check_compressed_payload(source: impl Read, hash: &str, length: u64) -> Result<()> {
-    let mut hasher = Sha256::new();
-    decode_payload(source, &mut hasher, hash, length)?;
+    let mut decoded = Hashing::new(std::io::sink());
+    decode_payload(source, &mut decoded, hash, length)?;
     ensure!(
-        hex::encode(hasher.finalize()) == hash,
+        decoded.finish().sha256 == hash,
         "decompressed payload digest mismatch for {hash}"
     );
     Ok(())
@@ -1565,11 +1685,11 @@ pub(in crate::repo) fn fetch_source_archives(
                     .with_context(|| {
                         format!("checking archived source {} on the mirror", pin.sha256)
                     })?;
-                    let temp =
-                        download_target(verified, &name, &target_name, target, output).await?;
+                    let mut temp = NamedTempFile::new_in(output)?;
+                    download_target(verified, &name, &target_name, target, &mut temp).await?;
                     publish_verified(destination, temp, pin)
                 })
-                .buffer_unordered(PAYLOAD_DOWNLOADS)
+                .buffer_unordered(DOWNLOADS)
                 .try_for_each(|()| async { Ok(()) })
                 .await
         })
@@ -1626,6 +1746,7 @@ async fn materialize(
         }
         // Remember the signed catalog even when its payloads cannot be fetched.
         if !defer_checkpoint {
+            sync_objects(repo)?;
             record_catalog_checkpoint(repo, &hash)?;
         }
     }
@@ -1754,7 +1875,7 @@ async fn fetch_catalog(verified: &Repository, repo: &Path, hash: &str) -> Result
         .map(|shard| async move {
             fetch_object(verified, repo, SHARD_OBJECTS, &shard, SHARD_LIMIT, None).await
         })
-        .buffer_unordered(METADATA_DOWNLOADS)
+        .buffer_unordered(DOWNLOADS)
         .try_for_each(|()| async { Ok(()) })
         .await
 }
@@ -1772,7 +1893,7 @@ async fn cache_file_index(verified: &Repository, repo: &Path, catalog: &Catalog)
             )
             .await
         })
-        .buffer_unordered(METADATA_DOWNLOADS)
+        .buffer_unordered(DOWNLOADS)
         .try_for_each(|()| async { Ok(()) })
         .await
 }
@@ -1787,25 +1908,29 @@ async fn cache_rebuild_objects(
         .map(|(hash, limit)| async move {
             fetch_object(verified, repo, rebuild::OBJECTS, &hash, limit, None).await
         })
-        .buffer_unordered(METADATA_DOWNLOADS)
+        .buffer_unordered(DOWNLOADS)
         .try_for_each(|()| async { Ok(()) })
         .await?;
     if catalog.source_archives_required {
-        let mut recipes = BTreeSet::new();
-        for inputs in catalog.build_inputs.values() {
-            if recipes.insert(&inputs.recipe) {
-                for pin in source_archive::archived_pins(repo, inputs)? {
-                    let name = format!("{}/{}", source_archive::OBJECTS, pin.sha256);
-                    checked_target(verified, &name, pin.size, Some(&pin.sha256), Some(pin.size))
-                        .with_context(|| {
-                            format!(
-                                "checking required archived source {} on the mirror",
-                                pin.sha256
-                            )
-                        })?;
-                }
+        let recipes: BTreeMap<_, _> = catalog
+            .build_inputs
+            .values()
+            .map(|inputs| (&inputs.recipe, inputs))
+            .collect();
+        let recipes: Vec<_> = recipes.into_values().collect();
+        parallel::map(&recipes, |inputs| {
+            for pin in source_archive::archived_pins(repo, inputs)? {
+                let name = format!("{}/{}", source_archive::OBJECTS, pin.sha256);
+                checked_target(verified, &name, pin.size, Some(&pin.sha256), Some(pin.size))
+                    .with_context(|| {
+                        format!(
+                            "checking required archived source {} on the mirror",
+                            pin.sha256
+                        )
+                    })?;
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1845,8 +1970,8 @@ async fn cache_objects(
     attestations: BTreeSet<String>,
     full: bool,
 ) -> Result<()> {
-    let packages: Vec<_> = stream::iter(entries)
-        .map(|(id, entry)| async move {
+    stream::iter(entries.values())
+        .map(|entry| {
             fetch_object(
                 verified,
                 repo,
@@ -1855,18 +1980,21 @@ async fn cache_objects(
                 MANIFEST_LIMIT,
                 None,
             )
-            .await?;
-            read_package(repo, publisher, &id, &entry)
         })
-        .buffer_unordered(METADATA_DOWNLOADS)
-        .try_collect()
+        .buffer_unordered(DOWNLOADS)
+        .try_for_each(|()| async { Ok(()) })
         .await?;
-    for (sha256, length) in release_blobs(&packages)? {
-        if full {
-            fetch_verified_payload(verified, repo, sha256, length).await?;
-        } else {
-            checked_payload_target(verified, sha256, length)?;
-        }
+    let payloads = catalog_payloads(repo, publisher, &entries)?;
+    let payloads = payloads
+        .iter()
+        .map(|(hash, length)| (hash.as_str(), *length));
+    if full {
+        fetch_verified_payloads(verified, repo, payloads).await?;
+    } else {
+        let payloads: Vec<_> = payloads.collect();
+        parallel::map(&payloads, |&(sha256, length)| {
+            checked_payload_target(verified, sha256, length).map(drop)
+        })?;
     }
     stream::iter(attestations)
         .map(|sha256| async move {
@@ -1880,11 +2008,13 @@ async fn cache_objects(
             )
             .await
         })
-        .buffer_unordered(METADATA_DOWNLOADS)
+        .buffer_unordered(DOWNLOADS)
         .try_for_each(|()| async { Ok(()) })
         .await
 }
 
+/// Cache a metadata object without flushing it: `stage_release` does that
+/// once for all of them, before a pointer leads to any.
 async fn fetch_object(
     verified: &Repository,
     repo: &Path,
@@ -1896,10 +2026,8 @@ async fn fetch_object(
     validate_digest(hash)?;
     let name = format!("{kind}/{hash}");
     if let Some(file) = download(verified, &name, repo, limit, Some(hash), length).await? {
-        let path = repo.join(name);
         // A verified download may repair a corrupted object at this digest.
-        file.persist(&path)?;
-        File::open(path.parent().context("missing object directory")?)?.sync_all()?;
+        file.persist(repo.join(name))?;
     }
     Ok(())
 }
@@ -1954,9 +2082,9 @@ async fn download(
     }
 
     let parent = Path::new(name).parent().context("missing target parent")?;
-    Ok(Some(
-        download_target(verified, name, &target_name, target, &repo.join(parent)).await?,
-    ))
+    let mut file = NamedTempFile::new_in(repo.join(parent))?;
+    download_target(verified, name, &target_name, target, &mut file).await?;
+    Ok(Some(file))
 }
 
 async fn download_target(
@@ -1964,9 +2092,8 @@ async fn download_target(
     name: &str,
     target_name: &TargetName,
     target: &tough::schema::Target,
-    parent: &Path,
-) -> Result<NamedTempFile> {
-    let mut file = NamedTempFile::new_in(parent)?;
+    output: &mut impl Write,
+) -> Result<()> {
     let stream = verified
         .read_target(target_name)
         .await?
@@ -1982,14 +2109,13 @@ async fn download_target(
             .checked_add(bytes.len() as u64)
             .filter(|length| *length <= target.length)
             .ok_or_else(|| MirrorContent(format!("download exceeds signed length for {name}")))?;
-        file.write_all(&bytes)?;
+        output.write_all(&bytes)?;
     }
     ensure!(
         written == target.length,
         MirrorContent(format!("short download for {name}"))
     );
-    file.as_file().sync_all()?;
-    Ok(file)
+    Ok(())
 }
 
 #[cfg(test)]

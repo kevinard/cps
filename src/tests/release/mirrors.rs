@@ -2,7 +2,6 @@
 //! pruning, and rejected replays and forks.
 
 use super::*;
-use std::os::unix::fs::MetadataExt;
 
 #[test]
 fn tuf_retained_catalogs_bootstrap_profiled_images_without_rewinding_current() -> Result<()> {
@@ -2136,33 +2135,44 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
     )?;
     let export = work.join("export");
     mirror_release::export(&f.repo, "canopa", &f.trust, &export)?;
-    let served = work.join("targets");
-    let reuse = |name: &str, change: &dyn Fn(&mut Vec<u8>)| -> Result<BTreeSet<String>> {
-        if served.exists() {
-            fs::remove_dir_all(&served)?;
-        }
-        fs::create_dir(&served)?;
-        let mut inodes = BTreeSet::new();
-        for target in file_names(&export)? {
-            let mut bytes = fs::read(export.join(&target))?;
-            change(&mut bytes);
-            let path = served.join(format!("{}.{target}", digest(&bytes)));
-            fs::write(&path, bytes)?;
-            inodes.insert(path.metadata()?.ino());
-        }
-        // Whatever is served, the export has the same files.
+    let targets = work.join("targets");
+    let record = work.join("served.json");
+    let export_again = |name: &str| -> Result<BTreeSet<String>> {
         let output = work.join(name);
-        mirror_release::export_for_web_root(&f.repo, "canopa", &f.trust, &output, &[], &served)?;
-        assert_eq!(file_names(&output)?, file_names(&export)?);
+        let served =
+            mirror_release::Served::read(&targets, mirror_release::Verified::read(&record))?;
+        let (_, checked) =
+            mirror_release::export_for_web_root(&f.repo, "canopa", &f.trust, &output, &[], served)?;
+        // Whatever is served, it and the export have the same files together.
         let mut reused = BTreeSet::new();
         for target in file_names(&export)? {
-            let path = output.join(&target);
-            assert_eq!(fs::read(&path)?, fs::read(export.join(&target))?);
-            if inodes.contains(&path.metadata()?.ino()) {
+            let path = checked
+                .get(&target)
+                .and_then(|target| target.served.clone());
+            let bytes = fs::read(path.as_deref().unwrap_or(&output.join(&target)))?;
+            assert_eq!(bytes, fs::read(export.join(&target))?);
+            if let Some(checked) = checked.get(&target) {
+                assert_eq!(checked.sha256, digest(&bytes));
+                assert_eq!(checked.length, bytes.len() as u64);
+            }
+            if path.is_some() {
+                assert!(!output.join(&target).exists());
                 reused.insert(target);
             }
         }
         Ok(reused)
+    };
+    let reuse = |name: &str, change: &dyn Fn(&mut Vec<u8>)| -> Result<BTreeSet<String>> {
+        if targets.exists() {
+            fs::remove_dir_all(&targets)?;
+        }
+        fs::create_dir(&targets)?;
+        for target in file_names(&export)? {
+            let mut bytes = fs::read(export.join(&target))?;
+            change(&mut bytes);
+            fs::write(targets.join(format!("{}.{target}", digest(&bytes))), bytes)?;
+        }
+        export_again(name)
     };
 
     // Everything but the files each export writes itself.
@@ -2173,6 +2183,15 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
     assert!(objects.contains(&format!("blobs-{}.zst", digest(program.as_bytes()))));
     assert!(objects.contains(&format!("blobs-{}", digest(b"short"))));
     assert_eq!(reuse("intact", &|_| {})?, objects);
+    // A record vouches for the file it was made for, not for a later one.
+    mirror_release::Verified::record(&record, &targets, file_names(&targets)?)?;
+    assert_eq!(export_again("recorded")?, objects);
+    let payload = format!("blobs-{}", digest(b"short"));
+    let path = targets.join(format!("{}.{payload}", digest(b"short")));
+    fs::write(&path, b"shorT")?;
+    let mut others = objects.clone();
+    others.remove(&payload);
+    assert_eq!(export_again("changed")?, others);
     let damaged = reuse("damaged", &|bytes| {
         if let Some(byte) = bytes.last_mut() {
             *byte ^= 1;
@@ -2281,6 +2300,110 @@ fn tuf_full_sync_checks_compressed_payloads_before_caching() -> Result<()> {
     sign_export(&export, &repaired, 5, fresh, &anchor, &key)?;
     assert_eq!(sync(&repaired)?, catalog);
     assert_eq!(fs::read(&cached)?, program.as_bytes());
+    Ok(())
+}
+
+/// Downloads are flushed once at the end, so a power loss before that can
+/// leave damaged files under their final names.
+#[test]
+fn an_interrupted_sync_leaves_nothing_the_next_one_trusts() -> Result<()> {
+    let f = Fixture::new()?;
+    let work = f.dir.path();
+    let (anchor, key) = (work.join("root.json"), work.join("tuf-key.der"));
+    let (export, mirror) = (work.join("export"), work.join("mirror"));
+    let cache = work.join("cache");
+    let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
+    sign_root(&anchor, &key, None)?;
+    let program = "compressible data\n".repeat(1_000);
+    f.package(
+        "desktop/compositor",
+        "1.0.0-0",
+        f.file(COMPOSITOR, &program, "0755", "")? + &f.file(MANPAGE, "short", "0644", "")?,
+    )?;
+    let catalog = mirror_release::export(&f.repo, "canopa", &f.trust, &export)?;
+    sign_export(&export, &mirror, 1, fresh, &anchor, &key)?;
+    let sync = || {
+        let metadata = Url::from_directory_path(mirror.join("metadata")).unwrap();
+        let targets = Url::from_directory_path(mirror.join("targets")).unwrap();
+        mirror_release::sync(
+            &cache,
+            &anchor,
+            metadata.as_str(),
+            targets.as_str(),
+            "canopa",
+            &f.trust,
+        )
+    };
+    let missing = signed_compressed_payload(&export, &mirror, &digest(program.as_bytes()))?;
+    let aside = work.join("aside");
+    fs::rename(&missing, &aside)?;
+    sync().unwrap_err();
+    assert!(!cache.join("current").exists());
+    let mut damaged = 0;
+    for kind in ["manifests", "catalog-shards", "blobs"] {
+        for entry in fs::read_dir(cache.join(kind))? {
+            fs::File::create(entry?.path())?;
+            damaged += 1;
+        }
+    }
+    assert!(damaged >= 2, "{damaged}");
+
+    fs::rename(&aside, &missing)?;
+    assert_eq!(sync()?, catalog);
+    for kind in ["manifests", "catalog-shards", "blobs"] {
+        for entry in fs::read_dir(cache.join(kind))? {
+            let entry = entry?;
+            assert_eq!(
+                digest(&fs::read(entry.path())?),
+                entry.file_name().to_str().unwrap()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sync_downloads_each_targets_role_once() -> Result<()> {
+    let f = Fixture::new()?;
+    let work = f.dir.path();
+    let (anchor, key) = (work.join("root.json"), work.join("tuf-key.der"));
+    let (export, mirror) = (work.join("export"), work.join("mirror"));
+    let cache = work.join("cache");
+    let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
+    sign_root(&anchor, &key, None)?;
+    f.package(
+        "desktop/compositor",
+        "1.0.0-0",
+        f.file(COMPOSITOR, "program", "0755", "")?,
+    )?;
+    let catalog = mirror_release::export(&f.repo, "canopa", &f.trust, &export)?;
+    sign_export(&export, &mirror, 1, fresh, &anchor, &key)?;
+    let sync = || {
+        let metadata = Url::from_directory_path(mirror.join("metadata")).unwrap();
+        let targets = Url::from_directory_path(mirror.join("targets")).unwrap();
+        mirror_release::sync_index(
+            &cache,
+            &anchor,
+            metadata.as_str(),
+            targets.as_str(),
+            "canopa",
+            &f.trust,
+        )
+    };
+    assert_eq!(sync()?, catalog);
+    let role = mirror.join("metadata/1.targets.json");
+    let aside = work.join("aside");
+    fs::rename(&role, &aside)?;
+    assert_eq!(sync()?, catalog);
+    // A damaged saved role is downloaded again, never trusted.
+    let saved = cache.join(".tuf/roles/1.targets.json");
+    fs::write(&saved, b"{}")?;
+    sync().unwrap_err();
+    fs::rename(&aside, &role)?;
+    fs::create_dir_all(saved.parent().unwrap())?;
+    fs::write(&saved, b"{}")?;
+    assert_eq!(sync()?, catalog);
+    assert_eq!(fs::read(&saved)?, fs::read(&role)?);
     Ok(())
 }
 

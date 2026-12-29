@@ -229,8 +229,11 @@ cps repo deploy --repo "$repo" --tuf-root root.json --trust-root repo/trust/1.js
 In automated pipelines, pass `--catalog SHA256` so `deploy` or `refresh` runs
 only if that exact catalog is active. `deploy` writes `publisher.json` (with
 the original TUF root and publisher trust root) and swaps
-`metadata/timestamp.json` last. It checks and reuses files that the web root
-already serves, so only the first deployment copies the whole repository.
+`metadata/timestamp.json` last. It reuses files that the web root already
+serves, so only the first deployment copies the whole repository.
+`repo/.tuf-served.json` records the files that a deployment checked or wrote. The
+next one trusts those whose inode, length, and change times still match, and
+reads any other file in full. Delete the record to check every served file.
 
 Run `cps repo refresh` daily, for example with `cps-repo-refresh@NAME.timer`, so
 timestamps stay fresh; see

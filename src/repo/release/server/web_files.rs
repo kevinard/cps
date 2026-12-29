@@ -5,6 +5,7 @@
 //! signing accounts often run with `UMask=0077`.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::Write,
     os::{
@@ -14,8 +15,11 @@ use std::{
     path::Path,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::repo::read_limited;
 
 /// Create a new file that every web server can read.
 pub(super) fn create_public(path: &Path) -> Result<File> {
@@ -76,6 +80,81 @@ pub(super) fn same_contents(left: &Path, right: &Path) -> Result<bool> {
         if a[..count] != b[..count] {
             return Ok(false);
         }
+    }
+}
+
+/// A small local file, or `None` when it does not exist.
+pub(super) fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    match File::open(path) {
+        Ok(file) => read_limited(file, limit).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Identifies one file on disk as it was when it was verified: its device,
+/// inode, length, and modification and change times in seconds and
+/// nanoseconds. Writing to the file changes both times, replacing it changes
+/// its inode, and restoring it from a copy changes its change time. So does
+/// adding or removing a hard link, so take stamps after the last one.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+
+impl Stamp {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self(
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        )
+    }
+}
+
+/// The served targets a deployment or replica verified, by file name. Keep
+/// the record where the web server cannot write.
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Verified {
+    targets: BTreeMap<String, Stamp>,
+}
+
+const VERIFIED_LIMIT: u64 = 256 << 20;
+
+impl Verified {
+    /// A missing or unreadable record only means files are hashed again.
+    pub(crate) fn read(path: &Path) -> Self {
+        read_optional(path, VERIFIED_LIMIT)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether `name` is the very file verified before, unchanged since.
+    pub(super) fn holds(&self, name: &str, metadata: &fs::Metadata) -> bool {
+        self.targets.get(name) == Some(&Stamp::of(metadata))
+    }
+
+    /// Record the files `names` of the served directory `targets`.
+    pub(crate) fn record(
+        path: &Path,
+        targets: &Path,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        let mut verified = Self::default();
+        for name in names {
+            let stamp = Stamp::of(&fs::metadata(targets.join(&name))?);
+            verified.targets.insert(name, stamp);
+        }
+        let directory = path.parent().context("missing record directory")?;
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        temp.write_all(&serde_json::to_vec(&verified)?)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
     }
 }
 

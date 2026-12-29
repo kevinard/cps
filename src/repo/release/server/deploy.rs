@@ -7,15 +7,16 @@
 //! the record, and a refresh signs only over a snapshot whose digest matches
 //! it. Each deployment is verified from the original TUF root as a new
 //! client would before anything is exposed. Served files that are unchanged are
-//! checked and reused, not exported again. Files are added beside the
-//! served ones, and `timestamp.json` is replaced last, so clients only ever
-//! see a complete release.
+//! reused, not exported again: `.tuf-served.json`, next to the publication
+//! record, identifies the ones checked before, and any other is read in full.
+//! Files are added beside the served ones, and `timestamp.json` is replaced
+//! last, so clients only ever see a complete release.
 
 use std::{
     fs::{self, File},
     io::Write,
     num::NonZeroU64,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -30,20 +31,23 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
-    RefreshMetadata, ReleaseKeys, SignExport, SyncRequest, SyncTarget, export_for_web_root,
-    export_mirror_list, refresh_metadata, sign_export, sync_release,
-    web_files::{copy_public, create_public_dir, fd_url, same_contents},
+    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, PAYLOADS, ROLE_LIMIT,
+    ROOT_LIMIT, RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget,
+    export_for_web_root, export_mirror_list, refresh_metadata, sign_export, sync_release,
+    web_files::{Verified, copy_public, create_public_dir, fd_url, same_contents},
 };
 use crate::{
     model::digest,
     repo::{
         keys::trust, lock_repo, pinned_publisher, read_current, read_current_catalog, read_limited,
+        sync_objects,
     },
 };
 
 const STATE: &str = ".tuf-publication.json";
 const STATE_LIMIT: u64 = 64 * 1024;
+/// The served files that earlier deployments checked or wrote.
+const SERVED: &str = ".tuf-served.json";
 const MAX_VERSION: u64 = 999_999_999_999_999;
 /// Re-sign a snapshot that would expire within a day of the new timestamp.
 const SNAPSHOT_MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
@@ -387,26 +391,22 @@ impl Session {
         Ok(())
     }
 
-    /// Expose an immutable file beside the served ones, or check that it is unchanged.
+    /// Expose an immutable file beside the served ones, or check that it is
+    /// unchanged. Staged files are complete and durable, so a hard link is
+    /// enough.
     fn publish_immutable(&self, source: &Path, destination: &Path) -> Result<()> {
-        match destination.symlink_metadata() {
-            Ok(metadata) => {
+        fs::set_permissions(source, fs::Permissions::from_mode(0o644))?;
+        match fs::hard_link(source, destination) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 ensure!(
-                    metadata.is_file() && same_contents(source, destination)?,
+                    destination.symlink_metadata()?.is_file()
+                        && same_contents(source, destination)?,
                     "conflicting web root object {}",
                     destination.display()
                 );
                 Ok(())
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A hard link exposes a complete copy that outlives the stage.
-                let next = self.path("next");
-                copy_public(source, &next)?;
-                fs::hard_link(&next, destination)?;
-                fs::remove_file(next)?;
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
+            result => Ok(result?),
         }
     }
 
@@ -587,13 +587,16 @@ pub(crate) fn deploy_mirror(
     let objects = role_keys(&keys, "objects", mirror)?;
 
     let export_dir = session.path("export");
-    let exported = export_for_web_root(
+    let served_targets = mirror.join("targets");
+    let served_record = session.repo.join(SERVED);
+    let served = Served::read(&served_targets, Verified::read(&served_record))?;
+    let (exported, checked) = export_for_web_root(
         &session.repo,
         &session.publisher,
         &session.path("trust-root.json"),
         &export_dir,
         publication.retained,
-        &mirror.join("targets"),
+        served,
     )?;
     ensure!(exported == session.catalog, "exported a different catalog");
     if let Some(list) = publication.mirror_list {
@@ -617,6 +620,7 @@ pub(crate) fn deploy_mirror(
     sign_export(SignExport {
         root: &session.path("root.json"),
         export: &export_dir,
+        checked: &checked,
         output: &signed,
         keys: ReleaseKeys {
             targets: &signing[0],
@@ -636,7 +640,19 @@ pub(crate) fn deploy_mirror(
             signed.join("metadata").join(entry.file_name()),
         )?;
     }
-    session.verify(&signed.join("metadata"), &signed.join("targets"))?;
+    // The verification below reads every target but the payloads.
+    let signed_targets = signed.join("targets");
+    for (name, target) in &checked {
+        if let Some(served) = &target.served
+            && !name.starts_with(PAYLOADS)
+        {
+            symlink(
+                served,
+                signed_targets.join(served.file_name().context("missing name")?),
+            )?;
+        }
+    }
+    session.verify(&signed.join("metadata"), &signed_targets)?;
 
     let metadata = signed.join("metadata");
     let snapshot = metadata.join(format!("{version}.snapshot.json"));
@@ -654,7 +670,6 @@ pub(crate) fn deploy_mirror(
     session.record(None)?;
 
     let served_metadata = mirror.join("metadata");
-    let served_targets = mirror.join("targets");
     for directory in [&served_metadata, &served_targets] {
         if !directory.exists() {
             create_public_dir(directory)?;
@@ -667,8 +682,13 @@ pub(crate) fn deploy_mirror(
             "the web root and its parent must be on the same filesystem"
         );
     }
-    for entry in fs::read_dir(signed.join("targets"))? {
+    // An immutable name must never lead to a file that a power loss truncated.
+    sync_objects(session.stage.path())?;
+    for entry in fs::read_dir(&signed_targets)? {
         let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            continue; // served already
+        }
         session.publish_immutable(&entry.path(), &served_targets.join(entry.file_name()))?;
     }
     for entry in fs::read_dir(&metadata)? {
@@ -695,7 +715,6 @@ pub(crate) fn deploy_mirror(
     if !replace_descriptor {
         session.publish_immutable(&session.path(DESCRIPTOR), &mirror.join(DESCRIPTOR))?;
     }
-    File::open(session.stage.path())?.sync_all()?;
     // A new root may revoke the old timestamp key, so it appears just before the timestamp.
     session.publish_immutable(
         &session.path("roots").join(&active),
@@ -716,11 +735,26 @@ pub(crate) fn deploy_mirror(
         session.replace(&session.path(DESCRIPTOR), &mirror.join(DESCRIPTOR))?;
     }
     session.record(Some(&published))?;
-    Ok(format!(
+    let summary = format!(
         "Published TUF version {version} for catalog {} at {}",
         session.catalog,
         mirror.display()
-    ))
+    );
+
+    // Removing the stage removes hard links to the served files, which
+    // changes their stamps. The session still holds the locks meanwhile.
+    let names = checked
+        .iter()
+        .map(|(name, target)| format!("{}.{name}", target.sha256));
+    if let Err(error) = session
+        .stage
+        .close()
+        .map_err(Into::into)
+        .and_then(|()| Verified::record(&served_record, &served_targets, names))
+    {
+        eprintln!("warning: the next deployment will check every served file: {error:#}");
+    }
+    Ok(summary)
 }
 
 /// Whether the served descriptor must advance to a later trust root.

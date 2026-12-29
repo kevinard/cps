@@ -29,7 +29,7 @@ fn publisher_independently_checks_the_signed_toolchain_closure() -> Result<()> {
             Ok((
                 PublisherPin {
                     name: name.to_owned(),
-                    catalog_sha256: release.sha256,
+                    catalog_sha256: crate::repo::read_current(&source.repo)?,
                     key_sha256: digest(&key),
                 },
                 release.packages,
@@ -1570,7 +1570,7 @@ fn verified_toolchains_reject_a_false_absent_bootstrap_claim() -> Result<()> {
     crate::build::write_explicit_outputs(&bundle, &[("manifest.kdl", manifest)])?;
     let recipe = format!(
         "schema-version 1 kind=\"build-recipe\"\nbuild architecture=\"x86_64\" epoch=1700000000 {{\n    toolchain solver=\"sat-v2\" {{\n        publisher \"tools\" catalog-sha256={:?} key-sha256={:?}\n        package \"build/compiler\"\n        package \"build/earlier\" bootstrap=#true\n        package \"build/missing\" bootstrap=#true\n    }}\n    manifest \"manifest.kdl\" sha256={:?}\n    script \"true\"\n}}\n",
-        release.sha256,
+        crate::repo::read_current(&tools.repo)?,
         digest(&key),
         digest(manifest),
     );

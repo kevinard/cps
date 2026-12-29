@@ -37,6 +37,7 @@ use crate::{
         FileDigest, Manifest, PackageSpec, Track, digest, digest_reader, validate_digest,
         validate_name, validate_publisher,
     },
+    parallel,
     systemd::{self, Action as SystemdAction},
 };
 
@@ -731,26 +732,32 @@ fn stage_manifest(
         .filter(|effect| matches!(effect, SystemdAction::Tmpfiles(_)))
         .map(SystemdAction::path)
         .collect();
-    let artifacts = manifest
-        .payload_paths()
-        .into_iter()
-        .map(|path| {
-            let input = proto
-                .file(path)
-                .with_context(|| format!("reading build output {path}"))?;
+    let paths: Vec<_> = manifest.payload_paths().into_iter().collect();
+    let mut artifacts = BTreeMap::new();
+    for paths in paths.chunks(OPEN_PAYLOADS) {
+        let inputs = paths
+            .iter()
+            .map(|&path| {
+                let input = proto
+                    .file(path)
+                    .with_context(|| format!("reading build output {path}"))?;
+                Ok((path, input))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        artifacts.extend(parallel::map(&inputs, |(path, input)| {
             let expected = evidence
                 .map(|build| {
                     build
                         .artifacts
-                        .get(path)
+                        .get(*path)
                         .context("missing verified build output")
                 })
                 .transpose()?;
-            let file = store_blob(repo, input, tmpfiles.contains(path), expected)
+            let file = store_blob(repo, input, tmpfiles.contains(*path), expected)
                 .with_context(|| format!("publishing {path}"))?;
-            Ok((path.to_owned(), file))
-        })
-        .collect::<Result<_>>()?;
+            Ok(((*path).to_owned(), file))
+        })?);
+    }
     // Generated ELF declarations come from the stored blobs, the bytes that
     // the catalog publishes.
     let blobs = Root::open(repo)?;
@@ -1140,6 +1147,9 @@ fn read_publish_policy(
     }))
 }
 
+/// How many build outputs to open at once.
+const OPEN_PAYLOADS: usize = 256;
+
 /// Blobs this process has already checked under a repository, so a batch
 /// that reuses a payload many times reads the stored copy once.
 static VERIFIED_BLOBS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
@@ -1147,7 +1157,7 @@ static VERIFIED_BLOBS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> 
 
 fn store_blob(
     repo: &Path,
-    mut input: File,
+    mut input: &File,
     validate_tmpfiles: bool,
     expected: Option<&FileDigest>,
 ) -> Result<FileDigest> {

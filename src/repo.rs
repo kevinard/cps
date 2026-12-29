@@ -9,7 +9,7 @@ pub(crate) use catalog::{
     read_fresh_catalog, read_package, read_selected_catalog, read_verified_catalog,
     release_profile, snapshot, take_profile,
 };
-use catalog::{catalog_snapshot, read_catalog_with_freshness, read_root};
+use catalog::{catalog_snapshot, map_packages, read_catalog_with_freshness, read_root};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -530,7 +530,7 @@ impl CatalogPin {
 
     pub(crate) fn snapshot(&self, repo: &Path, publisher: &str, key: &[u8]) -> Result<Snapshot> {
         let catalog = self.read(repo, publisher, key)?;
-        catalog_snapshot(repo, catalog, self.sha256.clone())
+        catalog_snapshot(repo, catalog, &self.sha256)
     }
 
     pub(crate) fn candidates(
@@ -1671,12 +1671,8 @@ fn load_manifest(repo: &Path, sha256: String) -> Result<Published> {
 }
 
 pub(crate) struct Snapshot {
-    pub sha256: String,
     pub packages: Vec<Published>,
     pub(crate) builds: BuildEvidence,
-    build_inputs: BTreeMap<String, rebuild::Digests>,
-    /// Shards and file indexes: (object kind, digest, size limit).
-    metadata: Vec<(&'static str, String, u64)>,
     pub(crate) obsoletions: BTreeMap<String, Version>,
     pub(crate) rename_targets: BTreeMap<String, String>,
 }

@@ -23,6 +23,7 @@ mod lock_order;
 mod model;
 mod mountinfo;
 mod orchestrate;
+mod parallel;
 mod plan;
 mod query;
 mod rebuild;

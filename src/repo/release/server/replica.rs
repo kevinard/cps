@@ -14,8 +14,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::Write,
-    os::unix::fs::MetadataExt,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -23,23 +22,26 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Client;
 use rustix::fs::{FlockOperation, RenameFlags, flock, renameat_with};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tough::RepositoryLoader;
 use url::Url;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, PUBLISHER_NAME_TARGET, ROLE_LIMIT, ROOT_LIMIT,
-    TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS, mirror_base, read_tuf_root,
-    web_files::{create_public, create_public_dir, fd_url, link_or_copy, write_public},
+    DESCRIPTOR, DESCRIPTOR_LIMIT, DOWNLOADS, Descriptor, Hashing, PUBLISHER_NAME_TARGET,
+    ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS, copy_buffered,
+    mirror_base, read_tuf_root,
+    web_files::{
+        Verified, create_public, create_public_dir, fd_url, link_or_copy, read_optional,
+        write_public,
+    },
 };
 use crate::{
     model::{digest_reader, validate_publisher},
-    repo::{keys::trust::TRUST_ROOT_LIMIT, lock_file, read_limited},
+    parallel,
+    repo::{keys::trust::TRUST_ROOT_LIMIT, lock_file, read_limited, sync_objects},
     transport::{self, TransferBudget, TransferLimits, https_client},
 };
 
-const DOWNLOADS: usize = 8;
 const MAX_TARGETS: usize = 1 << 20;
 /// CPS publishes the targets role and 16 `objects-*` delegations.
 const MAX_ROLES: usize = 32;
@@ -91,53 +93,54 @@ impl Source {
         result.with_context(|| format!("reading {name} from {}", self.describe()))
     }
 
-    /// Copy a signed target, checking its length and digest as it arrives.
-    async fn copy(&self, name: &str, destination: &Path, length: u64, sha256: &str) -> Result<()> {
-        let mut file = create_public(destination)?;
-        let mut hasher = Sha256::new();
-        let mut written = 0u64;
-        let mut write = |chunk: &[u8]| -> Result<()> {
-            written += chunk.len() as u64;
-            ensure!(written <= length, "{name} exceeds its signed length");
-            hasher.update(chunk);
-            file.write_all(chunk)?;
-            Ok(())
-        };
+    /// Copy signed targets into the directory `tree`, checking the length and
+    /// digest of each. The caller flushes the whole tree once instead of
+    /// every file.
+    async fn copy_all(&self, tree: &Path, wanted: &[(&String, &(u64, String))]) -> Result<()> {
         match self {
             Self::Local(path) => {
-                let mut source = File::open(path.join(name))?;
-                let mut buffer = vec![0; 1 << 16];
-                loop {
-                    let count = std::io::Read::read(&mut source, &mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    write(&buffer[..count])?;
-                }
+                parallel::map(wanted, |(file, expected)| {
+                    let name = format!("targets/{file}");
+                    let mut output = Hashing::new(create_public(&tree.join(&name))?);
+                    let mut source = File::open(path.join(&name))?.take(expected.0 + 1);
+                    copy_buffered(&mut source, &mut output)?;
+                    check_copy(&name, output, expected)
+                })?;
+                Ok(())
             }
             Self::Remote(client, base, budget) => {
-                let response = transport::get_ok(client, base.join(name)?, Some(budget))
+                stream::iter(wanted)
+                    .map(|(file, expected)| async move {
+                        let name = format!("targets/{file}");
+                        let mut output = Hashing::new(create_public(&tree.join(&name))?);
+                        let response = transport::get_ok(client, base.join(&name)?, Some(budget))
+                            .await
+                            .with_context(|| format!("fetching {name}"))?;
+                        let mut left = expected.0;
+                        transport::stream_body(response, Some(budget), None, |chunk| {
+                            left = left
+                                .checked_sub(chunk.len() as u64)
+                                .with_context(|| format!("{name} exceeds its signed length"))?;
+                            anyhow::Ok(output.write_all(chunk)?)
+                        })
+                        .await?;
+                        check_copy(&name, output, expected)
+                    })
+                    .buffer_unordered(DOWNLOADS)
+                    .try_for_each(|()| async { Ok(()) })
                     .await
-                    .with_context(|| format!("fetching {name}"))?;
-                transport::stream_body(response, Some(budget), None, write).await?;
             }
         }
-        ensure!(
-            written == length && hex::encode(hasher.finalize()) == sha256,
-            "{name} does not match its signed length and digest"
-        );
-        file.sync_all()?;
-        Ok(())
     }
 }
 
-/// A small local file, or `None` when it does not exist.
-fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
-    match File::open(path) {
-        Ok(file) => read_limited(file, limit).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+fn check_copy(name: &str, copy: Hashing<File>, (length, sha256): &(u64, String)) -> Result<()> {
+    let copy = copy.finish();
+    ensure!(
+        copy.length == *length && copy.sha256 == *sha256,
+        "{name} does not match its signed length and digest"
+    );
+    Ok(())
 }
 
 /// The files one signed release consists of.
@@ -257,68 +260,6 @@ fn served_release(web: &Path) -> Option<Release> {
         .ok()
 }
 
-/// Identifies one file on disk as it was when it was verified. Writing to
-/// the file changes its modification and change times, replacing it changes
-/// its inode, and restoring it from a copy changes its change time.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Stamp {
-    device: u64,
-    inode: u64,
-    length: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl Stamp {
-    fn of(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            mtime: metadata.mtime(),
-            mtime_nsec: metadata.mtime_nsec(),
-            ctime: metadata.ctime(),
-            ctime_nsec: metadata.ctime_nsec(),
-        }
-    }
-}
-
-/// The served targets this replica verified, kept beside the web root.
-#[derive(Default, Deserialize, Serialize)]
-struct Verified {
-    targets: BTreeMap<String, Stamp>,
-}
-
-const VERIFIED_LIMIT: u64 = 256 << 20;
-
-impl Verified {
-    /// A missing or unreadable record only means files are hashed again.
-    fn read(path: &Path) -> Self {
-        read_optional(path, VERIFIED_LIMIT)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    /// Record the served release's targets after a successful swap.
-    fn record(path: &Path, web: &Path, targets: &VerifiedTargets) -> Result<()> {
-        let mut verified = Self::default();
-        for file in targets.files.keys() {
-            let metadata = fs::metadata(web.join("targets").join(file))?;
-            verified.targets.insert(file.clone(), Stamp::of(&metadata));
-        }
-        let directory = path.parent().context("missing record directory")?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-        temp.write_all(&serde_json::to_vec(&verified)?)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
-        Ok(())
-    }
-}
-
 /// Whether a served target can be reused: it is the file verified before,
 /// unchanged since, or its length and digest match.
 fn intact(path: &Path, name: &str, length: u64, sha256: &str, verified: &Verified) -> Result<bool> {
@@ -331,7 +272,7 @@ fn intact(path: &Path, name: &str, length: u64, sha256: &str, verified: &Verifie
     if !metadata.is_file() || metadata.len() != length {
         return Ok(false);
     }
-    if verified.targets.get(name) == Some(&Stamp::of(&metadata)) {
+    if verified.holds(name, &metadata) {
         return Ok(true);
     }
     Ok(digest_reader(std::io::Read::take(file, length))? == sha256)
@@ -452,30 +393,20 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             source.describe(),
             web.display(),
         );
-        let mut wanted = Vec::new();
-        for (file, (length, sha256)) in &targets.files {
+        let mut wanted: Vec<_> = targets.files.iter().collect();
+        let mut reused = parallel::map(&wanted, |(file, (length, sha256))| {
             let existing = web.join("targets").join(file);
             // A damaged served file is fetched again rather than carried forward.
-            if intact(&existing, file, *length, sha256, &verified)? {
+            let intact = intact(&existing, file, *length, sha256, &verified)?;
+            if intact {
                 link_or_copy(&existing, &tree.join("targets").join(file))?;
-            } else {
-                wanted.push((file, *length, sha256));
             }
-        }
+            Ok(intact)
+        })?
+        .into_iter();
+        wanted.retain(|_| reused.next() == Some(false));
         let fetched = wanted.len();
-        stream::iter(wanted)
-            .map(|(file, length, sha256)| {
-                let destination = tree.join("targets").join(file);
-                let source = &source;
-                async move {
-                    source
-                        .copy(&format!("targets/{file}"), &destination, length, sha256)
-                        .await
-                }
-            })
-            .buffer_unordered(DOWNLOADS)
-            .try_for_each(|()| async { Ok(()) })
-            .await?;
+        source.copy_all(&tree, &wanted).await?;
         keep_previous(&web, &tree, served.as_ref(), &release)?;
         if let Some(descriptor) = build_descriptor(&anchor, &tree, &targets)? {
             write_public(&tree.join(DESCRIPTOR), &descriptor)?;
@@ -488,9 +419,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
     })?;
 
     // Make the populated tree durable before clients can see it.
-    for directory in ["metadata", "targets", ""] {
-        File::open(tree.join(directory))?.sync_all()?;
-    }
+    sync_objects(&tree)?;
     let directory = File::open(&parent)?;
     let staged = Path::new(stage.path().file_name().context("missing stage name")?).join("tree");
     if web.exists() {
@@ -516,8 +445,14 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
         directory.sync_all()?;
     }
     File::open(stage.path())?.sync_all()?;
-    // The swap is done. Without the record, the next run only hashes again.
-    if let Err(error) = Verified::record(&record, &web, &targets) {
+    // The swap is done. Removing the old tree drops hard links to the files
+    // both releases share, which changes them, so record them after that.
+    // Without the record, the next run only hashes again.
+    let recorded = stage
+        .close()
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Verified::record(&record, &web.join("targets"), targets.files.into_keys()));
+    if let Err(error) = recorded {
         eprintln!("Warning: recording the verified targets: {error:#}");
     }
     Ok(summary)
@@ -611,18 +546,15 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
 async fn check_served(anchor: &[u8], web: &Path, verified: &Verified) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let targets = verify(anchor, web, scratch.path()).await?;
-    for (file, (length, sha256)) in &targets.files {
+    let files: Vec<_> = targets.files.iter().collect();
+    parallel::map(&files, |(file, (length, sha256))| {
+        let path = web.join("targets").join(file);
         ensure!(
-            intact(
-                &web.join("targets").join(file),
-                file,
-                *length,
-                sha256,
-                verified
-            )?,
+            intact(&path, file, *length, sha256, verified)?,
             "target {file} is missing or damaged"
         );
-    }
+        Ok(())
+    })?;
     let expected = build_descriptor(anchor, web, &targets)?;
     ensure!(
         read_optional(&web.join(DESCRIPTOR), DESCRIPTOR_LIMIT)? == expected,
