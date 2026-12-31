@@ -20,6 +20,7 @@ use decision::plan;
 use records::record_digests;
 #[cfg(test)]
 use records::{merge_records, unique_ids};
+pub(crate) use tree::copy_entry;
 use tree::{
     Builder, Conflict, Source, ensure_dirs, open_dir, remove_entry_tree, remove_tree, scan, visit,
 };

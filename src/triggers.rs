@@ -13,7 +13,11 @@
 //! the generated paths when the trigger goes away. The handler runs under
 //! Bubblewrap with the image read-only. The directories that hold its
 //! outputs are overlays whose writes CPS inspects afterward, and only
-//! changes to declared outputs reach the image.
+//! changes to declared outputs reach the image. A caller that cannot create
+//! namespaces or mounts can choose the [`confined`] runner instead.
+
+mod confined;
+mod landlock;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,6 +79,29 @@ const HIDDEN: &[&str] = &[
 ];
 const SCRATCH: &str = "triggers";
 
+/// How trigger handlers are confined.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum Sandbox {
+    // Plain comments, because clap prints doc comments as a list.
+    // Bubblewrap, in namespaces of their own.
+    #[default]
+    Bubblewrap,
+    // chroot and Landlock, for a caller that cannot create namespaces or mounts.
+    Landlock,
+}
+
+impl Sandbox {
+    /// Directories of an inactive image where the caller may mount what
+    /// handlers need, because the sandbox cannot. A mount hides the packaged
+    /// directory, so transactions do not check these.
+    pub(crate) fn mounts(self) -> &'static [&'static str] {
+        match self {
+            Self::Bubblewrap => &[],
+            Self::Landlock => &["proc", "dev"],
+        }
+    }
+}
+
 /// A trigger declared by a package manifest.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +127,10 @@ pub(crate) struct Trigger {
 }
 
 impl Trigger {
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout.unwrap_or(DEFAULT_TIMEOUT).into())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         let name = &self.name;
         ensure!(
@@ -1058,9 +1089,12 @@ fn bwrap_path() -> PathBuf {
     PathBuf::from(BWRAP)
 }
 
-/// Verify that Bubblewrap can create the trigger sandbox on this host before a
-/// transaction writes files.
-pub(crate) fn check_sandbox() -> Result<()> {
+/// Verify that this host can confine triggers before a transaction writes
+/// files.
+pub(crate) fn check_sandbox(sandbox: Sandbox, root: &Root) -> Result<()> {
+    if sandbox == Sandbox::Landlock {
+        return confined::check(root);
+    }
     check_sandbox_with(&bwrap_path(), rustix::process::geteuid().is_root())
 }
 
@@ -1133,6 +1167,7 @@ pub(crate) fn run(
     path: &Path,
     planned: &TriggerRun,
     next: &State,
+    sandbox: Sandbox,
 ) -> Result<()> {
     let trigger = planned.find(&next.installed)?;
     let Some(handler) = &trigger.handler else {
@@ -1172,9 +1207,16 @@ pub(crate) fn run(
     let scratch = path.join(STATE_DIRECTORY).join("stage").join(SCRATCH);
     remove_scratch(&scratch)?;
     fs::create_dir(&scratch).context("creating trigger scratch directory")?;
-    let result = (|| -> Result<()> {
+    let others: Vec<&str> = active(&next.installed, &next.paths)
+        .iter()
+        .filter(|&(&key, _)| key != planned.key())
+        .flat_map(|(_, active)| active.trigger.outputs.iter().map(String::as_str))
+        .collect();
+    let escaped = || format!("trigger {label} wrote outside its declared outputs");
+    let overlaid = || -> Result<Vec<Change>> {
         let layers = bases
-            .into_iter()
+            .iter()
+            .cloned()
             .enumerate()
             .map(|(index, base)| -> Result<Layer> {
                 let upper = scratch.join(format!("upper-{index}"));
@@ -1185,11 +1227,6 @@ pub(crate) fn run(
             })
             .collect::<Result<Vec<_>>>()?;
         execute(root, path, &layers, trigger, handler, &label)?;
-        let others: Vec<&str> = active(&next.installed, &next.paths)
-            .iter()
-            .filter(|&(&key, _)| key != planned.key())
-            .flat_map(|(_, active)| active.trigger.outputs.iter().map(String::as_str))
-            .collect();
         let mut changes = Vec::new();
         for layer in &layers {
             collect(
@@ -1200,8 +1237,18 @@ pub(crate) fn run(
                 &others,
                 &mut changes,
             )
-            .with_context(|| format!("trigger {label} wrote outside its declared outputs"))?;
+            .with_context(escaped)?;
         }
+        Ok(changes)
+    };
+    let result = (|| -> Result<()> {
+        let changes = match sandbox {
+            Sandbox::Bubblewrap => overlaid()?,
+            Sandbox::Landlock => {
+                confined::execute(root, &scratch, &bases, trigger, handler, &label)?;
+                confined::changes(root, &scratch, &bases, trigger, &others).with_context(escaped)?
+            }
+        };
         publish(root, stage, &changes)
             .with_context(|| format!("publishing outputs of trigger {label}"))
     })();
@@ -1232,10 +1279,39 @@ fn existing_base(root: &Root, output: &str) -> Result<String> {
     }
 }
 
+/// Return the directories that an interrupted trigger run replaced with
+/// copies. Recovery runs this before it reads or writes the image.
+pub(crate) fn recover(root: &Root, stage: &Root) -> Result<()> {
+    if kind(stage, SCRATCH)? != Some(FileType::Directory) {
+        return Ok(());
+    }
+    confined::restore(root, &stage.subdir(SCRATCH)?)
+        .context("restoring the directories of an interrupted trigger")
+}
+
+/// The environment of every handler, which can write to `temporary`.
+fn environment<'a>(label: &'a str, temporary: &'a str) -> [(&'static str, &'a str); 7] {
+    [
+        ("PATH", "/usr/sbin:/usr/bin"),
+        ("LC_ALL", "C"),
+        ("LANG", "C"),
+        ("TZ", "UTC"),
+        ("HOME", temporary),
+        ("TMPDIR", temporary),
+        ("CPS_TRIGGER", label),
+    ]
+}
+
 fn remove_scratch(scratch: &Path) -> Result<()> {
     if fs::symlink_metadata(scratch).is_err() {
         return Ok(());
     }
+    // If restoring them failed, the image's only copy is here.
+    ensure!(
+        !confined::holds_originals(scratch)?,
+        "{} still holds directories of the image; run cps resume or cps abort",
+        scratch.display()
+    );
     // Overlay work directories contain an inaccessible directory.
     crate::build::sandbox::remove_tree(scratch).context("removing trigger scratch directory")
 }
@@ -1388,15 +1464,7 @@ fn execute(
         "/",
         "--clearenv",
     ]);
-    for (key, value) in [
-        ("PATH", "/usr/sbin:/usr/bin"),
-        ("LC_ALL", "C"),
-        ("LANG", "C"),
-        ("TZ", "UTC"),
-        ("HOME", "/tmp"),
-        ("TMPDIR", "/tmp"),
-        ("CPS_TRIGGER", label),
-    ] {
+    for (key, value) in environment(label, "/tmp") {
         command.args(["--setenv", key, value]);
     }
     command
@@ -1419,7 +1487,7 @@ fn execute(
             Ok(())
         });
     }
-    let timeout = Duration::from_secs(trigger.timeout.unwrap_or(DEFAULT_TIMEOUT).into());
+    let timeout = trigger.timeout();
     let mut child = command
         .spawn()
         .with_context(|| format!("starting trigger {label}"))?;
@@ -1462,6 +1530,48 @@ enum Change {
     Remove {
         path: String,
     },
+}
+
+/// The change that publishes an entry a handler wrote at `source`.
+fn change(
+    root: &Root,
+    path: String,
+    source: PathBuf,
+    metadata: &fs::Metadata,
+    replace: bool,
+) -> Result<Change> {
+    let mode = metadata.mode() & 0o777;
+    let (owner, group) = root.accounts().names(metadata.uid(), metadata.gid())?;
+    Ok(if metadata.is_dir() {
+        Change::Dir {
+            path,
+            node: Node::Dir { mode, owner, group },
+            replace,
+        }
+    } else if metadata.is_file() {
+        Change::File {
+            path,
+            source,
+            mode,
+            owner,
+            group,
+        }
+    } else if metadata.is_symlink() {
+        let target = fs::read_link(&source)?
+            .into_os_string()
+            .into_string()
+            .map_err(|target| anyhow::anyhow!("non-UTF-8 link target {target:?}"))?;
+        Change::Symlink {
+            path,
+            node: Node::Symlink {
+                target,
+                owner,
+                group,
+            },
+        }
+    } else {
+        bail!("created special file {path}");
+    })
 }
 
 fn opaque(path: &Path) -> Result<bool> {
@@ -1529,21 +1639,23 @@ fn collect(
                  rewrite outputs instead of only changing their metadata or renaming them"
             );
         }
-        let mode = metadata.mode() & 0o777;
-        let (owner, group) = root.accounts().names(metadata.uid(), metadata.gid())?;
         if file_type.is_char_device() && metadata.rdev() == 0 {
             ensure!(output, "removed {path}");
             changes.push(Change::Remove { path });
         } else if file_type.is_dir() {
             let replace = opaque(&source)?;
             if output {
-                changes.push(Change::Dir {
-                    path: path.clone(),
-                    node: Node::Dir { mode, owner, group },
+                changes.push(change(
+                    root,
+                    path.clone(),
+                    source.clone(),
+                    &metadata,
                     replace,
-                });
+                )?);
             } else {
                 // Overlayfs copies up the unchanged ancestors of a change.
+                let mode = metadata.mode() & 0o777;
+                let (owner, group) = root.accounts().names(metadata.uid(), metadata.gid())?;
                 let existing = root.inspect(&path)?;
                 ensure!(
                     !replace
@@ -1553,31 +1665,9 @@ fn collect(
                 );
             }
             collect(root, &source, &path, trigger, others, changes)?;
-        } else if file_type.is_file() {
-            ensure!(output, "wrote {path}");
-            changes.push(Change::File {
-                path,
-                source,
-                mode,
-                owner,
-                group,
-            });
-        } else if file_type.is_symlink() {
-            ensure!(output, "wrote {path}");
-            let target = fs::read_link(&source)?
-                .into_os_string()
-                .into_string()
-                .map_err(|target| anyhow::anyhow!("non-UTF-8 link target {target:?}"))?;
-            changes.push(Change::Symlink {
-                path,
-                node: Node::Symlink {
-                    target,
-                    owner,
-                    group,
-                },
-            });
         } else {
-            bail!("created special file {path}");
+            ensure!(output, "wrote {path}");
+            changes.push(change(root, path, source, &metadata, false)?);
         }
     }
     Ok(())

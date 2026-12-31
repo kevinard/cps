@@ -36,9 +36,9 @@ mod triggers;
 mod verify;
 
 pub(crate) use apply::{
-    TransactionPhase, TransactionProgress, abort_transaction, apply, fetch_plan,
-    fetch_plan_with_archives, repair_pending_transaction, resume_transaction, transaction_progress,
-    transaction_status, validate_plan,
+    TransactionPhase, TransactionProgress, abort_inactive, apply, apply_inactive, fetch_plan,
+    fetch_plan_with_archives, resume_inactive, transaction_progress, transaction_status,
+    validate_plan,
 };
 pub(crate) use boot::{
     Activation, BootEnvironment, BootImage, EtcMergeReport, Rollback, TreeMerge,

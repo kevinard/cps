@@ -613,8 +613,15 @@ fn copy_xattrs(source: &File, name: &str, target: &File, leaf: &str, path: &str)
     Ok(())
 }
 
-/// Copy one entry with its owner, mode, attributes and timestamps.
-fn copy_entry(source: &File, name: &str, target: &File, leaf: &str, path: &str) -> Result<()> {
+/// Copy one entry with its owner, mode, attributes and timestamps. `path`
+/// names it in warnings.
+pub(crate) fn copy_entry(
+    source: &File,
+    name: &str,
+    target: &File,
+    leaf: &str,
+    path: &str,
+) -> Result<()> {
     let info = statat(source, name, AtFlags::SYMLINK_NOFOLLOW)?;
     match FileType::from_raw_mode(info.st_mode) {
         FileType::Directory => {

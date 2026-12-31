@@ -314,7 +314,7 @@ fn outputs_beneath_symlinks_are_refused_or_skipped() -> Result<()> {
         format!("{error:#}").contains("opt/app is not a directory"),
         "{error:#}"
     );
-    assert_eq!(crate::abort_transaction(&f.root, false)?, Some(1));
+    assert_eq!(crate::apply::abort_transaction(&f.root, false)?, Some(1));
     assert!(crate::transaction_status(&f.root)?.pending.is_none());
     assert!(fs::symlink_metadata(f.root.join("opt/app"))?.is_symlink());
     Ok(())
@@ -657,7 +657,10 @@ fn abort_after_triggers(f: &Fixture, plan: &Plan) -> Result<()> {
     fs::write(&saved, serde_json::to_vec(plan)?)?;
     interrupt_worker(&f.root, &saved, &[("CPS_TEST_INTERRUPT_STEP", "triggers")])?;
     let revision = crate::transaction_status(&f.root)?.revision;
-    assert_eq!(crate::abort_transaction(&f.root, false)?, Some(revision));
+    assert_eq!(
+        crate::apply::abort_transaction(&f.root, false)?,
+        Some(revision)
+    );
     assert!(crate::transaction_status(&f.root)?.pending.is_none());
     let findings = verify::verify_pristine(&f.root)?;
     assert!(findings.is_empty(), "{findings:?}");
@@ -742,9 +745,9 @@ fn interrupted_abort_runs_each_remaining_trigger_once() -> Result<()> {
     fs::write(&saved, serde_json::to_vec(&forward)?)?;
     let finish = |resume: bool| -> Result<Option<u64>> {
         if resume {
-            crate::resume_transaction(&f.root)
+            crate::apply::resume_transaction(&f.root)
         } else {
-            crate::abort_transaction(&f.root, false)
+            crate::apply::abort_transaction(&f.root, false)
         }
     };
     let pending_after_triggers = || -> Result<(usize, usize)> {
@@ -803,7 +806,7 @@ fn interrupted_abort_runs_each_remaining_trigger_once() -> Result<()> {
         let runs = pending_after_triggers()?;
         fs::create_dir_all(f.root.join("etc"))?;
         fs::write(f.root.join(SUMMARY_FAIL), "")?;
-        let error = crate::abort_transaction(&f.root, false).unwrap_err();
+        let error = crate::apply::abort_transaction(&f.root, false).unwrap_err();
         assert!(
             format!("{error:#}").contains("trigger test/summary:summary failed"),
             "{error:#}"
@@ -1176,6 +1179,7 @@ fn mount_point_worker() -> Result<()> {
         &f.root,
         &install.triggers[0],
         &next,
+        crate::triggers::Sandbox::default(),
     )?;
     assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
     Ok(())

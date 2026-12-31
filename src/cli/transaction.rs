@@ -1,12 +1,12 @@
 use super::args::parse_repository;
 use super::{
-    Exit, args::Image, args::Target, change::print_applied, output::print_json,
-    output::write_package_changes,
+    Exit, args::Image, args::Target, args::TriggerSandbox, change::print_applied,
+    output::print_json, output::write_package_changes,
 };
 use crate::system::System;
 use crate::{
-    Plan, abort_transaction, apply, fetch_plan_with_archives, repair_pending_transaction,
-    resume_transaction, transaction_details, transaction_history, transaction_status,
+    Plan, abort_inactive, apply_inactive, fetch_plan_with_archives, resume_inactive,
+    transaction_details, transaction_history, transaction_status,
 };
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -32,6 +32,8 @@ pub(super) enum TransactionCommand {
     Apply {
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        triggers: TriggerSandbox,
         /// Validate the plan against cached payloads without applying it
         #[arg(short = 'n', long)]
         dry_run: bool,
@@ -57,6 +59,8 @@ pub(super) enum TransactionCommand {
     Resume {
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        triggers: TriggerSandbox,
         /// Restore damaged managed paths from verified local payloads before retrying final actions
         #[arg(long)]
         repair: bool,
@@ -65,6 +69,8 @@ pub(super) enum TransactionCommand {
     Abort {
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        triggers: TriggerSandbox,
         /// Download missing package payloads from each publisher's mirror first
         #[arg(long)]
         fetch: bool,
@@ -108,6 +114,7 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
         }
         TransactionCommand::Apply {
             target,
+            triggers,
             dry_run,
             no_select,
             plan,
@@ -128,7 +135,10 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
                         crate::validate_plan(&root, &saved)?;
                         println!("Plan validated against cached payloads");
                     } else {
-                        println!("Image revision {}", apply(&root, &saved)?);
+                        println!(
+                            "Image revision {}",
+                            apply_inactive(&root, &saved, triggers.sandbox)?
+                        );
                     }
                 }
                 None if no_select => prepare_saved_system_plan(&target.config, saved)?,
@@ -156,17 +166,16 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
             }
             (None, None) => print_system_status(&System::load(&target.config)?, json)?,
         },
-        TransactionCommand::Resume { target, repair } => match target.root {
+        TransactionCommand::Resume {
+            target,
+            triggers,
+            repair,
+        } => match target.root {
             Some(root) => {
                 let aborting = transaction_status(&root)?
                     .pending
                     .is_some_and(|pending| pending.aborting);
-                let revision = if repair {
-                    repair_pending_transaction(&root)?
-                } else {
-                    resume_transaction(&root)?
-                };
-                if let Some(revision) = revision {
+                if let Some(revision) = resume_inactive(&root, repair, triggers.sandbox)? {
                     if aborting {
                         println!("Aborted the pending transaction");
                     }
@@ -199,9 +208,13 @@ pub(super) fn run(command: TransactionCommand) -> Result<Exit> {
                 }
             }
         },
-        TransactionCommand::Abort { target, fetch } => {
+        TransactionCommand::Abort {
+            target,
+            triggers,
+            fetch,
+        } => {
             let revision = if let Some(root) = target.root {
-                abort_transaction(&root, fetch)?
+                abort_inactive(&root, fetch, triggers.sandbox)?
             } else {
                 let system = System::load(&target.config)?;
                 let held = system.lock()?;

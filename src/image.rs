@@ -727,6 +727,8 @@ pub(crate) struct Image {
     /// The user and group that own the image state, which replace the
     /// recorded ones in its settings. `None` while root adopts the image.
     owner: Option<(u32, u32)>,
+    /// How transactions on this image confine trigger handlers.
+    pub(crate) trigger_sandbox: crate::triggers::Sandbox,
 
     _lock: crate::lock_order::Held,
 }
@@ -1208,6 +1210,7 @@ impl Image {
             owner: (owner == StateOwner::Caller)
                 .then(|| (state_metadata.uid(), state_metadata.gid())),
 
+            trigger_sandbox: crate::triggers::Sandbox::default(),
             _lock: crate::lock_order::Held::new(crate::lock_order::Level::Image, lock),
         };
         let settings = image.settings()?;

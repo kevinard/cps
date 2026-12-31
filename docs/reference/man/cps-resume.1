@@ -13,6 +13,9 @@
 .B \&\-\-config <CONFIG>
 \&Distribution configuration of the running system [default: /etc/cps/image.kdl]
 .TP
+.B \&\-\-trigger\-sandbox <MECHANISM>
+\&Confine trigger handlers with Bubblewrap, or with chroot and Landlock for a caller that cannot create namespaces or mounts [default: bubblewrap] [possible values: bubblewrap, landlock]
+.TP
 .B \&\-\-repair
 \&Restore damaged managed paths from verified local payloads before retrying final actions
 .TP

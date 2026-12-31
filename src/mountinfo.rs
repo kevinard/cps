@@ -38,13 +38,19 @@ pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = Option<MountRecord<'
         })
 }
 
-pub(crate) fn offline_path(root: &Root) -> Result<PathBuf> {
+/// The path of an inactive image, which may contain mounts only at or beneath
+/// its `allowed` directories.
+pub(crate) fn offline_path(root: &Root, allowed: &[&str]) -> Result<PathBuf> {
     let path = root.offline_path()?;
     let mounts = fs::read("/proc/self/mountinfo").context("checking image mount boundaries")?;
     for record in records(&mounts) {
         let mount = record.context("invalid mountinfo line")?.path()?;
         ensure!(
-            mount == path || !mount.starts_with(&path),
+            mount == path
+                || !mount.starts_with(&path)
+                || allowed
+                    .iter()
+                    .any(|directory| mount.starts_with(path.join(directory))),
             "offline image contains a mounted path: {}",
             mount.display()
         );

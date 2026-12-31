@@ -1329,7 +1329,7 @@ fn offline_verification_checks_catalog_admission_and_pending_archives() -> Resul
             "UPDATE pending SET data=?1 WHERE id=1",
             [tampered.to_string()],
         )?;
-        let error = crate::resume_transaction(&f.root).unwrap_err();
+        let error = crate::apply::resume_transaction(&f.root).unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert!(!f.root.join(SECOND).exists());
     }
@@ -1340,7 +1340,7 @@ fn offline_verification_checks_catalog_admission_and_pending_archives() -> Resul
         |row| row.get(0),
     )?;
     db.execute("DELETE FROM catalog_archives WHERE publisher='canopa'", [])?;
-    let error = crate::resume_transaction(&f.root).unwrap_err();
+    let error = crate::apply::resume_transaction(&f.root).unwrap_err();
     assert!(format!("{error:#}").contains("reading the archived catalog for canopa"));
     assert!(!f.root.join(SECOND).exists());
     db.execute(
@@ -1352,13 +1352,13 @@ fn offline_verification_checks_catalog_admission_and_pending_archives() -> Resul
         .join("usr/lib/sysimage/cps/stage")
         .join(digest(b"second"));
     fs::write(&payload, b"broken")?;
-    let error = crate::resume_transaction(&f.root).unwrap_err();
+    let error = crate::apply::resume_transaction(&f.root).unwrap_err();
     assert!(format!("{error:#}").contains("is corrupt"));
     assert!(!f.root.join(SECOND).exists());
     fs::write(&payload, b"second")?;
-    assert_eq!(crate::resume_transaction(&f.root)?, Some(2));
+    assert_eq!(crate::apply::resume_transaction(&f.root)?, Some(2));
     assert!(!payload.exists());
-    assert_eq!(crate::resume_transaction(&f.root)?, None);
+    assert_eq!(crate::apply::resume_transaction(&f.root)?, None);
     let status = crate::transaction_status(&f.root)?;
     assert_eq!(status.revision, 2);
     assert!(status.pending.is_none());

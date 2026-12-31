@@ -1311,7 +1311,7 @@ publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
         default,
     )?;
     fs::rename(&f.repo, &offline)?;
-    assert_eq!(crate::resume_transaction(&exact_root)?, Some(6));
+    assert_eq!(crate::apply::resume_transaction(&exact_root)?, Some(6));
     for (root, keeps_optional) in [(&staged, true), (&exact_root, false)] {
         assert!(!root.join(legacy).exists());
         assert_eq!(fs::read_to_string(root.join(default))?, "new");
@@ -1948,7 +1948,7 @@ fn release_upgrade_profiles_check_retained_packages_and_path_transitions() -> Re
 
 #[test]
 fn signed_renames_upgrade_in_one_transaction_and_preserve_install_intent() -> Result<()> {
-    use crate::{add_publisher, prefer_publisher, resume_transaction};
+    use crate::{add_publisher, apply::resume_transaction, prefer_publisher};
 
     let f = Fixture::new()?;
     let other = Fixture::new()?;

@@ -439,7 +439,7 @@ fn a_resumed_upgrade_keeps_its_trust_pin_advance() -> Result<()> {
     apply(&f.root, &upgrade)?;
     let saved = f.dir.path().join("upgrade.json");
     interrupt_apply_at(&copy, &saved, &upgrade, COMPOSITOR)?;
-    crate::resume_transaction(&copy)?;
+    crate::apply::resume_transaction(&copy)?;
     let trust = |root: &Path| -> Result<_> {
         let image = crate::image::Image::open_query(root)?;
         Ok((image.publishers()?, image.settings()?.catalog_checkpoints))

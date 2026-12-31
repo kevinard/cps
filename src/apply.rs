@@ -366,7 +366,17 @@ struct OwnedPayload<'a> {
 type PublisherPayloads<'a> = (&'a Publisher, BTreeMap<&'a str, OwnedPayload<'a>>);
 
 pub(crate) fn apply(path: &Path, plan: &Plan) -> Result<u64> {
-    apply_with(path, plan, |_| {})
+    apply_inactive(path, plan, triggers::Sandbox::default())
+}
+
+pub(crate) fn apply_inactive(path: &Path, plan: &Plan, sandbox: triggers::Sandbox) -> Result<u64> {
+    apply_to_image(open_inactive(path, sandbox)?, plan, None, |_| {})
+}
+
+fn open_inactive(path: &Path, sandbox: triggers::Sandbox) -> Result<Image> {
+    let mut image = Image::open_for_apply(path)?;
+    image.trigger_sandbox = sandbox;
+    Ok(image)
 }
 
 #[derive(Debug)]
@@ -508,7 +518,7 @@ fn validate_in_image(image: &Image, plan: &Plan) -> Result<()> {
     let base = state.clone();
     let (checked, next, _) = check_plan(image, state, plan)?;
     let records = image.file_records(None)?;
-    let drift = check_drift(&image.root, &checked, &next, &base, &records)?;
+    let drift = check_drift(image, &checked, &next, &base, &records)?;
     let parent = image.stage()?;
     let scratch = tempfile::tempdir_in(Root::fd_path(parent.as_file()))?;
     let stage = Root::open(scratch.path())?;
@@ -593,6 +603,7 @@ pub(crate) fn validate_cached_payloads(plan: &Plan, state: &State) -> Result<()>
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn apply_with(path: &Path, plan: &Plan, after_write: impl FnMut(&Write)) -> Result<u64> {
     apply_to_image(Image::open_for_apply(path)?, plan, None, after_write)
 }
@@ -644,17 +655,17 @@ pub(crate) fn apply_to_image(
     let base = state.clone();
     let (checked, mut next, receipts) = check_plan(&image, state, plan)?;
     let records = image.file_records(None)?;
-    let drift = check_drift(&image.root, &checked, &next, &base, &records)?;
+    let drift = check_drift(&image, &checked, &next, &base, &records)?;
     let stage = image.stage()?;
     let after = if let Some(stage_packages) = live {
         check_live_plan(&checked, stage_packages)?;
         next.settings.boot_revision = base.settings.boot_revision_after(next.settings.revision);
         AfterFiles::Live(systemd::LiveServices::plan(&checked, &base, &next).active_jobs()?)
     } else {
-        AfterFiles::offline(&image.root, &checked)?
+        AfterFiles::offline(&image, &checked)?
     };
     if triggers::needs_sandbox(&checked.triggers, &next)? {
-        triggers::check_sandbox()?;
+        triggers::check_sandbox(image.trigger_sandbox, &image.root)?;
     }
     let staged = prepare(&image.root, &stage, &checked, &next)?;
     let mut learned = Vec::new();
@@ -736,7 +747,7 @@ pub(crate) fn apply_to_image(
 /// Files whose recorded fingerprint still matches are trusted; the rest are
 /// hashed. The result carries new fingerprints to record.
 fn check_drift(
-    root: &Root,
+    image: &Image,
     plan: &Plan,
     next: &State,
     base: &State,
@@ -750,12 +761,13 @@ fn check_drift(
         });
     }
     let changed = changed_paths(plan);
+    let mounts = image.trigger_sandbox.mounts();
     let checked = check_transaction_state(
-        root,
+        &image.root,
         next,
         Contents::Fingerprints(records),
         &base.installed,
-        |path| !changed.contains(path),
+        |path| !changed.contains(path) && !mounts.contains(&path),
     )?;
     if let Some(finding) = checked.errors().next() {
         anyhow::bail!(
@@ -774,13 +786,28 @@ fn changed_paths(plan: &Plan) -> BTreeSet<&str> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn resume_transaction(path: &Path) -> Result<Option<u64>> {
-    resume_image(Image::open_for_apply(path)?, false, None)
+    resume_inactive(path, false, triggers::Sandbox::default())
 }
 
-/// Restore damaged managed paths from verified local payloads and resume.
+#[cfg(test)]
 pub(crate) fn repair_pending_transaction(path: &Path) -> Result<Option<u64>> {
-    resume_image(Image::open_for_apply(path)?, false, Some(&BTreeSet::new()))
+    resume_inactive(path, true, triggers::Sandbox::default())
+}
+
+/// Finish the pending transaction of an inactive image. With `repair`,
+/// damaged managed paths are first restored from verified local payloads.
+pub(crate) fn resume_inactive(
+    path: &Path,
+    repair: bool,
+    sandbox: triggers::Sandbox,
+) -> Result<Option<u64>> {
+    resume_image(
+        open_inactive(path, sandbox)?,
+        false,
+        repair.then(BTreeSet::new).as_ref(),
+    )
 }
 
 pub(crate) fn resume_live(image: Image) -> Result<Option<u64>> {
@@ -868,7 +895,7 @@ fn resume_pending(
             AfterFiles::Live(services.active_jobs()?)
         }
     } else {
-        AfterFiles::offline(&image.root, plan)?
+        AfterFiles::offline(image, plan)?
     };
     ensure!(
         !work.files_ready || !matches!(after, AfterFiles::None),
@@ -881,6 +908,7 @@ fn resume_pending(
         image.update_pending(&pending.progress)?;
     }
     let stage = image.stage()?;
+    triggers::recover(&image.root, &stage)?;
     keep_interrupted_replacement(&stage, &pending.recorded_plan()?.writes)?;
     let transaction = Transaction {
         base: state,
@@ -904,8 +932,17 @@ fn resume_pending(
 /// committed revision, which the abort leaves unchanged. Returns that
 /// revision, or `None` without a pending transaction. With `fetch`, missing
 /// package payloads are downloaded from each publisher's mirror first.
+pub(crate) fn abort_inactive(
+    path: &Path,
+    fetch: bool,
+    sandbox: triggers::Sandbox,
+) -> Result<Option<u64>> {
+    abort_image(open_inactive(path, sandbox)?, false, fetch, |_| {})
+}
+
+#[cfg(test)]
 pub(crate) fn abort_transaction(path: &Path, fetch: bool) -> Result<Option<u64>> {
-    abort_image(Image::open_for_apply(path)?, false, fetch, |_| {})
+    abort_inactive(path, fetch, triggers::Sandbox::default())
 }
 
 pub(crate) fn abort_live(image: Image, fetch: bool) -> Result<Option<u64>> {
@@ -964,6 +1001,7 @@ fn abort_pending(
         .context("rebuilding the pending state from the committed revision")?;
     let inverse = plan.inverse(base, &next)?;
     let stage = image.stage()?;
+    triggers::recover(&image.root, &stage)?;
     keep_interrupted_replacement(&stage, &plan.writes)?;
     keep_displaced_by(&stage, &plan.writes)?;
     let mut payloads = abort_payloads(&image.root, &stage, &inverse, base)?;
@@ -973,7 +1011,7 @@ fn abort_pending(
     }
     payloads.check()?;
     if triggers::needs_sandbox(&inverse.triggers, base)? {
-        triggers::check_sandbox()?;
+        triggers::check_sandbox(image.trigger_sandbox, &image.root)?;
     }
     let services = live.then(|| systemd::LiveServices::plan(&inverse, &next, base));
     match (&services, &pending.progress.abort) {
@@ -1048,7 +1086,7 @@ fn abort_pending(
         let path = if live {
             PathBuf::from("/")
         } else {
-            crate::mountinfo::offline_path(&image.root)?
+            crate::mountinfo::offline_path(&image.root, image.trigger_sandbox.mounts())?
         };
         // Generated outputs follow the restored files, exactly as after
         // applying a plan from `next` to `base`.
@@ -1075,12 +1113,13 @@ fn abort_pending(
             }
         }
         let records = image.file_records(None)?;
+        let mounts = image.trigger_sandbox.mounts();
         let checked = check_transaction_state(
             &image.root,
             base,
             Contents::Fingerprints(&records),
             &base.installed,
-            |path| !restored.contains(path),
+            |path| !restored.contains(path) && !mounts.contains(&path),
         )?;
         if let Some(finding) = checked.errors().next() {
             anyhow::bail!(
@@ -1426,7 +1465,7 @@ enum AfterFiles {
 }
 
 impl AfterFiles {
-    fn offline(root: &Root, plan: &Plan) -> Result<Self> {
+    fn offline(image: &Image, plan: &Plan) -> Result<Self> {
         if plan.systemd.is_empty()
             && plan.triggers.is_empty()
             && plan.retired_triggers.is_empty()
@@ -1434,7 +1473,10 @@ impl AfterFiles {
         {
             Ok(Self::None)
         } else {
-            Ok(Self::Offline(crate::mountinfo::offline_path(root)?))
+            Ok(Self::Offline(crate::mountinfo::offline_path(
+                &image.root,
+                image.trigger_sandbox.mounts(),
+            )?))
         }
     }
 }
@@ -1534,12 +1576,16 @@ fn finish(
         // and ownership exactly, and every file that the transaction wrote
         // or that changed since CPS last hashed it.
         let records = image.file_records(None)?;
+        let mounts = image.trigger_sandbox.mounts();
         let checked = check_transaction_state(
             &image.root,
             next,
             Contents::Fingerprints(&records),
             &base.installed,
-            |path| repaired.as_ref().is_none_or(|paths| paths.contains(path)),
+            |path| {
+                repaired.as_ref().is_none_or(|paths| paths.contains(path))
+                    && !mounts.contains(&path)
+            },
         )?;
         if let Some(finding) = checked.errors().next() {
             anyhow::bail!(
@@ -1610,7 +1656,7 @@ fn run_actions(
             if abort {
                 root::test_point(&format!("abort-trigger-{index}"));
             }
-            triggers::run(&image.root, stage, path, run, to)?;
+            triggers::run(&image.root, stage, path, run, to, image.trigger_sandbox)?;
             progress.current().triggers_done = index + 1;
             image.update_pending(progress)?;
         }

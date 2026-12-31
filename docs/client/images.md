@@ -143,7 +143,10 @@ Instead of arbitrary maintainer scripts, CPS rebuilds shared derived files
 [triggers](../maintainer/triggers.md). Each needed trigger runs once per
 transaction inside Bubblewrap (`/usr/bin/bwrap` required on the host) with a
 read-only image, no network, and write access only to its declared outputs
-(using a user namespace for rootless builds).
+(using a user namespace for rootless builds). A caller that cannot create
+namespaces can use
+[`--trigger-sandbox=landlock`](../maintainer/triggers.md#run-handlers-without-namespaces)
+instead.
 
 Trigger outputs belong to the trigger's package, are skipped by `verify`
 content checks, and disappear when the trigger is removed. If a handler fails

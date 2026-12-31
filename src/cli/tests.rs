@@ -279,6 +279,17 @@ fn rollback_preview_options_require_dry_run() {
 }
 
 #[test]
+fn the_trigger_sandbox_is_chosen_for_inactive_images() {
+    let landlock = "--trigger-sandbox=landlock";
+    for command in [&["apply", "plan.json"][..], &["resume"], &["abort"]] {
+        parse(command).unwrap();
+        parse(&[command, &["--root", "r", landlock]].concat()).unwrap();
+        let error = parse(&[command, &[landlock]].concat()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+}
+
+#[test]
 fn boot_activate_takes_one_artifact_mode() {
     let activate = [
         "boot",

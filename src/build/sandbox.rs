@@ -244,7 +244,11 @@ fn policy(terminal: bool, build: Option<&BTreeSet<Allowance>>) -> Result<File> {
             )?;
         }
     }
-    let mut file = tempfile::tempfile()?;
+    // In memory, since a confined caller may have no writable /tmp.
+    let mut file = File::from(rustix::fs::memfd_create(
+        "cps-seccomp",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?);
     rules.export_bpf(&file)?;
     file.rewind()?;
     ensure!(
