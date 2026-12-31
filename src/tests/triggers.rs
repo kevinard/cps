@@ -568,6 +568,9 @@ const COUNT: &str = "usr/share/summary/count";
 const COUNT_RUNS: &str = "usr/share/summary/runs";
 /// While this exists in the image, the summary handler fails.
 const SUMMARY_FAIL: &str = "etc/summary-fail";
+/// While the index handler can see this, it fails: the sandbox must leave out
+/// the filesystem mounted at /cps on a running system.
+const MOUNTED_SENTINEL: &str = "cps/mounted";
 
 /// An index trigger that joins every item, and a summary trigger that
 /// counts the index. Both handlers record each run in a second output.
@@ -581,7 +584,7 @@ fn running_fixture() -> Result<Fixture> {
             + "    dir \"usr/share/items\" mode=\"0755\"\n"
             + &f.file(
                 "usr/libexec/index",
-                "#!/usr/bin/bash\nset -eu\ncd /usr/share/items\nshopt -s nullglob\n: > index\nfor item in *.item; do printf '%s\\n' \"$(<\"$item\")\" >> index; done\necho run >> runs\n",
+                &format!("#!/usr/bin/bash\nset -eu\n[[ ! -e /{MOUNTED_SENTINEL} ]] || exit 43\ncd /usr/share/items\nshopt -s nullglob\n: > index\nfor item in *.item; do printf '%s\\n' \"$(<\"$item\")\" >> index; done\necho run >> runs\n"),
                 "0755",
                 "",
             )?
@@ -1053,4 +1056,80 @@ fn trigger_run_reruns_named_triggers_and_those_that_watch_them() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A running system has other filesystems mounted at top-level directories,
+/// such as boot-btrfs's volume at /cps, which the trigger sandbox leaves out.
+#[test]
+fn triggers_run_beside_a_mount_point_in_the_image() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let namespace = ["--user", "--map-root-user", "--mount"];
+    let probe = Command::new("unshare").args(namespace).arg("true").output();
+    if !probe.is_ok_and(|output| output.status.success()) {
+        eprintln!("Skipping: mounting in the image needs unshare(1) and user namespaces");
+        return Ok(());
+    }
+    let worker = Command::new("unshare")
+        .args(namespace)
+        .arg(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::triggers::mount_point_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()?;
+    assert!(
+        worker.status.success(),
+        "{}",
+        String::from_utf8_lossy(&worker.stderr)
+    );
+    // libtest succeeds when --exact matches nothing, such as after a rename.
+    let stdout = String::from_utf8_lossy(&worker.stdout);
+    assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
+    Ok(())
+}
+
+/// The body of [`triggers_run_beside_a_mount_point_in_the_image`], which
+/// runs it in a user and mount namespace so that it can mount. Offline
+/// images refuse mounts, so it runs the trigger as a live change reaches it.
+#[test]
+#[ignore = "triggers_run_beside_a_mount_point_in_the_image runs it in a namespace"]
+fn mount_point_worker() -> Result<()> {
+    let f = running_fixture()?;
+    let (install, _, _, next) = with_states(&f.root, install(&["test/index", "test/a"]))?;
+    apply(&f.root, &install)?;
+    let mount = f.root.join("cps");
+    fs::create_dir(&mount)?;
+    rustix::mount::mount(
+        "none",
+        &mount,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        None,
+    )?;
+    // Unmount before the fixture is removed, which a mount point would block.
+    let _mounted = Unmount(&mount);
+    fs::write(f.root.join(MOUNTED_SENTINEL), "")?;
+    let image = crate::image::Image::open_for_apply(&f.root)?;
+    crate::triggers::run(
+        &image.root,
+        &image.stage()?,
+        &f.root,
+        &install.triggers[0],
+        &next,
+    )?;
+    assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
+    Ok(())
+}
+
+/// Unmounts a path when dropped.
+struct Unmount<'a>(&'a Path);
+
+impl Drop for Unmount<'_> {
+    fn drop(&mut self) {
+        let _ = rustix::mount::unmount(self.0, rustix::mount::UnmountFlags::empty());
+    }
 }

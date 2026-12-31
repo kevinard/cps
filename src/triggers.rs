@@ -1235,14 +1235,14 @@ fn remove_scratch(scratch: &Path) -> Result<()> {
 /// Open `path` beneath `directory` without following symlinks, as a
 /// descriptor that bwrap binds or mounts. bwrap never resolves the image
 /// path again, so the image cannot be swapped after its checks.
-fn sandbox_source(directory: impl AsFd, path: &str) -> Result<std::os::fd::OwnedFd> {
-    Ok(openat2(
+fn sandbox_source(directory: impl AsFd, path: &str) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    openat2(
         directory,
         path,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )?)
+    )
 }
 
 /// The path through which bwrap reaches a descriptor it inherited.
@@ -1311,7 +1311,13 @@ fn execute(
             continue;
         }
         let destination = format!("/{text}");
-        let source = sandbox_source(root.as_file(), text)?;
+        let source = match sandbox_source(root.as_file(), text) {
+            Ok(source) => source,
+            // Another filesystem mounted on the image, such as boot-btrfs's
+            // volume at /cps on a running system, is not part of it.
+            Err(Errno::XDEV) => continue,
+            Err(error) => return Err(error.into()),
+        };
         match rustix::fs::fstat(&source).map(|info| FileType::from_raw_mode(info.st_mode))? {
             FileType::Symlink => {
                 let target = readlinkat(root.as_file(), text, Vec::new())?;
@@ -1342,7 +1348,7 @@ fn execute(
                 .ok()
                 .and_then(Path::to_str)
                 .context("trigger scratch lies outside the image")?;
-            sandbox_source(root.as_file(), relative)
+            Ok(sandbox_source(root.as_file(), relative)?)
         };
         let upper = scratch(&layer.upper)?;
         let work = scratch(&layer.work)?;
