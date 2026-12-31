@@ -946,6 +946,9 @@ pub(crate) fn retire(
     root.sync_dirs(&mut syncs, None)
 }
 
+/// Remove what a retired output left at a path and below it, keeping what a
+/// package ships or another trigger generates. The output covered whole
+/// trees, so a directory that a package took over still loses the rest.
 fn remove_unclaimed(
     root: &Root,
     path: &str,
@@ -953,24 +956,28 @@ fn remove_unclaimed(
     paths: &BTreeMap<String, Managed>,
     syncs: &mut DirSyncs,
 ) -> Result<()> {
-    if paths.contains_key(path) || generated(keep, path) {
+    if generated(keep, path) {
         return Ok(());
     }
+    let managed = paths.contains_key(path);
     match kind(root, path)? {
-        None => {}
         Some(FileType::Directory) => {
             for child in children(root, path)? {
                 remove_unclaimed(root, &child, keep, paths, syncs)?;
             }
-            root.remove_empty_dir(path, syncs)?;
+            if !managed {
+                root.remove_empty_dir(path, syncs)?;
+            }
         }
-        Some(_) => root.remove_file_deferred(path, syncs)?,
+        Some(_) if !managed => root.remove_file_deferred(path, syncs)?,
+        _ => {}
     }
     Ok(())
 }
 
 /// Finish directory removals that generated outputs prevented. A generated
-/// path inside a directory that no package ships any more is orphaned.
+/// path inside a directory that no package ships any more is orphaned,
+/// unless the directory is itself an output: a trigger owns it now.
 ///
 /// A directory beneath a transition left with the old tree when the
 /// transition replaced it, so only removals outside transitions remain.
@@ -988,6 +995,7 @@ pub(crate) fn prune(root: &Root, writes: &[Write], next: &State) -> Result<()> {
                 && !transitions
                     .iter()
                     .any(|transition| write.beneath(transition))
+                && !generated(&outputs, &write.path)
         })
         .map(|write| write.path.as_str())
         .collect();

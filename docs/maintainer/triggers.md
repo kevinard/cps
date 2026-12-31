@@ -64,7 +64,7 @@ The plan displays each scheduled trigger as `Run trigger PACKAGE:NAME`.
 
 Declaring an `output` gives the trigger's package exclusive ownership of every matching path. Publication and planning reject outputs that overlap shipped files or another trigger's outputs, and CPS never follows symlinks into an output directory (declare outputs at the merged target, such as `usr/lib`, not `lib`). Because handlers cannot create directories outside their outputs, always ship the nearest parent directory in the trigger's package (for example, `dir "etc/udev"` for the hardware database).
 
-When a trigger is removed, its handler is deselected, or an upgrade changes its outputs, CPS removes the obsolete generated paths automatically. `cps verify` accepts generated files as owned paths without verifying their contents.
+When a trigger is removed, its handler is deselected, or an upgrade changes its outputs, CPS removes the obsolete generated paths automatically. An output can take over a directory that a package used to ship, and a package can take one back. `cps verify` accepts generated files as owned paths without verifying their contents.
 
 > **Warning:** Neither `output` nor `watch` can name any path under `var`. `/var` is shared across boot environments and does not belong to any image. Put trigger-rebuilt caches under `/usr` or `/etc`, or rebuild `/var` caches at runtime with a systemd service or timer.
 

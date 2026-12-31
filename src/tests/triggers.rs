@@ -897,6 +897,62 @@ fn transitions_carry_generated_outputs_away_with_the_old_tree() -> Result<()> {
     Ok(())
 }
 
+/// A directory that a package shipped becomes the output of a trigger, as
+/// `etc/ssl/certs` did when a certificate trigger took it over.
+#[test]
+fn a_trigger_takes_over_a_directory_that_a_package_shipped() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    f.package(
+        "test/runtime",
+        "1.0.0-0",
+        runtime(&f, &["/usr/bin/bash", "/usr/bin/mkdir"])?,
+    )?;
+    f.package(
+        "test/certs",
+        "1.0.0-0",
+        "    dir \"usr/share/certs\" mode=\"0755\"\n    dir \"usr/share/certs/java\" mode=\"0755\"\n"
+            .to_string()
+            + &f.file("usr/share/certs/shipped", "shipped", "0644", "")?,
+    )?;
+    f.package(
+        "test/trust",
+        "1.0.0-0",
+        dependency("require", "test/runtime", "1.0.0-0")
+            + "    dir \"usr/share\" mode=\"0755\"\n"
+            + &f.file(
+                "usr/libexec/trust",
+                "#!/usr/bin/bash\nset -eu\nmkdir -p /usr/share/certs/java\necho generated > /usr/share/certs/bundle\necho generated > /usr/share/certs/java/store\n",
+                "0755",
+                "",
+            )?
+            + &trigger(
+                "trust",
+                "        run \"usr/libexec/trust\"\n        watch \"usr/share/anchors/*\"\n        output \"usr/share/certs\"\n",
+            ),
+    )?;
+    f.create()?;
+    apply(&f.root, &install_plan(&f.root, &["test/certs@1.0.0-0"])?)?;
+
+    f.package(
+        "test/certs",
+        "2.0.0-0",
+        dependency("require", "test/trust", "1.0.0-0"),
+    )?;
+    let update = install_plan(&f.root, &["test/certs@2.0.0-0"])?;
+    assert_eq!(runs(&update), ["test/trust:trust"]);
+    abort_after_triggers(&f, &update)?;
+    assert_eq!(read(&f, "usr/share/certs/shipped")?, "shipped");
+    apply(&f.root, &update)?;
+    assert_eq!(read(&f, "usr/share/certs/bundle")?, "generated\n");
+    assert_eq!(read(&f, "usr/share/certs/java/store")?, "generated\n");
+    assert!(!f.root.join("usr/share/certs/shipped").exists());
+    assert!(verify::verify_pristine(&f.root)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_package_and_a_generator_replace_each_others_output() -> Result<()> {
     if !sandbox_available() {
