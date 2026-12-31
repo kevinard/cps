@@ -29,6 +29,7 @@ The transaction and recovery model below applies equally to
 - [Who may use an image](#who-may-use-an-image)
 - [Reconcile or remove packages](#reconcile-or-remove-packages)
 - [Repair files or restore vendor defaults](#repair-files-or-restore-vendor-defaults)
+- [Merge /etc trees yourself](#merge-etc-trees-yourself)
 - [Shared-library regressions](#shared-library-regressions)
 
 ## Change an image
@@ -435,6 +436,29 @@ payloads while leaving local edits or deletions on `preserve=#true` files
 intact. `revert` intentionally replaces an edited or removed `preserve=#true`
 file with the installed package's default and clears any pending vendor
 proposal for it.
+
+## Merge /etc trees yourself
+
+A program that builds and switches its own roots can use the merge that CPS
+runs [at shutdown](../setups/btrfs.md#merging-etc-at-shutdown):
+
+```sh
+cps etc merge --base old/usr/share/factory/etc --theirs new/usr/share/factory/etc \
+    --ours /srv/zone/etc --into /srv/zone/etc
+```
+
+Each argument is an `/etc` tree itself. CPS carries the changes from `--base` to
+`--ours` into a copy of `--theirs`, and merges account databases record by
+record. It needs no image, namespaces, or mounts, and no privileges beyond those
+that copying the files takes. No package policy applies, so any path that both
+sides changed differently is a conflict.
+
+A conflict exits with 3, lists the paths, and leaves `--into` untouched.
+Otherwise CPS builds the merged tree in `.NAME.cps-etc-merge` beside `--into`,
+renames it into place, and removes the directory it replaced. An interrupted
+merge leaves `--into` as it was or fully merged; run it again to clean up. A
+caller under Landlock needs write access to that parent directory, including
+`LANDLOCK_ACCESS_FS_REFER`.
 
 ## Shared-library regressions
 

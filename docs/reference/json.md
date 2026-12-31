@@ -26,6 +26,7 @@ nothing matches.
 | `boot list` | An array of boot environments (`auto_staged` is `true` for unblessed auto-staged trials). `invalid` holds the reason an entry file cannot be read, and is `null` otherwise |
 | `boot measurements` | `running_handover` and an array of UKI `environments`. See [Boot measurements](#boot-measurements) |
 | `boot rollback --dry-run`, `boot activate --dry-run` | `{"target": …, "diff": …}` previewing the target environment and package/path diff. `boot rollback` adds `undone`, the transactions it undoes, newest first, each with `plan_id`, `revision`, and `operation`. With `--prepared PLAN_ID`, `target` is the prepared trial's boot entry ID and `diff` compares the running system with it |
+| `etc merge` | `applied` (paths taken from the local tree), `merged` (account databases merged by record), and `conflicts`, each with `path`, `kind` (`both_changed`, `parent_removed`, `not_empty`, or `paired`), and how each side changed the path since the base: `ours` and `theirs`, one of `unchanged`, `added`, `modified`, or `removed`. With conflicts, `applied` and `merged` are empty |
 | `kernel livepatch status` | The running kernel's `release`, `build_id` when available, `supported` flag, and `patches` with their `enabled` and `transition` flags |
 | `kernel livepatch candidates` | The `status` fields plus `signature_enforced`, `candidates`, `status`, `order`, and optional `reason`. See [Livepatch candidates](#livepatch-candidates) |
 | `image diff` | Both images' metadata and their package and path changes |

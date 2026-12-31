@@ -43,7 +43,9 @@ pub(crate) use btrfs_boot::{
 pub(crate) use btrfs_boot::{preview_btrfs_rollback, rollback_btrfs_boot_environment};
 #[cfg(test)]
 pub(crate) use etc_merge::last_report as last_etc_merge;
-pub(crate) use etc_merge::{EtcMergeReport, saved_versions as saved_etc_versions};
+pub(crate) use etc_merge::{
+    EtcMergeReport, TreeMerge, merge_trees as merge_etc_trees, saved_versions as saved_etc_versions,
+};
 pub(crate) use offline::{BootImage, ExtraSubvolume, create_boot_image};
 pub(crate) use systemd_boot::{
     Activation, BootEnvironment, BootPruneReport, BootRemoval, Rollback, TrialDiscard, TrialPolicy,

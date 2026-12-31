@@ -63,6 +63,17 @@ publish 2.0.0-0
 "$cps" upgrade --root changed -y > /dev/null
 expect 3 "$cps" image diff image changed
 
+# An /etc merge lists its conflicts and writes nothing.
+mkdir base theirs ours
+echo 1 | tee base/conf theirs/conf > ours/conf
+echo 2 > theirs/conf
+expect 0 "$cps" etc merge --base base --theirs theirs --ours ours --into merged
+diff -r theirs merged
+echo 3 > ours/conf
+expect 3 "$cps" etc merge --base base --theirs theirs --ours ours --into merged
+grep -F 'etc/conf: changed both locally and by the update' out.log
+diff -r theirs merged
+
 # An image change with nothing to do commits no revision.
 revision=$("$cps" status --root changed | sed -n 's/^Image revision //p')
 expect 0 "$cps" upgrade --root changed -y

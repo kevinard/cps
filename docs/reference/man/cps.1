@@ -128,6 +128,9 @@ Supported selectors depend on the command.
 .B \&cps\-boot(1)
 \&Stage, activate, and manage boot environments
 .TP
+.B \&cps\-etc(1)
+\&Merge /etc trees outside a boot environment
+.TP
 .B \&cps\-kernel(1)
 \&Apply and inspect kernel livepatches
 .SS "\&Build packages"
@@ -188,7 +191,7 @@ Package database, transaction staging, prepared kernel files, and vendor configu
 \&Invalid usage, such as an unknown option or a missing argument.
 .TP
 .B \&3
-\&A check found something: updates are available (upgrade \-\-check), verification found problems (verify, publisher audit\-builds), pins are stale (recipe repin \-\-check), configuration or images differ (config diff, image diff), manifest dependencies are missing (manifest dependencies), or nothing matched (search, owner).
+\&A check found something: updates are available (upgrade \-\-check), verification found problems (verify, publisher audit\-builds), pins are stale (recipe repin \-\-check), configuration or images differ (config diff, image diff), an /etc merge has conflicts (etc merge), manifest dependencies are missing (manifest dependencies), or nothing matched (search, owner).
 .TP
 .B \&4
 \&A confirmation prompt was declined.

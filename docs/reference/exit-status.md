@@ -24,6 +24,7 @@ Status 3 separates a result a script acts on from a failure:
 | `cps recipe repin --check` | A recipe has a stale pin. |
 | `cps config status` | A preserved configuration file is modified, deleted, or unreadable. |
 | `cps config diff` | The local and vendor configuration differ (or current and saved local copies differ with `--saved`). |
+| `cps etc merge` | The merge has conflicts, and nothing was written. |
 | `cps image diff` | The images have different packages or paths. |
 | `cps manifest dependencies` | A detected dependency has no matching declaration. |
 | `cps search` | No package matches. |
