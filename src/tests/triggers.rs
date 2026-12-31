@@ -1054,3 +1054,64 @@ fn trigger_run_reruns_named_triggers_and_those_that_watch_them() -> Result<()> {
     }
     Ok(())
 }
+
+/// A running system has other filesystems mounted at top-level directories,
+/// such as boot-btrfs's volume at /cps, which the trigger sandbox leaves out.
+#[test]
+fn triggers_run_beside_a_mount_point_in_the_image() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let namespace = ["--user", "--map-root-user", "--mount"];
+    let probe = Command::new("unshare").args(namespace).arg("true").output();
+    if !probe.is_ok_and(|output| output.status.success()) {
+        eprintln!("Skipping: mounting in the image needs unshare(1) and user namespaces");
+        return Ok(());
+    }
+    let worker = Command::new("unshare")
+        .args(namespace)
+        .arg(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::triggers::mount_point_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()?;
+    assert!(
+        worker.status.success(),
+        "{}",
+        String::from_utf8_lossy(&worker.stderr)
+    );
+    Ok(())
+}
+
+/// The body of [`triggers_run_beside_a_mount_point_in_the_image`], which
+/// runs it in a user and mount namespace so that it can mount. Offline
+/// images refuse mounts, so it runs the trigger as a live change reaches it.
+#[test]
+#[ignore = "triggers_run_beside_a_mount_point_in_the_image runs it in a namespace"]
+fn mount_point_worker() -> Result<()> {
+    let f = running_fixture()?;
+    let (install, _, _, next) = with_states(&f.root, install(&["test/index", "test/a"]))?;
+    apply(&f.root, &install)?;
+    let mount = f.root.join("cps");
+    fs::create_dir(&mount)?;
+    rustix::mount::mount(
+        "none",
+        &mount,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        None,
+    )?;
+    let image = crate::image::Image::open_for_apply(&f.root)?;
+    crate::triggers::run(
+        &image.root,
+        &image.stage()?,
+        &f.root,
+        &install.triggers[0],
+        &next,
+    )?;
+    assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
+    Ok(())
+}
