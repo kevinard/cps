@@ -4,7 +4,7 @@ set -euo pipefail
 
 project=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cps=${CPS_BIN:-$project/target/debug/cps}
-for command in openssl systemd-sysusers systemd-tmpfiles systemctl; do
+for command in awk openssl systemd-sysusers systemd-tmpfiles systemctl; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
 done
 work=$(mktemp -d "${TMPDIR:-/tmp}/cps-systemd-actions.XXXXXX")
@@ -135,8 +135,13 @@ test ! -e drifted/etc/passwd
 
 cp -a --reflink=auto -- base staged
 
-"$cps" apply --root staged upgrade.json
+# The tools take their dates from SOURCE_DATE_EPOCH, so an image composed on
+# another day has the same accounts: this is 20000 days after 1970.
+SOURCE_DATE_EPOCH=1728000000 "$cps" apply --root staged upgrade.json
 "$cps" verify --root staged
+chmod 0400 staged/etc/shadow
+test "$(awk -F: -v user="$user" '$1 == user {print $3}' staged/etc/shadow)" = 20000
+chmod 0000 staged/etc/shadow
 grep -q "^$user:x:$account_uid:$account_gid:" staged/etc/passwd
 grep -q "^$user:x:$account_gid:" staged/etc/group
 test "$(stat -c '%a %u:%g' "staged/srv/$scope-local")" = "750 $account_uid:$account_gid"
