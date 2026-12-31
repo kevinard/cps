@@ -340,7 +340,9 @@ An image revision is a local counter: it starts at `0` when the image is
 created and advances by one per committed transaction, and a staged trial
 continues its parent's count. Two hosts can share a revision and differ in
 every package, so compare package sets or SBOMs across hosts, never
-revisions. Each image and boot environment also has its own image ID.
+revisions. Each image and boot environment also has its own image ID, except
+that images composed from one [lock](profiles.md#provisioning-the-same-composition-on-another-machine)
+share the ID it gives them.
 
 SBOM bytes depend only on these inputs:
 

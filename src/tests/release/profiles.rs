@@ -1667,6 +1667,28 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     assert_ne!(diff.before.id, diff.after.id);
     assert!(diff.packages.is_empty() && diff.paths.unwrap().is_empty());
     assert_eq!(crate::capture_image_lock(&locked_root)?, locked);
+    // Composing the lock again records the same state, byte for byte.
+    let repeated_root = work.join("repeated-root");
+    crate::create_image_from_lock(&repeated_root, &locked_config, &locked)?;
+    let repeated_plan = plan(&repeated_root, request.clone())?;
+    assert_eq!(repeated_plan.id()?, saved_lock_plan.id()?);
+    apply(&repeated_root, &repeated_plan)?;
+    let database = "usr/lib/sysimage/cps/state.sqlite";
+    assert!(
+        fs::read(locked_root.join(database))? == fs::read(repeated_root.join(database))?,
+        "two composes of one lock recorded different state"
+    );
+    // The configuration can name another identity.
+    let id = "a47593c2-e985-42d2-92b6-44c7057e1e96";
+    let named_config = work.join("named-image.kdl");
+    fs::write(
+        &named_config,
+        format!("{}image-id {id:?}\n", fs::read_to_string(&locked_config)?),
+    )?;
+    assert_eq!(
+        crate::create_image_from_lock(&work.join("named-root"), &named_config, &locked)?,
+        id
+    );
     let bundle = work.join("bundle");
     crate::export_image_bundle(&locked_root, &bundle)?;
     assert!(crate::export_image_bundle(&locked_root, &bundle).is_err());
@@ -1694,11 +1716,9 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     )?;
     apply(&bundled_root, &bundled_plan)?;
     assert_eq!(crate::capture_image_lock(&bundled_root)?, locked);
-    assert!(
-        crate::image_diff(&locked_root, &bundled_root, true)?
-            .packages
-            .is_empty()
-    );
+    let diff = crate::image_diff(&locked_root, &bundled_root, true)?;
+    assert_eq!(diff.before.id, diff.after.id);
+    assert!(diff.packages.is_empty());
     fs::rename(&repo_offline, &main.repo)?;
     assert!(plan(&locked_root, request).is_err());
 
