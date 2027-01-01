@@ -332,18 +332,41 @@ fn export_targets(
     let mut covered: HashSet<(ObjectKind, [u8; 32])> = HashSet::new();
 
     // Reuse intact packs from the previous deployment whenever 100% of a pack's
-    // entries are still live in this release (no withdrawn/stale objects leak).
+    // entries are still live in this release (no withdrawn/stale objects leak)
+    // and payload packs satisfy the current per-(package@version, facet) affinity
+    // policy (rebuilding legacy cross-package coalesced packs).
     if let Some((prev_index, index_authenticated)) = options.served.previous_index() {
         let candidate_packs: Vec<&PackRecord> = prev_index
             .packs
             .iter()
             .filter(|pack| {
-                !pack.entries.is_empty()
-                    && pack.entries.iter().all(|entry| {
-                        reachable_by_key
-                            .get(&(entry.kind, entry.sha256))
-                            .is_some_and(|r| r.accepts(entry.length))
+                if pack.entries.len() < 2 {
+                    return false;
+                }
+                let all_live = pack.entries.iter().all(|entry| {
+                    reachable_by_key
+                        .get(&(entry.kind, entry.sha256))
+                        .is_some_and(|r| r.accepts(entry.length))
+                });
+                if !all_live {
+                    return false;
+                }
+                let has_blobs = pack.entries.iter().any(|e| e.kind == ObjectKind::Blobs);
+                if has_blobs {
+                    let first_affinity = reachable_by_key
+                        .get(&(pack.entries[0].kind, pack.entries[0].sha256))
+                        .map(|r| r.affinity.as_ref());
+                    pack.entries.iter().all(|entry| {
+                        entry.kind == ObjectKind::Blobs
+                            && entry.length <= PACK_MAX_PAYLOAD
+                            && reachable_by_key
+                                .get(&(entry.kind, entry.sha256))
+                                .map(|r| r.affinity.as_ref())
+                                == first_affinity
                     })
+                } else {
+                    true
+                }
             })
             .collect();
         let verified_packs = parallel::map(&candidate_packs, |pack| {
