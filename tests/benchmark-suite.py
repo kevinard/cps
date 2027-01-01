@@ -248,9 +248,11 @@ def measure(cps, server, work, source, manifests, updates, options):
         can_apply = (not existing) or os.geteuid() == 0
         if can_apply:
             run("apply_install", "apply", "--root", "image", "plan.json")
-            db_path = work / "image/usr/lib/sysimage/cps/state.sqlite"
-            if db_path.exists():
-                footprints["state_sqlite_kib"] = round(db_path.stat().st_size / 1024, 1)
+            for candidate in ("image/.cps/state.sqlite", "image/usr/lib/sysimage/cps/state.sqlite"):
+                db_path = work / candidate
+                if db_path.exists():
+                    footprints["state_sqlite_kib"] = round(db_path.stat().st_size / 1024, 1)
+                    break
             run("verify_full", "verify", "--root", "image")
             run("verify_quick", "verify", "--quick", "--root", "image")
             run("verify_pristine", "verify", "--pristine", "--root", "image")
