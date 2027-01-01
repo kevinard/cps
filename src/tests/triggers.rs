@@ -314,7 +314,7 @@ fn outputs_beneath_symlinks_are_refused_or_skipped() -> Result<()> {
         format!("{error:#}").contains("opt/app is not a directory"),
         "{error:#}"
     );
-    assert_eq!(crate::abort_transaction(&f.root, false)?, Some(1));
+    assert_eq!(crate::apply::abort_transaction(&f.root, false)?, Some(1));
     assert!(crate::transaction_status(&f.root)?.pending.is_none());
     assert!(fs::symlink_metadata(f.root.join("opt/app"))?.is_symlink());
     Ok(())
@@ -657,7 +657,10 @@ fn abort_after_triggers(f: &Fixture, plan: &Plan) -> Result<()> {
     fs::write(&saved, serde_json::to_vec(plan)?)?;
     interrupt_worker(&f.root, &saved, &[("CPS_TEST_INTERRUPT_STEP", "triggers")])?;
     let revision = crate::transaction_status(&f.root)?.revision;
-    assert_eq!(crate::abort_transaction(&f.root, false)?, Some(revision));
+    assert_eq!(
+        crate::apply::abort_transaction(&f.root, false)?,
+        Some(revision)
+    );
     assert!(crate::transaction_status(&f.root)?.pending.is_none());
     let findings = verify::verify_pristine(&f.root)?;
     assert!(findings.is_empty(), "{findings:?}");
@@ -742,9 +745,9 @@ fn interrupted_abort_runs_each_remaining_trigger_once() -> Result<()> {
     fs::write(&saved, serde_json::to_vec(&forward)?)?;
     let finish = |resume: bool| -> Result<Option<u64>> {
         if resume {
-            crate::resume_transaction(&f.root)
+            crate::apply::resume_transaction(&f.root)
         } else {
-            crate::abort_transaction(&f.root, false)
+            crate::apply::abort_transaction(&f.root, false)
         }
     };
     let pending_after_triggers = || -> Result<(usize, usize)> {
@@ -803,7 +806,7 @@ fn interrupted_abort_runs_each_remaining_trigger_once() -> Result<()> {
         let runs = pending_after_triggers()?;
         fs::create_dir_all(f.root.join("etc"))?;
         fs::write(f.root.join(SUMMARY_FAIL), "")?;
-        let error = crate::abort_transaction(&f.root, false).unwrap_err();
+        let error = crate::apply::abort_transaction(&f.root, false).unwrap_err();
         assert!(
             format!("{error:#}").contains("trigger test/summary:summary failed"),
             "{error:#}"
@@ -893,6 +896,62 @@ fn transitions_carry_generated_outputs_away_with_the_old_tree() -> Result<()> {
     assert_eq!(read(&f, "usr/share/conf")?, "plain");
     apply(&f.root, &update)?;
     assert_eq!(read(&f, "usr/share/conf/cache")?, "generated\n");
+    assert!(verify::verify_pristine(&f.root)?.is_empty());
+    Ok(())
+}
+
+/// A directory that a package shipped becomes the output of a trigger, as
+/// `etc/ssl/certs` did when a certificate trigger took it over.
+#[test]
+fn a_trigger_takes_over_a_directory_that_a_package_shipped() -> Result<()> {
+    if !sandbox_available() {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    f.package(
+        "test/runtime",
+        "1.0.0-0",
+        runtime(&f, &["/usr/bin/bash", "/usr/bin/mkdir"])?,
+    )?;
+    f.package(
+        "test/certs",
+        "1.0.0-0",
+        "    dir \"usr/share/certs\" mode=\"0755\"\n    dir \"usr/share/certs/java\" mode=\"0755\"\n"
+            .to_string()
+            + &f.file("usr/share/certs/shipped", "shipped", "0644", "")?,
+    )?;
+    f.package(
+        "test/trust",
+        "1.0.0-0",
+        dependency("require", "test/runtime", "1.0.0-0")
+            + "    dir \"usr/share\" mode=\"0755\"\n"
+            + &f.file(
+                "usr/libexec/trust",
+                "#!/usr/bin/bash\nset -eu\nmkdir -p /usr/share/certs/java\necho generated > /usr/share/certs/bundle\necho generated > /usr/share/certs/java/store\n",
+                "0755",
+                "",
+            )?
+            + &trigger(
+                "trust",
+                "        run \"usr/libexec/trust\"\n        watch \"usr/share/anchors/*\"\n        output \"usr/share/certs\"\n",
+            ),
+    )?;
+    f.create()?;
+    apply(&f.root, &install_plan(&f.root, &["test/certs@1.0.0-0"])?)?;
+
+    f.package(
+        "test/certs",
+        "2.0.0-0",
+        dependency("require", "test/trust", "1.0.0-0"),
+    )?;
+    let update = install_plan(&f.root, &["test/certs@2.0.0-0"])?;
+    assert_eq!(runs(&update), ["test/trust:trust"]);
+    abort_after_triggers(&f, &update)?;
+    assert_eq!(read(&f, "usr/share/certs/shipped")?, "shipped");
+    apply(&f.root, &update)?;
+    assert_eq!(read(&f, "usr/share/certs/bundle")?, "generated\n");
+    assert_eq!(read(&f, "usr/share/certs/java/store")?, "generated\n");
+    assert!(!f.root.join("usr/share/certs/shipped").exists());
     assert!(verify::verify_pristine(&f.root)?.is_empty());
     Ok(())
 }
@@ -1120,6 +1179,7 @@ fn mount_point_worker() -> Result<()> {
         &f.root,
         &install.triggers[0],
         &next,
+        crate::triggers::Sandbox::default(),
     )?;
     assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
     Ok(())

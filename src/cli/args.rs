@@ -1,4 +1,4 @@
-use crate::system;
+use crate::{system, triggers::Sandbox};
 use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
@@ -20,6 +20,22 @@ pub(super) struct Target {
     /// Distribution configuration of the running system
     #[arg(long, default_value = system::CONFIG, conflicts_with = "root")]
     pub(super) config: PathBuf,
+}
+
+/// How an offline image's trigger handlers are confined.
+#[derive(Args)]
+pub(super) struct TriggerSandbox {
+    /// Confine trigger handlers with Bubblewrap, or with chroot and Landlock for a caller that
+    /// cannot create namespaces or mounts
+    #[arg(
+        id = "trigger-sandbox",
+        long = "trigger-sandbox",
+        value_name = "MECHANISM",
+        value_enum,
+        default_value_t,
+        requires = "root"
+    )]
+    pub(super) sandbox: Sandbox,
 }
 
 /// A path from a non-empty environment variable.

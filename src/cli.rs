@@ -4,6 +4,7 @@ mod boot;
 mod build;
 mod change;
 mod config;
+mod etc;
 mod output;
 mod publish;
 mod publisher;
@@ -67,6 +68,11 @@ enum Command {
         #[command(subcommand)]
         command: boot::BootCommand,
     },
+    /// Merge /etc trees outside a boot environment
+    Etc {
+        #[command(subcommand)]
+        command: etc::EtcCommand,
+    },
     /// Apply and inspect kernel livepatches
     Kernel {
         #[command(subcommand)]
@@ -99,6 +105,7 @@ fn run(command: Command) -> Result<Exit> {
         Command::Publisher { command } => publisher::run(command),
         Command::Image { command } => boot::run_image(command),
         Command::Boot { command } => boot::run_boot(command),
+        Command::Etc { command } => etc::run(command),
         Command::Kernel { command } => {
             command.run()?;
             Ok(Exit::Ok)
@@ -145,7 +152,10 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
         "Transactions and recovery",
         &["status", "history", "resume", "abort", "fetch", "apply"],
     ),
-    ("Images and boot environments", &["image", "boot", "kernel"]),
+    (
+        "Images and boot environments",
+        &["image", "boot", "etc", "kernel"],
+    ),
     (
         "Build packages",
         &[

@@ -99,7 +99,7 @@ fn live_install_recovers_offline_and_preserves_boot_identity() -> Result<()> {
             .unwrap()
             .live
     );
-    assert!(crate::resume_transaction(&fixture.root).is_err());
+    assert!(crate::apply::resume_transaction(&fixture.root).is_err());
     fs::rename(&fixture.repo, fixture.repo.with_extension("offline"))?;
     assert_eq!(resume_live(open()?)?, Some(before.revision + 1));
     assert_eq!(resume_live(open()?)?, None);
@@ -147,7 +147,7 @@ fn resume_with_repair_restores_damaged_pending_writes() -> Result<()> {
     assert!(interrupted.is_err());
     assert_eq!(fs::read_to_string(fixture.root.join(path))?, "new");
     fs::write(fixture.root.join(path), "damaged")?;
-    assert!(crate::resume_transaction(&fixture.root).is_err());
+    assert!(crate::apply::resume_transaction(&fixture.root).is_err());
     assert!(
         !crate::transaction_status(&fixture.root)?
             .pending
@@ -161,7 +161,10 @@ fn resume_with_repair_restores_damaged_pending_writes() -> Result<()> {
     fs::remove_file(crate::image::root::Root::fd_path(stage.as_file()).join(digest(b"new")))?;
     drop(image);
 
-    assert_eq!(crate::repair_pending_transaction(&fixture.root)?, Some(2));
+    assert_eq!(
+        crate::apply::repair_pending_transaction(&fixture.root)?,
+        Some(2)
+    );
     assert_eq!(fs::read_to_string(fixture.root.join(path))?, "new");
     assert!(verify(&fixture.root)?.is_empty());
     Ok(())
@@ -3634,7 +3637,7 @@ fn rejects_development_journals_and_verifies_completed_transactions() -> Result<
         db.execute("UPDATE pending SET data=?1 WHERE id=1", [&data])?;
         assert!(crate::transaction_status(&f.root).is_err());
         assert!(crate::transaction_progress(&f.root, &install, false).is_err());
-        assert!(crate::resume_transaction(&f.root).is_err());
+        assert!(crate::apply::resume_transaction(&f.root).is_err());
         assert!(apply(&f.root, &install).is_err());
         let saved: String =
             db.query_row("SELECT data FROM pending WHERE id=1", [], |row| row.get(0))?;
@@ -4069,7 +4072,7 @@ fn reviews_configuration_offline_in_a_staged_environment() -> Result<()> {
     let before = crate::transaction_history(&staged, 10)?;
     assert_eq!(before.len(), 2);
     assert_eq!(before[0].plan_id, upgrade.id()?);
-    assert_eq!(crate::resume_transaction(&staged)?, Some(2));
+    assert_eq!(crate::apply::resume_transaction(&staged)?, Some(2));
     assert_eq!(apply(&staged, &accept)?, 2);
     assert_eq!(
         fs::read_to_string(staged.join(CONFIG))?,
@@ -5201,7 +5204,7 @@ fn journal_records_only_changes_to_the_committed_state() -> Result<()> {
         )?;
         Ok(format!(
             "{:#}",
-            crate::resume_transaction(&f.root).unwrap_err()
+            crate::apply::resume_transaction(&f.root).unwrap_err()
         ))
     };
     let error = tampered(&|next| {
@@ -5222,7 +5225,7 @@ fn journal_records_only_changes_to_the_committed_state() -> Result<()> {
     db.execute("UPDATE pending SET data=?1 WHERE id=1", [&original])?;
     drop(db);
 
-    assert_eq!(crate::resume_transaction(&f.root)?, Some(2));
+    assert_eq!(crate::apply::resume_transaction(&f.root)?, Some(2));
     assert!(verify(&f.root)?.is_empty());
     let image = crate::image::Image::open_query(&f.root)?;
     let state = image.state()?;

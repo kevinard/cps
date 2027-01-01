@@ -224,9 +224,18 @@ cps image diff installed replica
 
 `cps image lock` records the exact package composition, publisher order and
 trust roots, catalog pins, architecture, facet rules, mediators, and
-local requests. `image create --lock` initializes `replica` with a fresh image
-identity, `install --lock` installs the locked set, and `image diff` verifies
-they match.
+local requests. `image create --lock` initializes `replica`, `install --lock`
+installs the locked set, and `image diff` verifies they match.
+
+A locked image takes its image ID from the lock, so composing a lock twice
+records the same state, and every image composed from it shares one ID until it
+stages its first boot environment. `cps image disk` also uses the ID as the
+filesystem UUID. To tell copies apart, such as two disks attached to one
+machine or two roots on one EFI System Partition, set a different
+`image-id "UUID"` in each `image.kdl`.
+
+For a byte-identical root, also export the same `SOURCE_DATE_EPOCH` to both
+composes: `systemd-sysusers` dates new accounts in `/etc/shadow` from it.
 
 Target `image.kdl` must match the lock's architecture, image-wide facets,
 profile name, and publisher order (per-package facet rules can be

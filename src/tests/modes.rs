@@ -107,7 +107,7 @@ fn directory_special_modes_survive_updates_offline_recovery_repair_and_staging()
     assert_eq!(mode(&shared)?, 0o3770);
     let offline = f.repo.with_extension("offline");
     fs::rename(&f.repo, &offline)?;
-    assert_eq!(crate::resume_transaction(&f.root)?, Some(2));
+    assert_eq!(crate::apply::resume_transaction(&f.root)?, Some(2));
     assert!(verify(&f.root)?.is_empty());
     assert_eq!(fs::metadata(&shared)?.ino(), inode);
     assert_eq!(mode(&tmp)?, 0o1770);

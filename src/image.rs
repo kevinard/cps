@@ -727,6 +727,8 @@ pub(crate) struct Image {
     /// The user and group that own the image state, which replace the
     /// recorded ones in its settings. `None` while root adopts the image.
     owner: Option<(u32, u32)>,
+    /// How transactions on this image confine trigger handlers.
+    pub(crate) trigger_sandbox: crate::triggers::Sandbox,
 
     _lock: crate::lock_order::Held,
 }
@@ -771,22 +773,28 @@ fn configure(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A random image identity, a version 4 UUID.
 fn new_identity() -> Result<String> {
     let mut random = [0; 16];
     SystemRandom::new()
         .fill(&mut random)
         .map_err(|_| anyhow::anyhow!("generating image identity"))?;
-    random[6] = (random[6] & 0x0f) | 0x40;
-    random[8] = (random[8] & 0x3f) | 0x80;
-    let raw = hex::encode(random);
-    Ok(format!(
+    Ok(uuid(random, 4))
+}
+
+/// Format 16 bytes as a UUID of the given version.
+fn uuid(mut bytes: [u8; 16], version: u8) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let raw = hex::encode(bytes);
+    format!(
         "{}-{}-{}-{}-{}",
         &raw[..8],
         &raw[8..12],
         &raw[12..16],
         &raw[16..20],
         &raw[20..]
-    ))
+    )
 }
 
 pub(crate) fn create_image(
@@ -1202,6 +1210,7 @@ impl Image {
             owner: (owner == StateOwner::Caller)
                 .then(|| (state_metadata.uid(), state_metadata.gid())),
 
+            trigger_sandbox: crate::triggers::Sandbox::default(),
             _lock: crate::lock_order::Held::new(crate::lock_order::Level::Image, lock),
         };
         let settings = image.settings()?;

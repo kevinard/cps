@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{Image, Installed, Publisher, Publishers, State, catalogs};
 use crate::{
@@ -284,6 +285,20 @@ impl ImageLock {
         })
     }
 
+    /// The image identity of a root composed from this lock, unless its
+    /// configuration sets one: a UUID of version 8 (RFC 9562) that holds a
+    /// digest of the lock. Two composes of one lock therefore record the
+    /// same state, and every image composed from it shares the identity
+    /// until it stages its first boot environment.
+    fn identity(&self) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(b"cps image lock identity\0");
+        hash.update(serde_json::to_vec(self)?);
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash.finalize()[..16]);
+        Ok(super::uuid(bytes, 8))
+    }
+
     /// The lock's composition policy. Locked provisioning reproduces it exactly.
     pub(crate) fn policy(&self) -> ImagePolicy {
         ImagePolicy {
@@ -469,10 +484,10 @@ fn create_locked(
     preflight: bool,
 ) -> Result<String> {
     lock.validate()?;
-    ensure!(
-        config.image_id.is_none(),
-        "locked provisioning assigns a fresh image identity"
-    );
+    let identity = match config.image_id.clone() {
+        Some(id) => id,
+        None => lock.identity()?,
+    };
     let publishers = super::configured_publishers(&config)?;
     lock.check_configuration(
         config.policy.selection(&config.arch),
@@ -539,5 +554,12 @@ fn create_locked(
         .context("checking the bundle's locked composition")?;
         crate::apply::validate_cached_payloads(&plan, &state)?;
     }
-    super::initialize(path, publishers, &config.arch, policy, bootstrap, None)
+    super::initialize(
+        path,
+        publishers,
+        &config.arch,
+        policy,
+        bootstrap,
+        Some(identity),
+    )
 }

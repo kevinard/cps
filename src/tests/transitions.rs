@@ -4,7 +4,11 @@
 use std::os::unix::fs::MetadataExt;
 
 use super::*;
-use crate::{TransactionPhase, abort_transaction, resume_transaction, transaction_progress};
+use crate::{
+    TransactionPhase,
+    apply::{abort_transaction, resume_transaction},
+    transaction_progress,
+};
 
 fn symlink_action(path: &str, target: &str) -> String {
     format!("    symlink {path:?} target={target:?}\n")

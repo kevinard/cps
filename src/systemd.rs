@@ -510,6 +510,9 @@ pub(crate) fn clean_enablement(
     Ok(())
 }
 
+/// A systemd tool that works on `root`, with a fixed environment. The tools
+/// date what they write from `SOURCE_DATE_EPOCH`, such as the last password
+/// change of a new account, so a reproducible image needs it passed on.
 fn command(program: &str, root: &Path) -> Command {
     let mut command = Command::new(program);
     let mut argument = std::ffi::OsString::from("--root=");
@@ -522,6 +525,7 @@ fn command(program: &str, root: &Path) -> Command {
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
         )
         .env("LC_ALL", "C")
+        .envs(std::env::var_os("SOURCE_DATE_EPOCH").map(|epoch| ("SOURCE_DATE_EPOCH", epoch)))
         .stdin(Stdio::null());
     command
 }

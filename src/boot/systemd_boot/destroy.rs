@@ -315,7 +315,7 @@ fn check_selection<'a>(
 }
 
 pub(super) fn check_inactive(root: &Root) -> Result<()> {
-    crate::mountinfo::offline_path(root)?;
+    crate::mountinfo::offline_path(root, &[])?;
     let device = root.as_file().metadata()?.dev();
     let number = format!("{}:{}", libc::major(device), libc::minor(device));
     let mounts = fs::read("/proc/self/mountinfo")?;

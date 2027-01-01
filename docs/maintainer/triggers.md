@@ -13,6 +13,7 @@ The package that ships the cache-building tool declares the trigger; packages th
 - [When triggers run](#when-triggers-run)
 - [Generated paths](#generated-paths)
 - [Write a handler](#write-a-handler)
+- [Run handlers without namespaces](#run-handlers-without-namespaces)
 - [Reruns, resume, and abort](#reruns-resume-and-abort)
 - [Common triggers](#common-triggers)
 - [Reload services](#reload-services)
@@ -64,7 +65,7 @@ The plan displays each scheduled trigger as `Run trigger PACKAGE:NAME`.
 
 Declaring an `output` gives the trigger's package exclusive ownership of every matching path. Publication and planning reject outputs that overlap shipped files or another trigger's outputs, and CPS never follows symlinks into an output directory (declare outputs at the merged target, such as `usr/lib`, not `lib`). Because handlers cannot create directories outside their outputs, always ship the nearest parent directory in the trigger's package (for example, `dir "etc/udev"` for the hardware database).
 
-When a trigger is removed, its handler is deselected, or an upgrade changes its outputs, CPS removes the obsolete generated paths automatically. `cps verify` accepts generated files as owned paths without verifying their contents.
+When a trigger is removed, its handler is deselected, or an upgrade changes its outputs, CPS removes the obsolete generated paths automatically. An output can take over a directory that a package used to ship, and a package can take one back. `cps verify` accepts generated files as owned paths without verifying their contents.
 
 > **Warning:** Neither `output` nor `watch` can name any path under `var`. `/var` is shared across boot environments and does not belong to any image. Put trigger-rebuilt caches under `/usr` or `/etc`, or rebuild `/var` caches at runtime with a systemd service or timer.
 
@@ -79,6 +80,27 @@ CPS runs every handler inside [Bubblewrap](https://github.com/containers/bubblew
 > **Warning:** Always write output files in full. Metadata-only edits (like `chmod`) or renames over an existing lower file fail the overlay commit.
 
 Inside the sandbox, handlers have no network, a seccomp filter blocking socket creation (so they cannot talk to host daemons even as root), private empty `/tmp`, `/run`, and `/var` mounts, hidden `/sys`, `/boot`, `/home`, and CPS state, and a minimal environment (`PATH=/usr/sbin:/usr/bin`, `LC_ALL=C`, `TZ=UTC`, `CPS_TRIGGER=PACKAGE:NAME`). Generated files cannot be special files and have modes masked to `0777` (no setid bits or file capabilities).
+
+## Run handlers without namespaces
+
+A caller that is itself confined, such as a service in a container under Landlock, cannot start Bubblewrap. For an inactive image, `cps apply`, `cps resume`, and `cps abort` then take another runner:
+
+```sh
+cps apply --root IMAGE --trigger-sandbox=landlock plan.json
+```
+
+CPS copies each directory that holds an output, swaps the copies into the image while the handler runs, and then puts the original directories back and commits declared outputs from the copies. The handler runs in a `chroot` of the image under a Landlock domain that can write only to the copies and `$TMPDIR`. The seccomp filter, the environment, and the checks on what it wrote are the same, and CPS kills any process it leaves behind. An interrupted run is undone by `cps resume` or `cps abort`, with either runner.
+
+It takes Linux 6.12, `CAP_SYS_CHROOT` in the caller's user namespace, and, if the caller has a Landlock domain, permission to read, execute, and write beneath the image.
+
+CPS cannot mount what handlers expect, so mount it at the image's `/proc` and `/dev` before the caller is confined. Only this runner accepts an image with mounts there. `systemd-hwdb` fails without `/proc`, and many scripts need `/dev/null`, the only device a handler may write to.
+
+A handler has fewer guarantees than under Bubblewrap:
+
+- `/tmp` is the image's own and read-only. `HOME` and `TMPDIR` name a private directory instead.
+- It can read the whole image, including CPS state, `/root`, and `/home`.
+- Landlock does not cover modes, owners, or timestamps. CPS fails the transaction if a handler changes them on a packaged path, but does not notice on other files.
+- The copies are free on Btrfs and XFS. Other filesystems copy the data, which is slow for large directories such as `usr/lib/modules`.
 
 ## Reruns, resume, and abort
 

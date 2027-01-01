@@ -46,6 +46,8 @@ CPS prints every systemd action in the transaction plan and invokes the host's s
 3. Create directories and files (`tmpfiles`).
 4. Apply unit enablement policies (`preset`).
 
+The tools run with a fixed environment, plus `SOURCE_DATE_EPOCH` when CPS has it, so accounts in a [reproducible image](../client/profiles.md#provisioning-the-same-composition-on-another-machine) do not carry the day it was composed.
+
 Because accounts are created before `tmpfiles`, a rule like `d /srv/example 0750 example example -` can immediately reference an account created in the same transaction. Target-local overrides and masks keep precedence.
 
 ### `tmpfiles.d` rules and `/var`

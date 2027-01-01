@@ -20,8 +20,8 @@ use rustix::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    Action, ETC, Entry, EtcConflict, EtcMergeReport, FORMAT, Manifest, Policy, RECORDS,
-    RECORDS_LIMIT, Reason, Scan,
+    Action, ETC, Entry, EtcMergeReport, FORMAT, Manifest, Policy, RECORDS, RECORDS_LIMIT, Reason,
+    Scan,
 };
 use crate::{
     image::root::Root,
@@ -29,9 +29,47 @@ use crate::{
     plan::config_update_prefix,
 };
 
+/// Where one side's `/etc` is. Merge paths start with `etc` either way.
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    /// The `etc` directory of a root.
+    Root(&'a Root),
+    /// A directory that is an `/etc` itself, such as a factory `/etc`.
+    Etc(&'a Root),
+}
+
+impl Source<'_> {
+    fn open(self) -> Result<Option<File>> {
+        match self {
+            Self::Etc(etc) => Ok(Some(etc.as_file().try_clone()?)),
+            Self::Root(root) => match open_dir(root.as_file(), ETC) {
+                Ok(etc) => Ok(Some(etc)),
+                Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) => Ok(None),
+                Err(error) => Err(error).context("opening /etc"),
+            },
+        }
+    }
+
+    /// Open the directory holding `path`, as [`parent`] does.
+    fn parent(self, path: &str) -> Result<Option<(File, &str)>> {
+        match self {
+            Self::Root(root) => parent(root.as_file(), path),
+            Self::Etc(etc) => match path.strip_prefix("etc/") {
+                Some(inner) => parent(etc.as_file(), inner),
+                None => Ok(Some((etc.as_file().try_clone()?, "."))),
+            },
+        }
+    }
+}
+
 pub(super) struct Builder<'a> {
-    pub(super) trial: &'a Root,
-    pub(super) running: &'a Root,
+    /// The update's `/etc`, which a boot trial holds.
+    pub(super) trial: Source<'a>,
+    /// The local `/etc`, which the running system holds.
+    pub(super) running: Source<'a>,
+    /// Whether the merged tree replaces the trial's, and so takes over its
+    /// hard links to files outside `/etc`.
+    pub(super) replaces_trial: bool,
     pub(super) scratch: &'a Root,
     pub(super) ours: &'a Scan,
     pub(super) theirs: &'a Manifest,
@@ -40,6 +78,15 @@ pub(super) struct Builder<'a> {
     pub(super) dir_owner: (u32, u32),
     pub(super) stash_prefix: String,
     pub(super) report: &'a mut EtcMergeReport,
+    pub(super) conflicts: Vec<Conflict>,
+}
+
+/// A path that keeps the update's version.
+pub(super) struct Conflict {
+    pub(super) path: String,
+    pub(super) reason: Reason,
+    /// The saved local version, relative to the trial, if there was one.
+    pub(super) saved: Option<String>,
 }
 
 impl Builder<'_> {
@@ -48,7 +95,7 @@ impl Builder<'_> {
     pub(super) fn clone_theirs(&mut self, theirs: &Scan) -> Result<()> {
         ensure!(
             theirs.manifest.opaque.is_empty(),
-            "the trial's /etc contains a mount point or nested subvolume at {}",
+            "the update's /etc contains a mount point or nested subvolume at {}",
             theirs.manifest.opaque.first().map_or("", String::as_str)
         );
         let mut inside = BTreeMap::<u64, u64>::new();
@@ -56,28 +103,31 @@ impl Builder<'_> {
             *inside.entry(*ino).or_default() += 1;
         }
         for path in theirs.manifest.entries.keys() {
-            let (source, leaf) = parent(self.trial.as_file(), path)?
-                .with_context(|| format!("{path} disappeared from the trial"))?;
-            let (target, _) = parent(self.scratch.as_file(), path)?
+            let (source, name) = self
+                .trial
+                .parent(path)?
+                .with_context(|| format!("{path} disappeared from the update"))?;
+            let (target, leaf) = parent(self.scratch.as_file(), path)?
                 .with_context(|| format!("missing merged directory for {path}"))?;
             let inode = theirs.inodes.get(path).copied();
             if let Some((ino, links)) = inode
+                && self.replaces_trial
                 && links > inside[&ino]
             {
                 // A hard link to a file outside /etc must stay one. The
                 // replaced /etc keeps its extra link until it is removed.
-                linkat(&source, leaf, &target, leaf, AtFlags::empty())
-                    .with_context(|| format!("linking the trial's {path}"))?;
+                linkat(&source, name, &target, leaf, AtFlags::empty())
+                    .with_context(|| format!("linking the update's {path}"))?;
                 continue;
             }
             self.copy(
                 &source,
-                leaf,
+                name,
                 &target,
                 path,
                 inode.map(|(ino, links)| (false, ino, links)),
             )
-            .with_context(|| format!("copying the trial's {path}"))?;
+            .with_context(|| format!("copying the update's {path}"))?;
         }
         Ok(())
     }
@@ -143,9 +193,9 @@ impl Builder<'_> {
                     self.report.merged.push(path.clone());
                 }
                 Action::Conflict(reason) => self.conflict(path, *reason)?,
-                Action::Keep(reason) => self.report.conflicts.push(EtcConflict {
+                Action::Keep(reason) => self.conflicts.push(Conflict {
                     path: path.clone(),
-                    reason: reason.describe().into(),
+                    reason: *reason,
                     saved: None,
                 }),
             }
@@ -188,8 +238,10 @@ impl Builder<'_> {
         }
         if let Ok(stat) = statat(&target, leaf, AtFlags::SYMLINK_NOFOLLOW) {
             if entry.is_dir() && FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                let (source, name) = parent(self.running.as_file(), path)?
-                    .with_context(|| format!("{path} disappeared from the running system"))?;
+                let (source, name) = self
+                    .running
+                    .parent(path)?
+                    .with_context(|| format!("{path} disappeared from the local /etc"))?;
                 let directory = open_dir(&target, leaf)?;
                 let info = statat(&source, name, AtFlags::SYMLINK_NOFOLLOW)?;
                 set_metadata(&directory, &info)?;
@@ -200,15 +252,17 @@ impl Builder<'_> {
                 return Ok(false);
             }
         }
-        let (source, name) = parent(self.running.as_file(), path)?
-            .with_context(|| format!("{path} disappeared from the running system"))?;
+        let (source, name) = self
+            .running
+            .parent(path)?
+            .with_context(|| format!("{path} disappeared from the local /etc"))?;
         let inode = self
             .ours
             .inodes
             .get(path)
             .map(|(ino, links)| (true, *ino, *links));
         self.copy(&source, name, &target, path, inode)
-            .with_context(|| format!("copying the running {path}"))?;
+            .with_context(|| format!("copying the local {path}"))?;
         Ok(true)
     }
 
@@ -250,16 +304,18 @@ impl Builder<'_> {
             let stash = format!("stash/{}", path);
             let (directory, leaf) = stash.rsplit_once('/').expect("stash path has a parent");
             let target = ensure_dirs(self.scratch, directory, self.dir_owner, 0o700)?;
-            let (source, name) = parent(self.running.as_file(), path)?
-                .with_context(|| format!("{path} disappeared from the running system"))?;
+            let (source, name) = self
+                .running
+                .parent(path)?
+                .with_context(|| format!("{path} disappeared from the local /etc"))?;
             remove_entry_tree(&target, leaf)?;
             copy_entry(&source, name, &target, leaf, path)
-                .with_context(|| format!("saving the running {path}"))?;
+                .with_context(|| format!("saving the local {path}"))?;
             saved = Some(format!("{}/{path}", self.stash_prefix));
         }
-        self.report.conflicts.push(EtcConflict {
+        self.conflicts.push(Conflict {
             path: path.to_owned(),
-            reason: reason.describe().into(),
+            reason,
             saved,
         });
         Ok(())
@@ -267,18 +323,21 @@ impl Builder<'_> {
 
     /// Clone the trial's version of a preserved file as its pending vendor copy.
     fn vendor_copy(&self, path: &str, node: &Node, revision: u64) -> Result<()> {
+        let Source::Root(trial) = self.trial else {
+            bail!("only a boot trial keeps vendor copies");
+        };
         let copy = format!("{}{path}", config_update_prefix(revision));
         let (directory, leaf) = copy.rsplit_once('/').expect("vendor copy has a parent");
-        if self.trial.inspect(&copy).ok().flatten().as_ref() == Some(node) {
+        if trial.inspect(&copy).ok().flatten().as_ref() == Some(node) {
             return Ok(());
         }
-        let target = ensure_dirs(self.trial, directory, self.dir_owner, 0o755)?;
+        let target = ensure_dirs(trial, directory, self.dir_owner, 0o755)?;
         remove_entry_tree(&target, leaf)?;
-        let (source, name) = parent(self.trial.as_file(), path)?
+        let (source, name) = parent(trial.as_file(), path)?
             .with_context(|| format!("{path} disappeared from the trial"))?;
         copy_entry(&source, name, &target, leaf, path)?;
         ensure!(
-            self.trial.inspect(&copy)?.as_ref() == Some(node),
+            trial.inspect(&copy)?.as_ref() == Some(node),
             "the trial's {path} differs from its manifest"
         );
         Ok(())
@@ -315,7 +374,8 @@ impl Builder<'_> {
         } else {
             self.trial
         };
-        let (source, name) = parent(side.as_file(), path)?
+        let (source, name) = side
+            .parent(path)?
             .with_context(|| format!("{path} disappeared during the merge"))?;
         if !picked.xattrs().is_empty() {
             copy_xattrs(&source, name, &target, leaf, path)?;
@@ -325,8 +385,8 @@ impl Builder<'_> {
     }
 }
 
-/// Read the `/etc` of a root. A missing `/etc` reads as empty.
-pub(super) fn scan(root: &Root, records: bool) -> Result<Scan> {
+/// Read an `/etc`. A root without one reads as empty.
+pub(super) fn scan(source: Source<'_>, records: bool) -> Result<Scan> {
     let mut scan = Scan {
         manifest: Manifest {
             format: FORMAT,
@@ -334,15 +394,8 @@ pub(super) fn scan(root: &Root, records: bool) -> Result<Scan> {
         },
         inodes: BTreeMap::new(),
     };
-    let top = match openat(
-        root.as_file(),
-        ETC,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(top) => File::from(top),
-        Err(Errno::NOENT) => return Ok(scan),
-        Err(error) => return Err(error).context("opening /etc"),
+    let Some(top) = source.open()? else {
+        return Ok(scan);
     };
     let info = fstat(&top)?;
     let btrfs = fstatfs(&top)?.f_type == libc::BTRFS_SUPER_MAGIC;
@@ -560,8 +613,15 @@ fn copy_xattrs(source: &File, name: &str, target: &File, leaf: &str, path: &str)
     Ok(())
 }
 
-/// Copy one entry with its owner, mode, attributes and timestamps.
-fn copy_entry(source: &File, name: &str, target: &File, leaf: &str, path: &str) -> Result<()> {
+/// Copy one entry with its owner, mode, attributes and timestamps. `path`
+/// names it in warnings.
+pub(crate) fn copy_entry(
+    source: &File,
+    name: &str,
+    target: &File,
+    leaf: &str,
+    path: &str,
+) -> Result<()> {
     let info = statat(source, name, AtFlags::SYMLINK_NOFOLLOW)?;
     match FileType::from_raw_mode(info.st_mode) {
         FileType::Directory => {

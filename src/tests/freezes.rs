@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn package_freezes_constrain_updates_and_survive_offline_recovery() -> Result<()> {
-    use crate::{image::Image, list_freezes, resume_transaction};
+    use crate::{apply::resume_transaction, image::Image, list_freezes};
 
     let f = Fixture::new()?;
     let runtime = "library/runtime";

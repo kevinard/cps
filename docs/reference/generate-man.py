@@ -46,6 +46,7 @@ EXIT_STATUS = [
     ("3", "A check found something: updates are available (upgrade --check), "
      "verification found problems (verify, publisher audit-builds), pins are stale "
      "(recipe repin --check), configuration or images differ (config diff, image diff), "
+     "an /etc merge has conflicts (etc merge), "
      "manifest dependencies are missing (manifest dependencies), or nothing matched "
      "(search, owner)."),
     ("4", "A confirmation prompt was declined."),

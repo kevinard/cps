@@ -36,16 +36,16 @@ mod triggers;
 mod verify;
 
 pub(crate) use apply::{
-    TransactionPhase, TransactionProgress, abort_transaction, apply, fetch_plan,
-    fetch_plan_with_archives, repair_pending_transaction, resume_transaction, transaction_progress,
-    transaction_status, validate_plan,
+    TransactionPhase, TransactionProgress, abort_inactive, apply, apply_inactive, fetch_plan,
+    fetch_plan_with_archives, resume_inactive, transaction_progress, transaction_status,
+    validate_plan,
 };
 pub(crate) use boot::{
-    Activation, BootEnvironment, BootImage, EtcMergeReport, Rollback, capture_boot_environment,
-    create_boot_image, destroy_btrfs_boot_environment, list_boot_environments,
-    mount_boot_environment, preview_btrfs_rollback, rename_boot_environment,
-    rollback_btrfs_boot_environment, saved_etc_versions, stage_btrfs_boot_environment,
-    unmount_boot_environment,
+    Activation, BootEnvironment, BootImage, EtcMergeReport, Rollback, TreeMerge,
+    capture_boot_environment, create_boot_image, destroy_btrfs_boot_environment,
+    list_boot_environments, merge_etc_trees, mount_boot_environment, preview_btrfs_rollback,
+    rename_boot_environment, rollback_btrfs_boot_environment, saved_etc_versions,
+    stage_btrfs_boot_environment, unmount_boot_environment,
 };
 pub(crate) use build::{
     BuildSettings, BuildToolchain, BuildWorker, GitSnapshotRef, SourceLayout, develop,
