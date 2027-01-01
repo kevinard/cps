@@ -176,12 +176,13 @@ pub(crate) fn export_debuginfod(
                 };
                 let endpoint = format!("{build_id}/{kind}");
                 let destination = output.join("buildid").join(&endpoint);
-                let existing = queued.get(&endpoint).or_else(|| {
-                    index
-                        .endpoints
-                        .get(&endpoint)
-                        .filter(|_| destination.try_exists().unwrap_or(false))
-                });
+                let existing = match queued.get(&endpoint) {
+                    Some(kept) => Some(kept),
+                    None => match index.endpoints.get(&endpoint) {
+                        Some(kept) if destination.try_exists()? => Some(kept),
+                        _ => None,
+                    },
+                };
                 if let Some(kept) = existing {
                     if kept != sha256 {
                         export.conflicts.push(Conflict {

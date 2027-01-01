@@ -1549,34 +1549,59 @@ impl LoadedMirror {
             resolved.push((item.kind, item.hash, hash_bytes, signed_len, location));
         }
 
-        // Check locally cached objects in parallel via PayloadStore (checking
-        // loose files and verified intact payload packs in `packs/`).
+        // Check locally cached objects in parallel. Open PayloadStore only when
+        // the batch actually includes payload blobs so metadata-only syncs never
+        // decode the local pack index or scan `packs/`.
         let check_items: Vec<(ObjectKind, String, u64)> = resolved
             .iter()
             .map(|(kind, hash, _, len, _)| (*kind, hash.clone(), *len))
             .collect();
         let repo_owned = repo.to_owned();
         let cached_flags = blocking(move || {
-            let store = super::pack_cache::PayloadStore::open(&repo_owned)?;
-            let blob_items: Vec<(&str, u64)> = check_items
+            let has_blobs = check_items
                 .iter()
-                .filter(|(kind, _, _)| *kind == ObjectKind::Blobs)
-                .map(|(_, hash, len)| (hash.as_str(), *len))
-                .collect();
-            let blob_results = store.check_blobs(&blob_items)?;
-            let mut blob_iter = blob_results.into_iter();
+                .any(|(kind, _, _)| *kind == ObjectKind::Blobs);
             let mut out = vec![false; check_items.len()];
             let mut non_blobs = Vec::new();
-            for (idx, (kind, hash, len)) in check_items.iter().enumerate() {
-                if *kind == ObjectKind::Blobs {
-                    out[idx] = blob_iter.next().unwrap_or(false);
-                } else {
+            let store = if has_blobs {
+                let store = super::pack_cache::PayloadStore::open(&repo_owned)?;
+                let blob_items: Vec<(&str, u64)> = check_items
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == ObjectKind::Blobs)
+                    .map(|(_, hash, len)| (hash.as_str(), *len))
+                    .collect();
+                let blob_results = store.check_blobs(&blob_items)?;
+                let mut blob_iter = blob_results.into_iter();
+                for (idx, (kind, hash, len)) in check_items.iter().enumerate() {
+                    if *kind == ObjectKind::Blobs {
+                        out[idx] = blob_iter.next().unwrap_or(false);
+                    } else {
+                        non_blobs.push((
+                            idx,
+                            format!("{}/{hash}", kind.dir()),
+                            hash.as_str(),
+                            *len,
+                        ));
+                    }
+                }
+                Some(store)
+            } else {
+                for (idx, (kind, hash, len)) in check_items.iter().enumerate() {
                     non_blobs.push((idx, format!("{}/{hash}", kind.dir()), hash.as_str(), *len));
                 }
-            }
+                None
+            };
             if !non_blobs.is_empty() {
+                let owned_dir;
+                let repo_dir = match &store {
+                    Some(store) => store.repo_dir(),
+                    None => {
+                        owned_dir = crate::io_util::RepoDir::open(&repo_owned)?;
+                        &owned_dir
+                    }
+                };
                 let meta_flags = parallel::map(&non_blobs, |&(idx, ref name, hash, len)| {
-                    Ok((idx, cached_object_in(store.repo_dir(), name, hash, len)?))
+                    Ok((idx, cached_object_in(repo_dir, name, hash, len)?))
                 })?;
                 for (idx, present) in meta_flags {
                     out[idx] = present;
@@ -1752,6 +1777,12 @@ impl LoadedMirror {
                 .await?;
         }
         if !blobs.is_empty() {
+            // Validate every selected payload against the mirror's signed TUF
+            // targets BEFORE filtering locally cached blobs so a legacy mirror
+            // cannot omit or mis-size a cached payload during full sync.
+            for (hash, len) in &blobs {
+                checked_payload_target(&self.verified, hash, *len)?;
+            }
             let repo_owned = repo.to_owned();
             let missing_blobs = blocking(move || {
                 let store = super::pack_cache::PayloadStore::open(&repo_owned)?;
@@ -1771,7 +1802,7 @@ impl LoadedMirror {
                 self.mark_dirty(repo)?;
                 stream::iter(missing_blobs)
                     .map(|(hash, len)| async move {
-                        fetch_verified_payload(&self.verified, repo, &hash, len, true).await
+                        fetch_verified_payload(&self.verified, repo, &hash, len).await
                     })
                     .buffer_unordered(DOWNLOADS)
                     .try_for_each(|()| async { Ok(()) })
@@ -2536,19 +2567,10 @@ async fn fetch_verified_payload(
     repo: &Path,
     hash: &str,
     length: u64,
-    prechecked: bool,
 ) -> Result<()> {
     let target = checked_payload_target(verified, hash, length)?;
     let parent = repo.join("blobs");
     let destination = parent.join(hash);
-    if !prechecked {
-        let (cache, digest) = (repo.to_owned(), hash.to_owned());
-        if blocking(move || cached_object(&cache, &format!("blobs/{digest}"), &digest, length))
-            .await?
-        {
-            return Ok(());
-        }
-    }
     let mut result = NamedTempFile::new_in(&parent)?;
     if target.compressed {
         let mut compressed = spooled_tempfile_in(COMPRESSED_IN_MEMORY, &parent);

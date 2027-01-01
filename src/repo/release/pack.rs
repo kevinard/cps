@@ -1263,8 +1263,8 @@ pub(crate) fn inspect_pack_file(
 /// streaming pass, verify every entry's header and SHA-256, and invoke
 /// `on_blob(sha256, bytes)` for each entry whose hash is in `wanted`.
 ///
-/// Distinguishes local filesystem/callback errors ([`PackStreamError::Local`])
-/// from pack corruption ([`PackStreamError::Corrupt`]).
+/// Distinguishes caller callback errors ([`PackStreamError::Callback`]) from
+/// source pack read/corruption errors ([`PackStreamError::Pack`]).
 pub(crate) fn stream_pack_blobs(
     compressed: impl Read,
     pack: &PackRecord,

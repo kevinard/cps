@@ -21,7 +21,7 @@ use rustix::fs::{AtFlags, Mode, mkdirat, unlinkat};
 use tempfile::NamedTempFile;
 
 use super::pack::{
-    self, INDEX_LIMIT, ObjectKind, PACK_MAX_COMPRESSED, PACK_MAX_ENTRIES, PACK_MAX_PAYLOAD,
+    self, ObjectKind, PACK_MAX_COMPRESSED, PACK_MAX_ENTRIES, PACK_MAX_PAYLOAD,
     PACK_MAX_UNCOMPRESSED, PackEntry, PackRecord, PackStreamError, parse_hash_bytes,
 };
 use crate::{
@@ -35,7 +35,10 @@ use crate::{
 pub(crate) const PACKS_DIR: &str = "packs";
 const PACK_CACHE_INDEX: &str = "index";
 const PACK_CACHE_MAGIC: &[u8; 8] = b"CPSPC001";
-const PACK_CACHE_DECOMPRESSED_LIMIT: u64 = 256 * 1024 * 1024;
+// Cumulative multi-release local index caps, independent of a single mirror
+// release's network `INDEX_LIMIT`.
+const PACK_CACHE_COMPRESSED_LIMIT: u64 = 256 * 1024 * 1024;
+const PACK_CACHE_DECOMPRESSED_LIMIT: u64 = 1024 * 1024 * 1024;
 const PACK_CACHE_ZSTD_LEVEL: i32 = 1;
 
 /// Metadata for one verified payload pack stored under `repo/packs/<sha256>.cpsp`.
@@ -176,16 +179,16 @@ impl PackCacheIndex {
         }
         let compressed = compress_bytes(&buf, PACK_CACHE_ZSTD_LEVEL)?;
         ensure!(
-            compressed.len() as u64 <= INDEX_LIMIT,
-            "local pack cache index exceeds {INDEX_LIMIT} bytes"
+            compressed.len() as u64 <= PACK_CACHE_COMPRESSED_LIMIT,
+            "local pack cache index exceeds {PACK_CACHE_COMPRESSED_LIMIT} bytes"
         );
         Ok(compressed)
     }
 
     pub(crate) fn decode(compressed: &[u8]) -> Result<Self> {
         ensure!(
-            compressed.len() as u64 <= INDEX_LIMIT,
-            "local pack cache index exceeds {INDEX_LIMIT} bytes"
+            compressed.len() as u64 <= PACK_CACHE_COMPRESSED_LIMIT,
+            "local pack cache index exceeds {PACK_CACHE_COMPRESSED_LIMIT} bytes"
         );
         let raw = decompress_bytes(compressed, PACK_CACHE_DECOMPRESSED_LIMIT)
             .context("decompressing local pack cache index")?;
@@ -275,14 +278,14 @@ impl PackCacheIndex {
                 damaged: false,
             });
         };
-        if file.metadata()?.len() > INDEX_LIMIT {
+        if file.metadata()?.len() > PACK_CACHE_COMPRESSED_LIMIT {
             return Ok(LoadedIndex {
                 index: Self::default(),
                 missing: false,
                 damaged: true,
             });
         }
-        let bytes = read_limited(file, INDEX_LIMIT)?;
+        let bytes = read_limited(file, PACK_CACHE_COMPRESSED_LIMIT)?;
         match Self::decode(&bytes) {
             Ok(index) => Ok(LoadedIndex {
                 index,
@@ -360,28 +363,36 @@ fn reconcile_packs_on_disk(
     skip_shas: &HashSet<[u8; 32]>,
     abort_on_local_io: bool,
 ) -> Result<ReconciledPacks> {
-    let Ok(root) = Root::open(repo) else {
-        return Ok(ReconciledPacks {
-            index: PackCacheIndex::default(),
-            indexed_on_disk: HashSet::new(),
-            orphans: Vec::new(),
-            stale_pack_shas: HashSet::new(),
-            recovered_any: false,
-            verified_shas: HashSet::new(),
-        });
+    let root = match Root::open(repo) {
+        Ok(root) => root,
+        Err(err) if !abort_on_local_io || is_not_found(&err) => {
+            return Ok(ReconciledPacks {
+                index: PackCacheIndex::default(),
+                indexed_on_disk: HashSet::new(),
+                orphans: Vec::new(),
+                stale_pack_shas: HashSet::new(),
+                recovered_any: false,
+                verified_shas: HashSet::new(),
+            });
+        }
+        Err(err) => return Err(err),
     };
-    let Ok(packs_root) = root.subdir(PACKS_DIR) else {
-        let stale_pack_shas = existing
-            .map(|idx| idx.packs.keys().copied().collect())
-            .unwrap_or_default();
-        return Ok(ReconciledPacks {
-            index: PackCacheIndex::default(),
-            indexed_on_disk: HashSet::new(),
-            orphans: Vec::new(),
-            stale_pack_shas,
-            recovered_any: false,
-            verified_shas: HashSet::new(),
-        });
+    let packs_root = match root.subdir(PACKS_DIR) {
+        Ok(packs_root) => packs_root,
+        Err(err) if !abort_on_local_io || is_not_found(&err) => {
+            let stale_pack_shas = existing
+                .map(|idx| idx.packs.keys().copied().collect())
+                .unwrap_or_default();
+            return Ok(ReconciledPacks {
+                index: PackCacheIndex::default(),
+                indexed_on_disk: HashSet::new(),
+                orphans: Vec::new(),
+                stale_pack_shas,
+                recovered_any: false,
+                verified_shas: HashSet::new(),
+            });
+        }
+        Err(err) => return Err(err.context("opening packs directory")),
     };
 
     let mut disk_packs: Vec<([u8; 32], String, u64)> = Vec::new();
@@ -787,20 +798,14 @@ impl PayloadStore {
                     .get(pack_sha)
                     .context("missing pack record in local pack cache index")?;
                 let record = cached_pack.to_record();
-                let file = match self
-                    .repo_dir
-                    .optional_file(&format!("{PACKS_DIR}/{}", cached_pack.file_name()))?
-                {
-                    Some(file) => file,
-                    None => {
+                let file = match self.open_pack_file(cached_pack) {
+                    Ok(file) => file,
+                    Err(err) => {
                         return Ok(PackJobOutcome::Corrupt {
                             pack_sha: *pack_sha,
                             staged: Vec::new(),
                             staged_hashes: HashSet::new(),
-                            err: anyhow::anyhow!(
-                                "cached payload pack {} vanished",
-                                cached_pack.file_name()
-                            ),
+                            err,
                         });
                     }
                 };
@@ -941,20 +946,14 @@ impl PayloadStore {
                     .get(pack_sha)
                     .context("missing pack record in local pack cache index")?;
                 let record = cached_pack.to_record();
-                let file = match self
-                    .repo_dir
-                    .optional_file(&format!("{PACKS_DIR}/{}", cached_pack.file_name()))?
-                {
-                    Some(file) => file,
-                    None => {
+                let file = match self.open_pack_file(cached_pack) {
+                    Ok(file) => file,
+                    Err(err) => {
                         return Ok(VisitOutcome::Corrupt {
                             pack_sha: *pack_sha,
                             done: Vec::new(),
                             done_hashes: HashSet::new(),
-                            err: anyhow::anyhow!(
-                                "cached payload pack {} vanished",
-                                cached_pack.file_name()
-                            ),
+                            err,
                         });
                     }
                 };
@@ -1032,15 +1031,13 @@ impl PayloadStore {
                 let Some(cached_pack) = self.index.packs.get(&pack_sha) else {
                     continue;
                 };
-                let Some(file) = self
-                    .repo_dir
-                    .optional_file(&format!("{PACKS_DIR}/{}", cached_pack.file_name()))?
-                else {
-                    continue;
+                let file = match self.open_pack_file(cached_pack) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
                 };
-                if file.metadata()?.len() != cached_pack.length {
-                    continue;
-                }
                 let record = cached_pack.to_record();
                 let mut wanted = HashSet::with_capacity(1);
                 wanted.insert(hash_bytes);
@@ -1098,15 +1095,13 @@ impl PayloadStore {
                 let Some(cached_pack) = self.index.packs.get(&pack_sha) else {
                     continue;
                 };
-                let Some(file) = self
-                    .repo_dir
-                    .optional_file(&format!("{PACKS_DIR}/{}", cached_pack.file_name()))?
-                else {
-                    continue;
+                let file = match self.open_pack_file(cached_pack) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
                 };
-                if file.metadata()?.len() != cached_pack.length {
-                    continue;
-                }
                 let record = cached_pack.to_record();
                 let mut wanted = HashSet::with_capacity(1);
                 wanted.insert(hash_bytes);
@@ -1163,6 +1158,23 @@ impl PayloadStore {
         Ok(digest_reader(file.take(length.saturating_add(1)))? == hash)
     }
 
+    fn open_pack_file(&self, pack: &CachedPack) -> Result<File> {
+        let name = pack.file_name();
+        let file = self
+            .repo_dir
+            .file(&format!("{PACKS_DIR}/{name}"))
+            .with_context(|| format!("opening cached payload pack {name}"))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("inspecting cached payload pack {name}"))?
+            .len();
+        ensure!(
+            len == pack.length,
+            "cached payload pack {name} length mismatch"
+        );
+        Ok(file)
+    }
+
     fn find_present_pack(
         &self,
         blob_sha: &[u8; 32],
@@ -1185,16 +1197,11 @@ impl PayloadStore {
             let present = match present_cache.get(&pack_sha) {
                 Some(&ok) => ok,
                 None => {
-                    let ok = match self.index.packs.get(&pack_sha) {
-                        Some(pack) => match self
-                            .repo_dir
-                            .optional_file(&format!("{PACKS_DIR}/{}", pack.file_name()))?
-                        {
-                            Some(file) => file.metadata()?.len() == pack.length,
-                            None => false,
-                        },
-                        None => false,
-                    };
+                    let ok = self
+                        .index
+                        .packs
+                        .get(&pack_sha)
+                        .is_some_and(|pack| self.open_pack_file(pack).is_ok());
                     present_cache.insert(pack_sha, ok);
                     ok
                 }
@@ -1213,18 +1220,10 @@ impl PayloadStore {
             return Ok(ok);
         }
         let ok = match self.index.packs.get(pack_sha) {
-            Some(pack) => {
-                match self
-                    .repo_dir
-                    .optional_file(&format!("{PACKS_DIR}/{}", pack.file_name()))?
-                {
-                    Some(file) => {
-                        file.metadata()?.len() == pack.length
-                            && pack::verify_pack_file(file, &pack.to_record()).is_ok()
-                    }
-                    None => false,
-                }
-            }
+            Some(pack) => match self.open_pack_file(pack) {
+                Ok(file) => pack::verify_pack_file(file, &pack.to_record()).is_ok(),
+                Err(_) => false,
+            },
             None => false,
         };
         if let Ok(mut cache) = self.verified_packs.lock() {
@@ -1283,8 +1282,10 @@ pub(crate) fn prune_pack_files(
     if dead_pack_shas.is_empty() && dead_file_names.is_empty() && !index_needs_save {
         return Ok(());
     }
-    let Ok(packs_root) = Root::open(repo)?.subdir(PACKS_DIR) else {
-        return Ok(());
+    let packs_root = match Root::open(repo)?.subdir(PACKS_DIR) {
+        Ok(packs_root) => packs_root,
+        Err(err) if is_not_found(&err) => return Ok(()),
+        Err(err) => return Err(err.context("opening packs directory for pruning")),
     };
     index.retain_packs(|sha, _| !dead_pack_shas.contains(sha));
     index.save_to(repo, true)?;
@@ -1619,13 +1620,34 @@ mod tests {
         assert!(store.contains_blob(&hash_d, data_d.len() as u64)?);
 
         // An unreadable pack (EACCES) must abort pruning rather than classifying
-        // it as a corrupt orphan to delete (skip when running as root).
+        // it as a corrupt orphan to delete, while reads/staging still fall back
+        // to a healthy loose copy (skip when running as root).
         if rustix::process::geteuid().as_raw() != 0 {
             use std::os::unix::fs::PermissionsExt;
+            fs::write(cache.join("blobs").join(&hash_a), &data_a)?;
             fs::set_permissions(&p1_dest, fs::Permissions::from_mode(0o000))?;
-            let res = scan_cached_packs(&cache);
+            let prune_res = scan_cached_packs(&cache);
+            let fallback_store = PayloadStore::open(&cache)?;
+            let check_ok = fallback_store.check_blobs(&[(hash_a.as_str(), data_a.len() as u64)]);
+            let stage_dir = dir.path().join("eacces-stage");
+            fs::create_dir(&stage_dir)?;
+            let node_a = file_node(&hash_a, &data_a);
+            let stage_ok = fallback_store.stage_blobs(
+                &[(hash_a.as_str(), &node_a)],
+                &stage_dir,
+                |temp, hash| {
+                    temp.persist_noclobber(stage_dir.join(hash))?;
+                    Ok(hash.to_owned())
+                },
+            );
             fs::set_permissions(&p1_dest, fs::Permissions::from_mode(0o600))?;
-            assert!(res.is_err(), "prune scan must abort on unreadable pack");
+            assert!(
+                prune_res.is_err(),
+                "prune scan must abort on unreadable pack"
+            );
+            assert_eq!(check_ok?, vec![true]);
+            assert_eq!(stage_ok?.len(), 1);
+            assert_eq!(fs::read(stage_dir.join(&hash_a))?, data_a);
         }
         Ok(())
     }
