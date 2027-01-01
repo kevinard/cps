@@ -346,15 +346,18 @@ pub(crate) fn manifest_paths_since(
     state: &State,
     committed: Option<&BTreeMap<String, Installed>>,
 ) -> Result<BTreeMap<String, Managed>> {
-    for (name, package) in &state.installed {
-        if committed
-            .and_then(|committed| committed.get(name))
-            .is_some_and(|old| old.published == package.published)
-        {
-            continue;
-        }
-        package.verify(name, &state.publishers)?;
-    }
+    let to_verify: Vec<(&String, &Installed)> = state
+        .installed
+        .iter()
+        .filter(|(name, package)| {
+            !committed
+                .and_then(|committed| committed.get(*name))
+                .is_some_and(|old| old.published == package.published)
+        })
+        .collect();
+    crate::parallel::map_on(8, &to_verify, |(name, package)| {
+        package.verify(name, &state.publishers)
+    })?;
     let paths = effective_paths(&state.settings, &state.installed)?;
     state.settings.check_state_paths(&paths)?;
     Ok(paths)
@@ -397,31 +400,35 @@ fn check_state(
     // Quick verification guards changes that seal every file again, so a lost
     // seal must not stop it.
     let sealed_usr = matches!(contents, Contents::Hash) && root.exists(usr_index::INDEX)?;
-    for (path, managed) in &expected {
-        if !include(path) {
-            continue;
-        }
+    let to_check: Vec<(&String, &Managed)> =
+        expected.iter().filter(|(path, _)| include(path)).collect();
+    // Validate paths up front so errors propagate identically to sequential checks.
+    for (path, _) in &to_check {
         validate_path(path)?;
+    }
+    let outcomes = crate::parallel::map(&to_check, |&(path, managed)| {
         let finding = |code, message| Finding::at(code, message, path, &managed.owners);
         if let Node::Hardlink { target } = &managed.node {
-            findings.push(match root.hardlink_matches(path, target) {
-                Ok(true) => continue,
-                Ok(false) => finding(
+            let f = match root.hardlink_matches(path, target) {
+                Ok(true) => None,
+                Ok(false) => Some(finding(
                     Code::Hardlink,
                     format!("{path}: expected a hard link to {target}"),
-                ),
-                Err(error) => finding(Code::Unreadable, format!("{path}: {error:#}")),
-            });
-            continue;
+                )),
+                Err(error) => Some(finding(Code::Unreadable, format!("{path}: {error:#}"))),
+            };
+            return Ok((f, None, false));
         }
+        let mut observed_fresh = None;
+        let mut is_stale = false;
         let observed = match contents {
             Contents::Fingerprints(records) => {
                 let record = records.get(path).map(|record| &record.observation);
                 root.inspect_with(path, record).map(|inspected| {
                     if let Some(observation) = inspected.observed {
-                        fresh.insert(path.clone(), observation);
+                        observed_fresh = Some(observation);
                     } else if record.is_some() && !inspected.trusted {
-                        stale.insert(path.clone());
+                        is_stale = true;
                     }
                     inspected.node
                 })
@@ -431,8 +438,11 @@ fn check_state(
         let observed = match observed {
             Ok(node) => node,
             Err(error) => {
-                findings.push(finding(Code::Unreadable, format!("{path}: {error:#}")));
-                continue;
+                return Ok((
+                    Some(finding(Code::Unreadable, format!("{path}: {error:#}"))),
+                    observed_fresh,
+                    is_stale,
+                ));
             }
         };
         if sealed_usr
@@ -441,33 +451,34 @@ fn check_state(
             // Empty files are not sealed.
             && matches!(managed.node, Node::File { size: 1.., .. })
         {
-            match root.file(path).and_then(|file| verity::measure(&file)) {
-                Ok(Some(_)) => {}
-                Ok(None) => findings.push(finding(
+            let lost = match root.file(path).and_then(|file| verity::measure(&file)) {
+                Ok(Some(_)) => None,
+                Ok(None) => Some(finding(
                     Code::Unsealed,
                     format!(
                         "{path}: lost its fs-verity seal, so the kernel refuses to read it; the \
                          next staged change seals it again"
                     ),
                 )),
-                Err(error) => {
-                    findings.push(finding(Code::Unreadable, format!("{path}: {error:#}")));
-                }
-            }
-            continue;
+                Err(error) => Some(finding(Code::Unreadable, format!("{path}: {error:#}"))),
+            };
+            return Ok((lost, observed_fresh, is_stale));
         }
         if observed.as_ref() == Some(&managed.node)
             || (!pristine && managed.implicit && observed.as_ref().is_some_and(Node::is_dir))
         {
-            continue;
+            return Ok((None, observed_fresh, is_stale));
         }
         let (code, reason) = match (&managed.node, &observed) {
             (_, None) if !pristine && managed.preserve => {
-                findings.push(finding(
-                    Code::ConfigRemoved,
-                    format!("locally removed config {path}"),
+                return Ok((
+                    Some(finding(
+                        Code::ConfigRemoved,
+                        format!("locally removed config {path}"),
+                    )),
+                    observed_fresh,
+                    is_stale,
                 ));
-                continue;
             }
             (
                 Node::File {
@@ -489,11 +500,14 @@ fn check_state(
                 && (mode, owner, group, capabilities)
                     == (actual_mode, actual_owner, actual_group, actual_capabilities) =>
             {
-                findings.push(finding(
-                    Code::ConfigModified,
-                    format!("locally modified config {path}"),
+                return Ok((
+                    Some(finding(
+                        Code::ConfigModified,
+                        format!("locally modified config {path}"),
+                    )),
+                    observed_fresh,
+                    is_stale,
                 ));
-                continue;
             }
             (_, None) => (Code::Missing, "missing".to_owned()),
             (file @ Node::File { .. }, Some(observed @ Node::File { .. }))
@@ -522,7 +536,22 @@ fn check_state(
                 "content, type, or metadata differs".to_owned(),
             ),
         };
-        findings.push(finding(code, format!("{path}: {reason}")));
+        Ok((
+            Some(finding(code, format!("{path}: {reason}"))),
+            observed_fresh,
+            is_stale,
+        ))
+    })?;
+    for ((path, _), (finding, observed_fresh, is_stale)) in to_check.into_iter().zip(outcomes) {
+        if let Some(f) = finding {
+            findings.push(f);
+        }
+        if let Some(obs) = observed_fresh {
+            fresh.insert(path.clone(), obs);
+        }
+        if is_stale {
+            stale.insert(path.clone());
+        }
     }
     if pristine {
         let aliases = hardlink_groups(&expected);

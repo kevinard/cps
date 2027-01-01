@@ -92,20 +92,35 @@ pub(crate) fn unconditional(manifest: &Manifest, action: &Action) -> bool {
 /// The manifest that publication signs: the authored manifest with payload
 /// digests and the declarations generated from those payloads.
 pub(crate) fn published_manifest(
-    mut manifest: Manifest,
+    manifest: Manifest,
     artifacts: &BTreeMap<String, FileDigest>,
     open: impl Fn(&str, &FileDigest) -> Result<File>,
 ) -> Result<Manifest> {
-    payload_declarations(&manifest, artifacts, open)?.attach(&mut manifest);
+    published_manifest_with_filter(manifest, artifacts, |_| true, open)
+}
+
+/// Like [`published_manifest`], skipping files that `maybe_elf` already proved
+/// do not start with the ELF magic header.
+pub(crate) fn published_manifest_with_filter(
+    mut manifest: Manifest,
+    artifacts: &BTreeMap<String, FileDigest>,
+    maybe_elf: impl Fn(&str) -> bool,
+    open: impl Fn(&str, &FileDigest) -> Result<File>,
+) -> Result<Manifest> {
+    payload_declarations(&manifest, artifacts, maybe_elf, open)?.attach(&mut manifest);
     manifest.with_payloads(artifacts)
 }
 
 fn payload_declarations(
     manifest: &Manifest,
     artifacts: &BTreeMap<String, FileDigest>,
+    maybe_elf: impl Fn(&str) -> bool,
     open: impl Fn(&str, &FileDigest) -> Result<File>,
 ) -> Result<Declarations> {
     Payloads::scan(manifest, |path| {
+        if !maybe_elf(path) {
+            return Ok(None);
+        }
         let digest = artifacts
             .get(path)
             .with_context(|| format!("missing package payload {path}"))?;

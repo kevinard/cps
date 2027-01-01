@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
-    io::{self, Read, Seek},
+    io::{Read, Seek},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -42,10 +42,8 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(crate) fn digest_reader(mut reader: impl Read) -> Result<String> {
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut reader, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
+pub(crate) fn digest_reader(reader: impl Read) -> Result<String> {
+    Ok(crate::io_util::hash_reader(reader)?.1)
 }
 
 pub(crate) fn validate_digest(hash: &str) -> Result<()> {
@@ -573,13 +571,18 @@ pub(crate) fn copy_payload(source: &File, node: &Node, destination: &mut File) -
         source.metadata()?.len() == *size,
         "payload length mismatch for {sha256}"
     );
-    let copied = io::copy(&mut source.take(size.saturating_add(1)), destination)?;
+    if *size >= 256 * 1024 && rustix::fs::ioctl_ficlone(&*destination, source).is_ok() {
+        destination.rewind()?;
+        let (len, actual) =
+            crate::io_util::hash_reader(destination.by_ref().take(size.saturating_add(1)))?;
+        ensure!(len == *size, "payload length mismatch for {sha256}");
+        ensure!(actual == *sha256, "payload digest mismatch for {sha256}");
+        return Ok(());
+    }
+    let (copied, actual) =
+        crate::io_util::copy_and_hash(&mut source.take(size.saturating_add(1)), destination)?;
     ensure!(copied == *size, "payload length mismatch for {sha256}");
-    destination.rewind()?;
-    ensure!(
-        digest_reader(destination)? == *sha256,
-        "payload digest mismatch for {sha256}"
-    );
+    ensure!(actual == *sha256, "payload digest mismatch for {sha256}");
     Ok(())
 }
 

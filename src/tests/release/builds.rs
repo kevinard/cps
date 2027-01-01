@@ -621,10 +621,11 @@ publisher "canopa" archive-build-inputs={archive} {{
         fs::create_dir(mirror)?;
         let export = mirror.join("export");
         mirror_release::export_with_sources(&f.repo, "canopa", &f.trust, &export, &[])?;
-        let target = export.join(format!("source-archives-{source_hash}"));
+        let target_name = format!("source-archives-{source_hash}");
+        let target = export.join(&target_name);
         assert_eq!(fs::read(&target)?, source_bytes);
         if corrupted {
-            fs::write(&target, vec![b'x'; source_bytes.len()])?;
+            tamper_export_standalone(&export, &target_name, &vec![b'x'; source_bytes.len()])?;
         }
         sign_export(&export, mirror, version, fresh, &anchor, &tuf_key)?;
         let metadata = Url::from_directory_path(mirror.join("metadata")).unwrap();
@@ -639,9 +640,11 @@ publisher "canopa" archive-build-inputs={archive} {{
         )?;
         Ok(())
     };
-    sync_sources(&work.join("wrong-sources"), 2, true)?;
-    let error = fetch(&withdrawn_cache, None).unwrap_err();
-    assert!(format!("{error:#}").contains("signed digest mismatch for source-archives"));
+    let error = sync_sources(&work.join("wrong-sources"), 2, true).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("stored and object metadata disagree"),
+        "{error:#}"
+    );
     assert!(!rebuild_cache.join("sha256").join(&source_hash).exists());
     let source_mirror = work.join("source-mirror");
     sync_sources(&source_mirror, 3, false)?;
@@ -724,18 +727,35 @@ publisher "canopa" archive-build-inputs={archive} {{
             &f.trust,
         )
     };
-    fs::remove_file(&source_target)?;
+    let source_target_name = format!("source-archives-{source_hash}");
+    let saved_index = fs::read(complete_export.join(mirror_release::INDEX_TARGET))?;
+    remove_export_standalone(&complete_export, &source_target_name)?;
     let incomplete = work.join("incomplete-protected-mirror");
     sign_export(&complete_export, &incomplete, 1, fresh, &anchor, &tuf_key)?;
     let error = sync_protected(&incomplete).unwrap_err();
     assert!(format!("{error:#}").contains("checking required archived source"));
     assert!(!protected_cache.join("current").exists());
-    fs::write(&source_target, vec![b'x'; source_bytes.len()])?;
+    fs::write(
+        complete_export.join(mirror_release::INDEX_TARGET),
+        &saved_index,
+    )?;
+    tamper_export_standalone(
+        &complete_export,
+        &source_target_name,
+        &vec![b'x'; source_bytes.len()],
+    )?;
     let wrong = work.join("wrong-protected-mirror");
     sign_export(&complete_export, &wrong, 2, fresh, &anchor, &tuf_key)?;
     let error = sync_protected(&wrong).unwrap_err();
-    assert!(format!("{error:#}").contains("signed digest mismatch for source-archives"));
+    assert!(
+        format!("{error:#}").contains("stored and object metadata disagree"),
+        "{error:#}"
+    );
     assert!(!protected_cache.join("current").exists());
+    fs::write(
+        complete_export.join(mirror_release::INDEX_TARGET),
+        &saved_index,
+    )?;
     fs::write(&source_target, source_bytes)?;
     let complete = work.join("protected-mirror");
     sign_export(&complete_export, &complete, 3, fresh, &anchor, &tuf_key)?;

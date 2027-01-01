@@ -31,7 +31,7 @@ pub(in crate::cli) enum ServerCommand {
         /// How long the targets and snapshot metadata are valid
         #[arg(long, value_name = "LIFETIME", default_value = "30d", value_parser = release::parse_lifetime)]
         targets_lifetime: std::time::Duration,
-        /// Signatures required on each objects-* delegation, from the
+        /// Signatures required on the objects delegation, from the
         /// KEY_DIR/objects.* keys (default keys: the first targets key)
         #[arg(long, default_value = "1")]
         objects_threshold: std::num::NonZeroU64,
@@ -274,10 +274,10 @@ pub(in crate::cli) enum ExportCommand {
         /// Timestamp role key: PATH, file:PATH, or command:DESCRIPTOR (repeatable)
         #[arg(long, value_name = "KEY", required = true)]
         timestamp_key: Vec<PathBuf>,
-        /// Key for the objects-* delegations (repeatable; default: the first targets key)
+        /// Key for the objects delegation (repeatable; default: the first targets key)
         #[arg(long, value_name = "KEY")]
         objects_key: Vec<PathBuf>,
-        /// Signatures required on each objects-* delegation
+        /// Signatures required on the objects delegation
         #[arg(long, default_value = "1")]
         objects_threshold: std::num::NonZeroU64,
         /// Version of the new targets, snapshot, and timestamp metadata, above every published version

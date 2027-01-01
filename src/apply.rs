@@ -23,7 +23,7 @@ use crate::{
     repo::{
         BuildReceipt, Published,
         release::{ArchiveCache, DeltaBase, fetch_payloads},
-        stage_blob,
+        stage_blob, stage_blob_from,
     },
     systemd::{self, Action as SystemdAction},
     triggers,
@@ -1975,7 +1975,7 @@ struct Writer<'a, F> {
 
 impl<'a, F: FnMut(&Write)> Writer<'a, F> {
     /// Build the new files and directories of a batch of writes in staging
-    /// and make them durable with one sync, instead of one for each.
+    /// in parallel and make them durable with one sync, instead of one for each.
     fn build(&mut self, batch: impl Iterator<Item = &'a Write>) -> Result<()> {
         self.built.clear();
         let batch: Vec<_> = batch
@@ -1989,22 +1989,43 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
         if batch.len() <= FEW {
             return Ok(());
         }
-        for (write, node) in batch {
+        let work: Vec<(usize, &Write, &Node)> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (write, node))| (idx, write, node))
+            .collect();
+        let root = self.root;
+        let stage = self.stage;
+        let interrupted = self.interrupted;
+        let payloads = &self.payloads;
+        let built = parallel::map_on(4, &work, |&(idx, write, node)| {
             // Skip what is done already. A path that cannot be read may lie
             // below a directory that an earlier write of the batch repairs.
-            if self.interrupted
-                && self
-                    .root
+            if interrupted
+                && root
                     .inspect(&write.path)
                     .map_or(true, |observed| observed == write.after)
             {
-                continue;
+                return Ok(None);
             }
-            let payload = self.source(write, None)?;
-            let name = format!("{BUILT}{}", self.built.len());
-            self.root
-                .build_object(self.stage.as_file(), &name, &write.path, node, payload)?;
-            self.built.insert(&write.path, name);
+            let payload = match node {
+                Node::File { sha256, .. } => Some(match write.local_config_source() {
+                    Some((path, before)) => ReplacementSource::LocalConfig { path, before },
+                    None => {
+                        let fingerprint = payloads
+                            .get(sha256.as_str())
+                            .with_context(|| format!("missing staged blob {sha256}"))?;
+                        ReplacementSource::Staged(stage.file_matching(sha256, fingerprint)?)
+                    }
+                }),
+                _ => None,
+            };
+            let name = format!("{BUILT}{idx}");
+            root.build_object(stage.as_file(), &name, &write.path, node, payload)?;
+            Ok(Some((write.path.as_str(), name)))
+        })?;
+        for entry in built.into_iter().flatten() {
+            self.built.insert(entry.0, entry.1);
         }
         self.sync_all()
     }
@@ -2115,9 +2136,8 @@ impl<'a, F: FnMut(&Write)> Writer<'a, F> {
             self.syncs.mark_staging();
             return Ok(());
         }
-        // Taken before the inspection, so a write between the two shows.
-        let identity = root.identity(&write.path)?;
-        let observed = root.inspect(&write.path)?;
+        // Taken in one parent lookup + stat, so a write before replacement shows.
+        let (identity, observed) = root.inspect_with_identity(&write.path)?;
         // Only restore immutable paths still owned by the pending composition.
         // Removals and edits to preserved or locally moved config remain strict.
         let before = if self.repair
@@ -2442,10 +2462,17 @@ fn prepare(root: &Root, stage: &Root, plan: &Plan, state: &State) -> Result<Stag
         staged.extend([persist(file, sha256)?]);
     }
     for (publisher, blobs) in sources {
-        let blobs: Vec<_> = blobs.into_iter().collect();
-        staged.extend(parallel::map(&blobs, |(hash, payload)| {
+        let repo_dir = crate::io_util::RepoDir::open(&publisher.repo)?;
+        let mut blobs: Vec<_> = blobs.into_iter().collect();
+        blobs.sort_by_key(|(_, payload)| {
+            std::cmp::Reverse(match payload.node {
+                Node::File { size, .. } => *size,
+                _ => 0,
+            })
+        });
+        staged.extend(parallel::map_on(6, &blobs, |(hash, payload)| {
             let mut file = NamedTempFile::new_in(&dir)?;
-            stage_blob(&publisher.repo, payload.node, file.as_file_mut())?;
+            stage_blob_from(&repo_dir, payload.node, file.as_file_mut())?;
             persist(file, hash)
         })?);
     }

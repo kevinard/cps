@@ -180,22 +180,21 @@ pub(crate) fn resolve<'a, T, P: PackageInfo + 'a>(
                 "resolver omitted required package {name}"
             );
         }
-        // Full manifests load only for the selection, once per candidate.
-        let installed = selected
-            .into_iter()
-            .map(|(name, pkg)| {
-                let explicit = requested.contains_key(name)
-                    || (retention.contains(name)
-                        && installed.get(name).is_some_and(|old| old.explicit));
-                Ok((
-                    name.to_owned(),
-                    Installed {
-                        published: pkg.load()?,
-                        explicit,
-                    },
-                ))
-            })
-            .collect::<Result<_>>()?;
+        // Full manifests load only for the selection, once per candidate, in parallel.
+        let selected_list: Vec<(&str, Package<'a>)> = selected.into_iter().collect();
+        let loaded = crate::parallel::map_on(8, &selected_list, |&(name, pkg)| {
+            let explicit = requested.contains_key(name)
+                || (retention.contains(name)
+                    && installed.get(name).is_some_and(|old| old.explicit));
+            Ok((
+                name.to_owned(),
+                Installed {
+                    published: pkg.load()?,
+                    explicit,
+                },
+            ))
+        })?;
+        let installed: BTreeMap<String, Installed> = loaded.into_iter().collect();
         check(&installed).context("validating the resolved package set")?;
         freeze::check(available.freezes, &installed)?;
         let composed = compose(&installed)?;

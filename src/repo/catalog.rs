@@ -332,8 +332,9 @@ fn read_packages(repo: &Path, catalog: &Catalog) -> Result<Vec<Published>> {
     map_packages(repo, &catalog.publisher, &catalog.entries, Ok)
 }
 
-/// Threads that parse manifests. Each needs tens of megabytes for a large one.
-const MANIFEST_READERS: usize = 4;
+/// Bounded concurrency for parallel manifest reading so large manifests (up to
+/// 32 MiB) do not exhaust memory on high-core machines.
+const MANIFEST_READERS: usize = 8;
 
 /// Read the manifest of every entry, and keep only what `extract` returns.
 pub(super) fn map_packages<R: Send>(
@@ -342,9 +343,10 @@ pub(super) fn map_packages<R: Send>(
     entries: &BTreeMap<String, CatalogEntry>,
     extract: impl Fn(Published) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
+    let dir = crate::io_util::RepoDir::open(repo)?;
     let entries: Vec<_> = entries.iter().collect();
     parallel::map_on(MANIFEST_READERS, &entries, |(id, entry)| {
-        extract(read_package(repo, publisher, id, entry)?)
+        extract(super::read_package_from(&dir, publisher, id, entry)?)
     })
 }
 
@@ -442,7 +444,7 @@ pub(crate) fn candidate_snapshot(
 
 /// What the resolver reads about a package version, whether from a signed
 /// catalog summary or from a manifest already in hand.
-pub(crate) trait PackageInfo {
+pub(crate) trait PackageInfo: Sync {
     fn sha256(&self) -> &str;
     fn publisher(&self) -> &str;
     fn name(&self) -> &str;

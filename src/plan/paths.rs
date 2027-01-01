@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     fmt,
 };
 
@@ -132,18 +132,18 @@ fn compose_paths(
     let offers = mediator_offers(facets, installed);
     let winners = choose_mediators(&offers, preferences);
     let mut paths: BTreeMap<String, Managed> = BTreeMap::new();
-    let mut sizes = BTreeMap::new();
-    let mut config_names = BTreeMap::new();
+    let mut sizes: HashMap<&str, u64> = HashMap::new();
+    let mut config_names: HashMap<(&str, String), (&str, &str)> = HashMap::new();
     // Every applicable mediated link conflicts with other packages' paths,
     // whichever provider wins its group, so a conflict always holds between
     // the same two packages and the solver may reject that pair for good.
-    let mut shared_paths = BTreeMap::<&str, (&str, &str)>::new();
-    let mut plain_paths = BTreeMap::<&str, &str>::new();
+    let mut shared_paths = HashMap::<&str, (&str, &str)>::new();
+    let mut plain_paths = HashMap::<&str, &str>::new();
     let mut offered = Vec::<(&str, &str)>::new();
     for (name, package) in installed {
         package.published.manifest.check_architecture(arch)?;
         let publisher = &package.published.manifest.publisher;
-        let mut selected = BTreeSet::new();
+        let mut selected = HashSet::with_capacity(package.published.manifest.action.len());
         for action in &package.published.manifest.action {
             if !facets.applies(name, action) {
                 continue;
@@ -189,8 +189,13 @@ fn compose_paths(
                 }
             }
             let node = action.node(ownership)?;
-            if let Node::File { sha256, size, .. } = &node {
-                let previous = sizes.entry(sha256.clone()).or_insert(*size);
+            if let crate::model::Action::File {
+                sha256: Some(sha256),
+                size: Some(size),
+                ..
+            } = action
+            {
+                let previous = sizes.entry(sha256.as_str()).or_insert(*size);
                 ensure!(
                     *previous == *size,
                     "inconsistent payload sizes for {sha256}"

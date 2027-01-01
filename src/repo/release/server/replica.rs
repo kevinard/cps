@@ -29,7 +29,9 @@ use url::Url;
 use super::{
     DESCRIPTOR, DESCRIPTOR_LIMIT, DOWNLOADS, Descriptor, Hashing, PUBLISHER_NAME_TARGET,
     ROLE_LIMIT, ROOT_LIMIT, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, TUF_LIMITS, copy_buffered,
-    mirror_base, read_tuf_root,
+    mirror_base,
+    pack::{INDEX_LIMIT, INDEX_TARGET, MirrorIndex},
+    read_tuf_root,
     web_files::{
         Stamp, Verified, create_public, create_public_dir, fd_url, link_or_copy, open_served,
         read_optional, write_public,
@@ -43,7 +45,7 @@ use crate::{
 };
 
 const MAX_TARGETS: usize = 1 << 20;
-/// CPS publishes the targets role and 16 `objects-*` delegations.
+/// CPS publishes the targets role and the `objects` delegation.
 const MAX_ROLES: usize = 32;
 /// All metadata of one release that is read before it is verified.
 const METADATA_LIMIT: u64 = 512 << 20;
@@ -254,11 +256,27 @@ where
 fn served_release(web: &Path) -> Option<Release> {
     let timestamp = fs::read(web.join("metadata/timestamp.json")).ok()?;
     let runtime = tokio::runtime::Builder::new_current_thread().build().ok()?;
-    runtime
+    let mut release = runtime
         .block_on(walk(&timestamp, |name, limit| async move {
             read_optional(&web.join(name), limit)
         }))
-        .ok()
+        .ok()?;
+    // Include packs and standalone targets listed by the served objects index.
+    let idx_suffix = format!(".{INDEX_TARGET}");
+    let idx_entry = release
+        .targets
+        .iter()
+        .find(|(name, _)| name.ends_with(&idx_suffix))
+        .map(|(name, (len, sha256))| (name.clone(), *len, sha256.clone()));
+    if let Some((idx_file, idx_len, idx_sha256)) = idx_entry
+        && let Ok(index) =
+            read_verified_index(&web.join("targets").join(&idx_file), idx_len, &idx_sha256)
+    {
+        for (served_name, len, sha256) in index.served_files() {
+            release.targets.insert(served_name, (len, sha256));
+        }
+    }
+    Some(release)
 }
 
 /// The stamp of a served target that can be reused: it is the file verified
@@ -386,7 +404,7 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
 
         // Verify the staged metadata from the TUF root, as a new client
         // would, before copying any target it lists.
-        let targets = verify(&anchor, &tree, stage.path())
+        let mut targets = verify(&anchor, &tree, stage.path())
             .await
             .context("verifying the staged replica")?;
         let summary = format!(
@@ -396,6 +414,28 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             web.display(),
         );
         let targets_dir = tree.join("targets");
+        let mut pre_checked = Vec::new();
+        let mut pre_fetched = 0usize;
+        if let Some((idx_file, idx_len, idx_sha256)) = targets.index_file.clone() {
+            let existing = web.join("targets").join(&idx_file);
+            if let Some(stamp) = intact(&existing, &idx_file, idx_len, &idx_sha256, &verified)? {
+                link_or_copy(&existing, &targets_dir.join(&idx_file))?;
+                pre_checked.push((idx_file.clone(), stamp));
+            } else {
+                let spec = (idx_len, idx_sha256.clone());
+                source.copy_all(&tree, &[(&idx_file, &spec)]).await?;
+                let metadata = targets_dir.join(&idx_file).symlink_metadata()?;
+                pre_checked.push((idx_file.clone(), Stamp::of(&metadata)));
+                pre_fetched += 1;
+            }
+            let index = read_verified_index(&targets_dir.join(&idx_file), idx_len, &idx_sha256)
+                .context("decoding verified mirror object index for replication")?;
+            targets.files.remove(&idx_file);
+            for (served_name, len, sha256) in index.served_files() {
+                targets.files.insert(served_name, (len, sha256));
+                ensure!(targets.files.len() <= MAX_TARGETS, "too many targets");
+            }
+        }
         let files: Vec<_> = targets.files.iter().collect();
         let reused = parallel::map(&files, |(file, (length, sha256))| {
             let existing = web.join("targets").join(file);
@@ -406,14 +446,14 @@ pub(crate) fn replicate(source: &str, tuf_root: &Path, output: &Path) -> Result<
             }
             Ok(intact)
         })?;
-        let (mut checked, mut wanted) = (Vec::new(), Vec::new());
+        let (mut checked, mut wanted) = (pre_checked, Vec::new());
         for (target, stamp) in files.into_iter().zip(reused) {
             match stamp {
                 Some(stamp) => checked.push((target.0.clone(), stamp)),
                 None => wanted.push(target),
             }
         }
-        let fetched = wanted.len();
+        let fetched = pre_fetched + wanted.len();
         source.copy_all(&tree, &wanted).await?;
         for (file, _) in wanted {
             let metadata = targets_dir.join(file).symlink_metadata()?;
@@ -478,6 +518,8 @@ struct VerifiedTargets {
     files: BTreeMap<String, (u64, String)>,
     publisher_file: Option<String>,
     trust_root_file: Option<String>,
+    /// Verified `objects.index.zst` consistent-snapshot file, length, and SHA-256.
+    index_file: Option<(String, u64, String)>,
 }
 
 /// Build `publisher.json` exclusively from the replica's trusted TUF root
@@ -525,6 +567,7 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
     let mut files = BTreeMap::new();
     let mut publisher_file = None;
     let mut trust_root_file = None;
+    let mut index_file = None;
     for (name, target) in verified.all_targets() {
         let name = name.raw();
         ensure!(
@@ -540,6 +583,12 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
             publisher_file = Some(file.clone());
         } else if name == TRUST_ROOT_TARGET {
             trust_root_file = Some(file.clone());
+        } else if name == INDEX_TARGET {
+            ensure!(
+                target.length <= INDEX_LIMIT,
+                "signed mirror object index exceeds {INDEX_LIMIT} bytes"
+            );
+            index_file = Some((file.clone(), target.length, sha256.clone()));
         }
         files.insert(file, (target.length, sha256));
         ensure!(files.len() <= MAX_TARGETS, "too many targets");
@@ -550,14 +599,45 @@ async fn verify(anchor: &[u8], tree: &Path, scratch: &Path) -> Result<VerifiedTa
         files,
         publisher_file,
         trust_root_file,
+        index_file,
     })
+}
+
+/// Open a served `objects.index.zst` without following symlinks, verify the
+/// exact bytes read against its TUF-signed length and SHA-256, and decode it.
+fn read_verified_index(
+    path: &Path,
+    expected_len: u64,
+    expected_sha256: &str,
+) -> Result<MirrorIndex> {
+    let (file, _) = open_served(path)?
+        .with_context(|| format!("target {} is missing or damaged", path.display()))?;
+    let bytes = read_limited(file, INDEX_LIMIT)?;
+    ensure!(
+        bytes.len() as u64 == expected_len && crate::model::digest(&bytes) == expected_sha256,
+        "target {} does not match its signed length and digest",
+        path.display()
+    );
+    MirrorIndex::decode(&bytes)
 }
 
 /// Check that the served tree still verifies from `anchor`, is unexpired,
 /// and holds every target its release lists, intact.
 async fn check_served(anchor: &[u8], web: &Path, verified: &Verified) -> Result<()> {
     let scratch = tempfile::tempdir()?;
-    let targets = verify(anchor, web, scratch.path()).await?;
+    let mut targets = verify(anchor, web, scratch.path()).await?;
+    if let Some((idx_file, idx_len, idx_sha256)) = targets.index_file.clone() {
+        let idx_path = web.join("targets").join(&idx_file);
+        ensure!(
+            intact(&idx_path, &idx_file, idx_len, &idx_sha256, verified)?.is_some(),
+            "target {idx_file} is missing or damaged"
+        );
+        let index = read_verified_index(&idx_path, idx_len, &idx_sha256)?;
+        for (served_name, len, sha256) in index.served_files() {
+            targets.files.insert(served_name, (len, sha256));
+            ensure!(targets.files.len() <= MAX_TARGETS, "too many targets");
+        }
+    }
     let files: Vec<_> = targets.files.iter().collect();
     parallel::map(&files, |(file, (length, sha256))| {
         let path = web.join("targets").join(file);

@@ -41,7 +41,7 @@ authenticate downloads and freshness.
 | Publisher **catalog keys** | Catalog roots | Every publication, withdrawal, profile refresh, and re-signed catalog | On the signing host, outside the publishing repository and mirror, or in a token or KMS |
 | **Builder keys** | Build attestations | Each build | On the build worker (never in the trust root) |
 | TUF **root** keys | Mirror `root.json` | Creating and rotating the mirror root | Offline |
-| TUF **targets** and `objects-*` keys | Mirror content targets | Each release that changes the catalog | Supplied only for deployments, ideally from a token |
+| TUF **targets** and `objects` keys | Mirror content targets and object index | Each release that changes the catalog | Supplied only for deployments, ideally from a token |
 | TUF **snapshot** and **timestamp** keys | Mirror freshness metadata | Releases and routine refreshes | On the signing or refresh host |
 
 Every signing option accepts either a key file or an

@@ -31,10 +31,12 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use super::{
-    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, PAYLOADS, ROLE_LIMIT,
-    ROOT_LIMIT, RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget,
-    export_for_web_root, export_mirror_list, refresh_metadata, sign_export, sync_release,
-    web_files::{Stamp, Verified, copy_public, create_public_dir, fd_url, same_contents},
+    DESCRIPTOR, DESCRIPTOR_LIMIT, Descriptor, Mirror, MirrorSources, ROLE_LIMIT, ROOT_LIMIT,
+    RefreshMetadata, ReleaseKeys, Served, SignExport, SyncRequest, SyncTarget, export_for_web_root,
+    export_mirror_list, refresh_metadata, sign_export,
+    web_files::{
+        Stamp, Verified, copy_public, create_public_dir, fd_url, open_served, same_file_contents,
+    },
 };
 use crate::{
     model::digest,
@@ -375,7 +377,7 @@ impl Session {
         let targets = File::open(targets)?;
         let url = |directory: &File| fd_url(directory).map(String::from);
         let cache = self.path("verified");
-        sync_release(SyncRequest {
+        super::super::client::verify_release(SyncRequest {
             repo: &cache,
             trusted_root: &self.path("bootstrap-root.json"),
             sources: MirrorSources::explicit(Mirror::new(&url(&metadata)?, &url(&targets)?)?),
@@ -395,21 +397,53 @@ impl Session {
         Ok(())
     }
 
+    /// Verify refreshed TUF metadata (root history, timestamp, snapshot,
+    /// targets, objects index, `current` pointer, publisher catalog trust-root
+    /// freshness, and served target presence/lengths) without unpacking every
+    /// already-deployed manifest pack.
+    fn verify_refresh(&self, metadata: &Path, targets: &Path) -> Result<()> {
+        let metadata_dir = File::open(metadata)?;
+        let targets_dir = File::open(targets)?;
+        let url = |directory: &File| fd_url(directory).map(String::from);
+        let trust_key = crate::repo::read_trust_root(&self.path("trust-root.json"))?;
+        let reached = super::super::client::verify_refresh_metadata(
+            &self.path("bootstrap-root.json"),
+            &url(&metadata_dir)?,
+            &url(&targets_dir)?,
+            targets,
+            &self.catalog,
+            &self.publisher,
+            &trust_key,
+        )
+        .context("verifying the refreshed metadata as a new client")?;
+        ensure!(
+            reached == self.root_version,
+            "verification did not reach the active TUF root through the published root history"
+        );
+        Ok(())
+    }
+
     /// Expose an immutable file beside the served ones, or check that it is
     /// unchanged. The staged file must be complete, world-readable, and
-    /// durable already, because it is published by hard link.
-    fn publish_immutable(&self, source: &Path, destination: &Path) -> Result<()> {
+    /// durable already, because it is published by hard link. Returns the
+    /// verified [`Stamp`] of the exact inode that is now served (from the
+    /// private staged file for new links, or from the opened and byte-verified
+    /// descriptor when the destination already existed).
+    fn publish_immutable(&self, source: &Path, destination: &Path) -> Result<Stamp> {
         match fs::hard_link(source, destination) {
+            Ok(()) => Ok(Stamp::of(&source.symlink_metadata()?)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (mut existing, metadata) = open_served(destination)?.with_context(|| {
+                    format!("conflicting web root object {}", destination.display())
+                })?;
                 ensure!(
-                    destination.symlink_metadata()?.is_file()
-                        && same_contents(source, destination)?,
+                    same_file_contents(&mut File::open(source)?, &mut existing)?,
                     "conflicting web root object {}",
                     destination.display()
                 );
-                Ok(())
+                Ok(Stamp::of(&metadata))
             }
-            result => Ok(result?),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -462,6 +496,7 @@ fn has_versioned_metadata(metadata: &Path) -> Result<bool> {
         if name.ends_with(".root.json")
             || name.ends_with(".snapshot.json")
             || name.ends_with(".targets.json")
+            || name.ends_with(".objects.json")
             || name.contains(".objects-")
         {
             return Ok(true);
@@ -653,9 +688,9 @@ pub(crate) fn deploy_mirror(
     }
     // The verification below reads every target but the payloads.
     let signed_targets = signed.join("targets");
-    for (name, target) in &checked {
+    for target in checked.values() {
         if let Some((served, _)) = &target.served
-            && !name.starts_with(PAYLOADS)
+            && !target.is_payload
         {
             symlink(
                 served,
@@ -697,7 +732,7 @@ pub(crate) fn deploy_mirror(
     for directory in [&signed_targets, &metadata, &roots] {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
+            if entry.file_type()?.is_file() && entry.metadata()?.mode() & 0o777 != 0o644 {
                 make_public(&entry.path())?;
             }
         }
@@ -718,16 +753,19 @@ pub(crate) fn deploy_mirror(
             continue; // served already
         }
         let name = entry.file_name();
-        session.publish_immutable(&entry.path(), &served_targets.join(&name))?;
+        let destination = served_targets.join(&name);
+        let stamp = session.publish_immutable(&entry.path(), &destination)?;
         if let Ok(name) = name.into_string() {
-            linked.push((name, Stamp::of(&entry.metadata()?)));
+            linked.push((name, stamp));
         }
     }
     for entry in fs::read_dir(&metadata)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&format!("{version}.objects-")) {
+        if name == format!("{version}.objects.json")
+            || name.starts_with(&format!("{version}.objects-"))
+        {
             session.publish_immutable(&entry.path(), &served_metadata.join(&*name))?;
         }
     }
@@ -983,7 +1021,7 @@ pub(crate) fn refresh_mirror(
         let entry = entry?;
         fs::copy(entry.path(), staged.join(entry.file_name()))?;
     }
-    session.verify(&staged, &mirror.join("targets"))?;
+    session.verify_refresh(&staged, &mirror.join("targets"))?;
 
     let next_snapshot = refreshed.join(format!("{version}.snapshot.json"));
     let snapshot_record = match &next_snapshot_expires {

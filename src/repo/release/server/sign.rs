@@ -15,7 +15,7 @@ use tough::{
     editor::{RepositoryEditor, signed::SignedRole},
     key_source::{KeySource, LocalKeySource},
     schema::{
-        Hashes, KeyHolder, Metafile, PathHashPrefix, PathSet, RoleType, Root, Signed, Snapshot,
+        Hashes, KeyHolder, Metafile, PathPattern, PathSet, RoleType, Root, Signed, Snapshot,
         Target, Timestamp, decoded::Decoded, key::Key,
     },
     sign::Sign,
@@ -23,10 +23,10 @@ use tough::{
 
 use super::{
     ARCHIVE, CheckedTargets, PUBLISHER_NAME_TARGET, RETAINED, ROLE_LIMIT, ROOT_LIMIT,
-    SIGNED_MIRRORS_TARGET, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET,
+    SIGNED_MIRRORS_TARGET, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET, pack::INDEX_TARGET,
 };
 use crate::{
-    model::{digest, digest_reader},
+    model::digest_reader,
     parallel,
     repo::{
         keys::signer::{
@@ -37,16 +37,13 @@ use crate::{
     },
 };
 
-const PREFIXES: [char; 16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-];
 const MAX_ROLE_KEYS: usize = 32;
 
 /// Key sources for the online TUF roles of a CPS mirror.
 ///
 /// Each entry is `PATH`, `file:PATH`, or `command:DESCRIPTOR`. The root
 /// metadata decides which keys belong to the targets, snapshot, and timestamp
-/// roles and how many signatures each needs. The `objects-*` delegations use
+/// roles and how many signatures each needs. The `objects` delegation uses
 /// `objects` keys with `objects_threshold`, or the first targets key when no
 /// objects keys are given.
 #[derive(Clone, Copy, Debug)]
@@ -351,7 +348,6 @@ pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
                         .parse()
                         .context("invalid timestamp expiry")?,
                 );
-            let mut shards: [_; PREFIXES.len()] = std::array::from_fn(|_| Vec::new());
             let mut exported = Vec::new();
             for entry in fs::read_dir(request.export)? {
                 let entry = entry?;
@@ -370,6 +366,10 @@ pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
                     signing.push((TargetName::new(name.as_str())?, target));
                 }
             }
+            let has_index = signing
+                .iter()
+                .any(|(name, _)| name.resolved() == INDEX_TARGET);
+            let mut delegated = Vec::new();
             for (name, target) in signing {
                 if matches!(
                     name.resolved(),
@@ -381,35 +381,26 @@ pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
                         | SIGNED_MIRRORS_TARGET
                 ) {
                     editor.add_target(name, target)?;
-                } else {
-                    let hash = digest(name.resolved().as_bytes());
-                    let prefix = usize::from(u8::from_str_radix(&hash[..1], 16)?);
-                    shards[prefix].push((name, target));
+                } else if !has_index || name.resolved() == INDEX_TARGET {
+                    delegated.push((name, target));
                 }
             }
-            // Keep every role, including empty roles. A newer TUF snapshot
-            // cannot drop roles from the previous trusted snapshot.
-            for prefix in PREFIXES {
-                editor
-                    .delegate_role(
-                        &format!("objects-{prefix}"),
-                        &objects_keys,
-                        PathSet::PathHashPrefixes(vec![PathHashPrefix::new(prefix.to_string())?]),
-                        true,
-                        keys.objects_threshold,
-                        expires,
-                        version,
-                    )
-                    .await?;
-            }
+            editor
+                .delegate_role(
+                    "objects",
+                    &objects_keys,
+                    PathSet::Paths(vec![PathPattern::new("*")?]),
+                    true,
+                    keys.objects_threshold,
+                    expires,
+                    version,
+                )
+                .await?;
             editor.sign_targets_editor(&targets_keys).await?;
-            for (prefix, targets) in PREFIXES.into_iter().zip(shards) {
-                if targets.is_empty() {
-                    continue;
-                }
-                editor.change_delegated_targets(&format!("objects-{prefix}"))?;
+            if !delegated.is_empty() {
+                editor.change_delegated_targets("objects")?;
                 editor.targets_version(version)?.targets_expires(expires)?;
-                for (name, target) in targets {
+                for (name, target) in delegated {
                     editor.add_target(name, target)?;
                 }
                 editor.sign_targets_editor(&objects_keys).await?;
@@ -531,6 +522,7 @@ pub(crate) fn refresh_metadata(request: RefreshMetadata<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::digest;
     use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
     use tough::{
         RepositoryLoader,
@@ -727,7 +719,7 @@ mod tests {
         fixture.sign("objects", targets, &objects, 2)?;
         let repository = fixture.load("objects")?;
         let delegations = repository.targets().signed.delegations.as_ref().unwrap();
-        assert_eq!(delegations.roles.len(), 16);
+        assert_eq!(delegations.roles.len(), 1);
         for role in &delegations.roles {
             assert_eq!(role.threshold.get(), 2);
             assert_eq!(role.keyids.len(), 3);

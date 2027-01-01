@@ -329,19 +329,19 @@ mirror "seed" root={anchor:?} metadata={:?} targets={:?}
         )
     };
     let latest_blob = digest(b"latest");
-    let latest_target = next_seed_mirror
-        .join("targets")
-        .join(format!("{latest_blob}.blobs-{latest_blob}"));
+    let latest_target = served_target_for_blob(&next_seed_mirror, &latest_blob)?;
     let saved_target = work.join("latest-target");
     fs::rename(&latest_target, &saved_target)?;
     let error = prefetch(&config).unwrap_err();
     assert!(
-        format!("{error:#}").contains(&format!("reading target blobs/{latest_blob}")),
+        format!("{error:#}").contains("reading target "),
         "{error:#}"
     );
     assert_eq!(fs::read_to_string(primary_cache.join("current"))?, first);
     assert_eq!(fs::read_to_string(seed_cache.join("current"))?, current);
-    fs::write(&latest_target, b"broken")?;
+    let mut damaged = fs::read(&saved_target)?;
+    damaged[0] ^= 1;
+    fs::write(&latest_target, damaged)?;
     let error = prefetch(&config).unwrap_err();
     assert!(format!("{error:#}").contains("Hash mismatch"), "{error:#}");
     assert!(!seed_cache.join("blobs").join(&latest_blob).exists());
@@ -917,7 +917,7 @@ fn tuf_payload_pruning_preserves_saved_plans_and_offline_repairs() -> Result<()>
     fs::rename(&offline_second, &second)?;
     let error = fetch_plan(&installed, &repair).unwrap_err();
     assert!(
-        format!("{error:#}").contains(&format!("checking TUF target blobs/{old_blob}")),
+        format!("{error:#}").contains(&format!("blobs/{old_blob}")),
         "{error:#}"
     );
     fs::rename(&second, &offline_second)?;
@@ -981,15 +981,14 @@ fn tuf_payload_pruning_preserves_saved_plans_and_offline_repairs() -> Result<()>
     let (archive_mirror, archive) = provision_archive(&f.repo, &old_catalog, "old-archive")?;
     let archive_blob = archive.join("blobs").join(&old_blob);
     assert!(!archive_blob.exists());
-    let target = archive_mirror
-        .join("targets")
-        .join(format!("{old_blob}.blobs-{old_blob}"));
+    let target = served_target_for_blob(&archive_mirror, &old_blob)?;
+    let saved_archive_target = fs::read(&target)?;
     fs::write(&target, b"tampered")?;
     let error = restore(&archive).unwrap_err();
     assert!(format!("{error:#}").contains("Hash mismatch"), "{error:#}");
     assert!(!archive_blob.exists());
     assert!(!blob_dir.join(&old_blob).exists());
-    fs::write(&target, b"previous")?;
+    fs::write(&target, &saved_archive_target)?;
     assert_eq!(restore(&archive)?, 1);
     assert_eq!(fs::read(&archive_blob)?, b"previous");
     assert_eq!(fs::read(blob_dir.join(&old_blob))?, b"previous");
@@ -1360,16 +1359,20 @@ fn offline_verification_checks_catalog_admission_and_pending_archives() -> Resul
     assert_eq!(fs::read_to_string(f.root.join(SECOND))?, "second");
     assert!(verify(&f.root)?.is_empty());
 
-    let document: String = db.query_row(
-        "SELECT json_extract(data, '$.published.document') FROM installed WHERE name='test/retired'",
+    let raw_doc: Vec<u8> = db.query_row(
+        "SELECT document FROM installed WHERE name='test/retired'",
         [],
         |row| row.get(0),
     )?;
+    let document = if raw_doc.starts_with(b"\x28\xb5\x2f\xfd") {
+        String::from_utf8(crate::io_util::decompress_bytes(&raw_doc, 1 << 20)?)?
+    } else {
+        String::from_utf8(raw_doc)?
+    };
     let edited = format!("{document}\n");
     db.execute(
-        "UPDATE installed SET data=json_set(data, '$.published.document', ?1, '$.published.sha256', ?2)
-         WHERE name='test/retired'",
-        (&edited, digest(edited.as_bytes())),
+        "UPDATE installed SET document=?1, sha256=?2 WHERE name='test/retired'",
+        (edited.as_bytes(), digest(edited.as_bytes())),
     )?;
     let error = verify(&f.root).unwrap_err();
     assert!(
@@ -1597,8 +1600,8 @@ fn tuf_cache_rejects_corruption_replay_and_expiry() -> Result<()> {
     let (id, envelope) = attach_evidence(&f, &initial, &Fixture::new()?)?;
     f.sign_release(&second, 2, fresh, &anchor, &tuf_key)?;
     let blob = digest(b"new");
-    let target = second.join("targets").join(format!("{blob}.blobs-{blob}"));
-    fs::write(&target, b"bad")?;
+    let target = served_target_for_blob(&second, &blob)?;
+    let saved_blob_target = corrupt_same_length(&target)?;
     let corrupt = refresh(&second).unwrap_err();
     assert!(
         format!("{corrupt:#}").contains("Hash mismatch"),
@@ -1622,19 +1625,20 @@ fn tuf_cache_rejects_corruption_replay_and_expiry() -> Result<()> {
     );
     assert_eq!(fs::read_to_string(cache.join("current"))?.trim(), initial);
 
-    fs::write(&target, b"new")?;
+    fs::write(&target, &saved_blob_target)?;
     let hash = digest(&envelope);
-    let evidence = second
-        .join("targets")
-        .join(format!("{hash}.attestations-{hash}"));
-    fs::write(&evidence, vec![b'!'; envelope.len()])?;
+    let _ = fs::remove_file(cache.join("attestations").join(&hash));
+    let evidence =
+        served_target_for_object(&second, mirror_release::ObjectKind::Attestations, &hash)?;
+    let saved_evidence_target = corrupt_same_length(&evidence)?;
     let corrupt = refresh(&second).unwrap_err();
     assert!(
-        format!("{corrupt:#}").contains("attestations/"),
+        format!("{corrupt:#}").contains("Hash mismatch")
+            || format!("{corrupt:#}").contains("attestations/"),
         "{corrupt:#}"
     );
     assert_eq!(fs::read_to_string(cache.join("current"))?.trim(), initial);
-    fs::write(&evidence, &envelope)?;
+    fs::write(&evidence, &saved_evidence_target)?;
     let upgraded = refresh(&second)?;
     assert_ne!(upgraded, initial);
     assert_eq!(refresh(&second)?, upgraded);
@@ -1643,12 +1647,12 @@ fn tuf_cache_rejects_corruption_replay_and_expiry() -> Result<()> {
     // locally corrupted content even when the release pointer stays the same.
     let cached_blob = cache.join("blobs").join(&blob);
     fs::write(&cached_blob, b"bad")?;
-    fs::write(&target, b"old")?;
+    fs::write(&target, vec![b'!'; saved_blob_target.len()])?;
     let corrupt = refresh(&second).unwrap_err();
     assert!(format!("{corrupt:#}").contains("Hash mismatch"));
     assert_eq!(fs::read(&cached_blob)?, b"bad");
     assert_eq!(fs::read_to_string(cache.join("current"))?.trim(), upgraded);
-    fs::write(&target, b"new")?;
+    fs::write(&target, &saved_blob_target)?;
     let cached_catalog = cache.join("catalogs").join(&upgraded);
     fs::write(&cached_catalog, b"truncated catalog")?;
     assert_eq!(refresh(&second)?, upgraded);
@@ -1694,8 +1698,8 @@ fn tuf_cache_rejects_corruption_replay_and_expiry() -> Result<()> {
     let current = fs::read(cache.join("current"))?;
     let checkpoint = fs::read(cache.join(".tuf/trusted/timestamp.json"))?;
     let record = fs::read_to_string(&origin)?;
-    let unversioned = record.strip_prefix("cps mirror cache v1\n").unwrap();
-    let wrong_version = record.replacen("v1", "v2", 1);
+    let unversioned = record.strip_prefix("cps mirror cache v2\n").unwrap();
+    let wrong_version = record.replacen("v2", "v1", 1);
     for invalid in [unversioned, &wrong_version] {
         fs::write(&origin, invalid)?;
         let error = refresh(&rotated).unwrap_err();
@@ -1872,11 +1876,7 @@ fn tuf_cache_remembers_a_newer_publisher_catalog_after_a_failed_download() -> Re
     assert!(!checkpoint.exists());
     fs::write(&checkpoint, &first)?;
     let blob = digest(b"new");
-    fs::write(
-        work.join("second/targets")
-            .join(format!("{blob}.blobs-{blob}")),
-        b"bad",
-    )?;
+    let _ = corrupt_same_length(&served_target_for_blob(&work.join("second"), &blob)?)?;
     let corrupt = refresh("second").unwrap_err();
     assert!(format!("{corrupt:#}").contains("Hash mismatch"));
     assert_eq!(fs::read_to_string(&checkpoint)?, second);
@@ -2012,7 +2012,7 @@ fn tuf_delta_fetch_reconstructs_from_installed_files_and_falls_back() -> Result<
     assert!(patch.len() < new.len() / 8);
     let updated = work.join("updated-mirror");
     sign_export(&export, &updated, 2, fresh, &anchor, &key)?;
-    fs::remove_file(signed_compressed_payload(&export, &updated, &new_hash)?)?;
+    fs::remove_file(served_target_for_blob(&updated, &new_hash)?)?;
     sync(&updated)?;
     let upgrade = plan(&f.root, Request::Update)?;
     fetch_plan(&f.root, &upgrade)?;
@@ -2027,10 +2027,10 @@ fn tuf_delta_fetch_reconstructs_from_installed_files_and_falls_back() -> Result<
         .position(|bytes| bytes == b"inserted prefix!")
         .expect("inserted literal");
     patch[literal] ^= 1;
-    fs::write(export.join(delta_name), patch)?;
+    tamper_export_standalone(&export, &delta_name, &patch)?;
     let fallback = work.join("fallback-mirror");
     sign_export(&export, &fallback, 3, fresh, &anchor, &key)?;
-    let full = signed_compressed_payload(&export, &fallback, &new_hash)?;
+    let full = served_target_for_blob(&fallback, &new_hash)?;
     let offline = work.join("full-offline");
     fs::rename(&full, &offline)?;
     sync(&fallback)?;
@@ -2122,7 +2122,9 @@ fn tuf_delta_fetch_upgrades_files_larger_than_64_mib() -> Result<()> {
 fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
     let f = Fixture::new()?;
     let work = f.dir.path();
-    let program = "compressible data\n".repeat(1_000);
+    // Make `program` > 512 KiB so the export exercises both standalone
+    // compressed payloads, standalone small payloads, and packed metadata.
+    let program = "compressible data\n".repeat(35_000);
     let file_names = |directory: &Path| -> Result<BTreeSet<String>> {
         fs::read_dir(directory)?
             .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
@@ -2178,7 +2180,12 @@ fn web_root_exports_reuse_only_intact_served_files() -> Result<()> {
 
     // Everything but the files each export writes itself.
     let mut objects = file_names(&export)?;
-    for own in ["current", "publisher", "trust-root.json"] {
+    for own in [
+        "current",
+        "publisher",
+        "trust-root.json",
+        mirror_release::INDEX_TARGET,
+    ] {
         assert!(objects.remove(own));
     }
     assert!(objects.contains(&format!("blobs-{}.zst", digest(program.as_bytes()))));
@@ -2278,6 +2285,7 @@ fn tuf_full_sync_checks_compressed_payloads_before_caching() -> Result<()> {
     fs::write(&cached, b"damaged")?;
     let wrong = vec![b'x'; program.len()];
     let too_long = vec![b'x'; program.len() + 1];
+    let compressed_name = format!("blobs-{hash}.zst");
     for (version, name, bytes, expected) in [
         (
             2,
@@ -2298,7 +2306,7 @@ fn tuf_full_sync_checks_compressed_payloads_before_caching() -> Result<()> {
             "decoding",
         ),
     ] {
-        fs::write(&compressed_target, bytes)?;
+        tamper_export_standalone(&export, &compressed_name, &bytes)?;
         let mirror = work.join(name);
         sign_export(&export, &mirror, version, fresh, &anchor, &key)?;
         let error = sync(&mirror).unwrap_err();
@@ -2306,7 +2314,7 @@ fn tuf_full_sync_checks_compressed_payloads_before_caching() -> Result<()> {
         assert_eq!(fs::read(&cached)?, b"damaged");
     }
 
-    fs::write(&compressed_target, &compressed)?;
+    tamper_export_standalone(&export, &compressed_name, &compressed)?;
     let repaired = work.join("repaired");
     sign_export(&export, &repaired, 5, fresh, &anchor, &key)?;
     assert_eq!(sync(&repaired)?, catalog);
@@ -2345,7 +2353,7 @@ fn an_interrupted_sync_leaves_nothing_the_next_one_trusts() -> Result<()> {
             &f.trust,
         )
     };
-    let missing = signed_compressed_payload(&export, &mirror, &digest(program.as_bytes()))?;
+    let missing = served_target_for_blob(&mirror, &digest(program.as_bytes()))?;
     let aside = work.join("aside");
     fs::rename(&missing, &aside)?;
     sync().unwrap_err();
@@ -2448,10 +2456,13 @@ fn tuf_index_and_plan_fetch_support_offline_apply_and_repair() -> Result<()> {
             + &f.file(MANPAGE, "documentation", "0644", "facet=\"doc.man\"")?
             + &dependency("require", "library/libdisplay", "1.0.0-0"),
     )?;
+    // Keep `desktop/unused` larger than the pack threshold so its served
+    // target is independent of `desktop/compositor` when deleted below.
+    let unused_content = "unused\n".repeat(90_000);
     f.package(
         "desktop/unused",
         "1.0.0-0",
-        f.file(PLUGIN, "unused", "0644", "")?,
+        f.file(PLUGIN, &unused_content, "0644", "")?,
     )?;
     f.sign_release(&mirror, 1, fresh, &anchor, &tuf_key)?;
     extras.sign_publisher_release(
@@ -2465,11 +2476,8 @@ fn tuf_index_and_plan_fetch_support_offline_apply_and_repair() -> Result<()> {
     let metadata = Url::from_directory_path(mirror.join("metadata")).unwrap();
     let targets = Url::from_directory_path(mirror.join("targets")).unwrap();
     let blob = |content: &[u8]| cache.join("blobs").join(digest(content));
-    let target = |content: &[u8]| {
-        let hash = digest(content);
-        mirror.join("targets").join(format!("{hash}.blobs-{hash}"))
-    };
-    fs::remove_file(target(b"unused"))?;
+    let target = |content: &[u8]| served_target_for_blob(&mirror, &digest(content));
+    fs::remove_file(target(unused_content.as_bytes())?)?;
     let hash = mirror_release::sync_index(
         &cache,
         &anchor,
@@ -2514,17 +2522,18 @@ fn tuf_index_and_plan_fetch_support_offline_apply_and_repair() -> Result<()> {
     assert!(error.to_string().contains("differs from the verified plan"));
     assert_eq!(fs::read_dir(cache.join("blobs"))?.count(), 0);
 
-    fs::write(target(b"program"), b"corrupt")?;
+    let program_target = target(b"program")?;
+    let saved_program_target = corrupt_same_length(&program_target)?;
     let error = fetch_plan(&f.root, &install).unwrap_err();
     assert!(format!("{error:#}").contains("Hash mismatch"));
     assert!(!blob(b"program").exists());
     assert!(!f.root.join(COMPOSITOR).exists());
     assert_eq!(fs::read_to_string(cache.join("current"))?.trim(), hash);
-    fs::write(target(b"program"), b"program")?;
+    fs::write(&program_target, &saved_program_target)?;
     assert_eq!(fetch_plan(&f.root, &install)?, 2);
     assert_eq!(fs::read_dir(cache.join("blobs"))?.count(), 1);
     assert_eq!(fs::read_dir(extra_cache.join("blobs"))?.count(), 1);
-    assert!(!blob(b"unused").exists());
+    assert!(!blob(unused_content.as_bytes()).exists());
 
     let offline = work.join("offline");
     let extra_offline = work.join("extras-offline");

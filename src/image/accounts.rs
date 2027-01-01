@@ -17,10 +17,13 @@
 //! 0 is always `root`.
 
 use std::{
-    cell::{Cell, RefCell},
     collections::HashMap,
     fs::File,
     io::Read,
+    sync::{
+        Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -50,16 +53,21 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+const MODE_BY_NAME: u8 = 0;
+const MODE_CREATOR: u8 = 1;
+const MODE_ADOPTING: u8 = 2;
+
 /// The name to ID mapping of one image root, shared by the roots opened
 /// beneath it. The database is read when first needed and read again
 /// whenever either file changes, for example after systemd-sysusers runs.
+///
+/// The creator-mapping and root-ID fast paths are lock-free so parallel
+/// verification and staging never contend on a mutex.
 pub(crate) struct Accounts {
     base: File,
-    creator: Cell<Option<(u32, u32)>>,
-    /// Root is adopting the creator's image, so files that an interrupted
-    /// adoption already handed to root read back as the creator's.
-    adopting: Cell<bool>,
-    database: RefCell<Option<Database>>,
+    mode: AtomicU8,
+    creator_ids: AtomicU64,
+    database: Mutex<Option<Database>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,37 +96,52 @@ impl Accounts {
     pub(crate) fn new(base: File) -> Self {
         Self {
             base,
-            creator: Cell::new(None),
-            adopting: Cell::new(false),
-            database: RefCell::new(None),
+            mode: AtomicU8::new(MODE_BY_NAME),
+            creator_ids: AtomicU64::new(0),
+            database: Mutex::new(None),
         }
+    }
+
+    fn pack_ids(uid: u32, gid: u32) -> u64 {
+        (u64::from(uid) << 32) | u64::from(gid)
+    }
+
+    fn unpack_ids(packed: u64) -> (u32, u32) {
+        ((packed >> 32) as u32, packed as u32)
     }
 
     /// Map every account to the unprivileged user that created the image.
     pub(crate) fn map_to_creator(&self, uid: u32, gid: u32) {
-        self.creator.set(Some((uid, gid)));
+        self.creator_ids
+            .store(Self::pack_ids(uid, gid), Ordering::Relaxed);
+        self.mode.store(MODE_CREATOR, Ordering::Release);
     }
 
     /// Map accounts as for the creator's image while root adopts it, also
     /// reading root's IDs back as `root`.
     pub(crate) fn adopt_from_creator(&self, uid: u32, gid: u32) {
-        self.map_to_creator(uid, gid);
-        self.adopting.set(true);
+        self.creator_ids
+            .store(Self::pack_ids(uid, gid), Ordering::Relaxed);
+        self.mode.store(MODE_ADOPTING, Ordering::Release);
     }
 
     /// Resolve names against the image's account database from now on.
     pub(crate) fn map_by_name(&self) {
-        self.creator.set(None);
-        self.adopting.set(false);
+        self.mode.store(MODE_BY_NAME, Ordering::Release);
     }
 
     /// The numeric IDs of an owner and group name.
     pub(crate) fn ids(&self, owner: &str, group: &str) -> Result<(u32, u32)> {
-        if let Some(creator) = self.creator.get() {
-            return Ok(creator);
+        if self.mode.load(Ordering::Acquire) != MODE_BY_NAME {
+            return Ok(Self::unpack_ids(self.creator_ids.load(Ordering::Relaxed)));
         }
-        let database = self.database()?;
-        let database = database.as_ref().expect("loaded account database");
+        // `root` is always 0 even before an account database exists; avoid
+        // locking or stating /etc/passwd and /etc/group on every root-owned file.
+        if owner == ROOT && group == ROOT {
+            return Ok((0, 0));
+        }
+        let mut guard = self.database.lock().unwrap();
+        let database = self.database(&mut guard)?;
         Ok((
             database.users.id(owner, FILES[0])?,
             database.groups.id(group, FILES[1])?,
@@ -127,8 +150,10 @@ impl Accounts {
 
     /// The owner and group names of numeric IDs.
     pub(crate) fn names(&self, uid: u32, gid: u32) -> Result<(String, String)> {
-        if let Some((owner, group)) = self.creator.get() {
-            let adopting = self.adopting.get();
+        let mode = self.mode.load(Ordering::Acquire);
+        if mode != MODE_BY_NAME {
+            let (owner, group) = Self::unpack_ids(self.creator_ids.load(Ordering::Relaxed));
+            let adopting = mode == MODE_ADOPTING;
             let name = |id: u32, expected: u32| {
                 if id == expected || (adopting && id == 0) {
                     ROOT.to_owned()
@@ -138,27 +163,28 @@ impl Accounts {
             };
             return Ok((name(uid, owner), name(gid, group)));
         }
-        let database = self.database()?;
-        let database = database.as_ref().expect("loaded account database");
+        // ID 0 is always `root`, avoiding locking or stat calls on root-owned files.
+        if uid == 0 && gid == 0 {
+            return Ok((ROOT.to_owned(), ROOT.to_owned()));
+        }
+        let mut guard = self.database.lock().unwrap();
+        let database = self.database(&mut guard)?;
         Ok((database.users.name(uid), database.groups.name(gid)))
     }
 
-    fn database(&self) -> Result<std::cell::Ref<'_, Option<Database>>> {
+    fn database<'a>(&self, cached: &'a mut Option<Database>) -> Result<&'a Database> {
         let stamps = [self.stamp(FILES[0].0)?, self.stamp(FILES[1].0)?];
-        if self
-            .database
-            .borrow()
+        if cached
             .as_ref()
             .is_none_or(|database| database.stamps != stamps)
         {
-            let database = Database {
+            *cached = Some(Database {
                 stamps,
                 users: self.table(FILES[0].0, 2)?,
                 groups: self.table(FILES[1].0, 2)?,
-            };
-            *self.database.borrow_mut() = Some(database);
+            });
         }
-        Ok(self.database.borrow())
+        Ok(cached.as_ref().expect("loaded account database"))
     }
 
     #[allow(clippy::unnecessary_cast)]

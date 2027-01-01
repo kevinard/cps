@@ -134,3 +134,89 @@ fn sign_export(
         PathExists::Fail,
     )
 }
+
+/// Locate the served file in `mirror/targets/` carrying `(kind, hash)` (whether
+/// standalone or inside a pack) by decoding the mirror's `objects.index.zst`.
+fn served_target_for_object(
+    mirror: &Path,
+    kind: mirror_release::ObjectKind,
+    hash: &str,
+) -> Result<PathBuf> {
+    let targets = mirror.join("targets");
+    let suffix = format!(".{}", mirror_release::INDEX_TARGET);
+    for entry in fs::read_dir(&targets)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(&suffix) {
+            let bytes = fs::read(entry.path())?;
+            let lookup = mirror_release::MirrorIndex::decode(&bytes)?.lookup()?;
+            let loc = lookup
+                .find(kind, hash)?
+                .with_context(|| format!("object {}/{hash} not in mirror index", kind.dir()))?;
+            let served = match loc {
+                mirror_release::ObjectLocation::Packed { pack_index, .. } => {
+                    lookup.index.packs[pack_index].served_name()
+                }
+                mirror_release::ObjectLocation::Standalone(idx) => {
+                    lookup.index.standalone[idx].served_name()
+                }
+            };
+            return Ok(targets.join(served));
+        }
+    }
+    anyhow::bail!(
+        "mirror {} has no {}",
+        mirror.display(),
+        mirror_release::INDEX_TARGET
+    )
+}
+
+fn served_target_for_blob(mirror: &Path, hash: &str) -> Result<PathBuf> {
+    served_target_for_object(mirror, mirror_release::ObjectKind::Blobs, hash)
+}
+
+/// Flip one byte in `path` while keeping its length identical so downloads fail
+/// hash verification rather than a short-download length check. Returns the
+/// original bytes for later restoration.
+fn corrupt_same_length(path: &Path) -> Result<Vec<u8>> {
+    let original = fs::read(path)?;
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    fs::write(path, damaged)?;
+    Ok(original)
+}
+
+/// Remove a standalone exported target and its entry from `export/objects.index.zst`.
+fn remove_export_standalone(export: &Path, target_name: &str) -> Result<()> {
+    fs::remove_file(export.join(target_name))?;
+    let idx_path = export.join(mirror_release::INDEX_TARGET);
+    let mut index = mirror_release::MirrorIndex::decode(&fs::read(&idx_path)?)?;
+    index.standalone.retain(|r| r.target_name() != target_name);
+    fs::write(&idx_path, index.encode()?)?;
+    Ok(())
+}
+
+/// Overwrite a standalone exported target and re-record its stored digest and
+/// length in `export/objects.index.zst`, simulating a mirror with valid TUF
+/// signatures over tampered target bytes.
+fn tamper_export_standalone(export: &Path, target_name: &str, bytes: &[u8]) -> Result<()> {
+    fs::write(export.join(target_name), bytes)?;
+    let idx_path = export.join(mirror_release::INDEX_TARGET);
+    let mut index = mirror_release::MirrorIndex::decode(&fs::read(&idx_path)?)?;
+    let rec = index
+        .standalone
+        .iter_mut()
+        .find(|r| r.target_name() == target_name)
+        .with_context(|| format!("standalone target {target_name} not in objects.index.zst"))?;
+    let new_hash = mirror_release::parse_hash_bytes(&digest(bytes))?;
+    let new_len = bytes.len() as u64;
+    rec.stored_sha256 = new_hash;
+    rec.stored_length = new_len;
+    if rec.kind == mirror_release::ObjectKind::Delta {
+        rec.obj_sha256 = new_hash;
+        rec.obj_length = new_len;
+    }
+    fs::write(&idx_path, index.encode()?)?;
+    Ok(())
+}

@@ -12,7 +12,7 @@ pub(crate) use git_snapshots::{assign_git_version, lock_snapshot_series};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read, Seek},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -655,22 +655,66 @@ fn publish_manifests(
     }
     let policy = read_publish_policy(repo, &catalog, true)?;
     prepare_objects(repo)?;
+    let repo_dir = crate::io_util::RepoDir::open(repo)?;
+    let proto_dir = crate::io_util::RepoDir::from_file(proto.as_file().try_clone()?);
+    // When publishing multiple plain manifests in one batch, ingest all blobs
+    // across every manifest in a single parallel sweep instead of per-manifest.
+    type PreStagedManifest = (BTreeMap<String, FileDigest>, BTreeSet<String>);
+    let mut pre_staged: Vec<Option<PreStagedManifest>> =
+        if manifests.len() > 1 && manifests.iter().all(|(_, ev)| ev.is_none()) {
+            let mut work: Vec<(usize, String, bool)> = Vec::new();
+            for (index, (manifest, _)) in manifests.iter().enumerate() {
+                let tmpfiles: BTreeSet<String> = manifest
+                    .systemd
+                    .iter()
+                    .filter(|effect| matches!(effect, SystemdAction::Tmpfiles(_)))
+                    .map(SystemdAction::path)
+                    .collect();
+                for path in manifest.payload_paths() {
+                    work.push((index, path.to_owned(), tmpfiles.contains(path)));
+                }
+            }
+            let stored = parallel::map_on(6, &work, |(index, path, is_tmpfiles)| {
+                let input = proto_dir
+                    .file(path)
+                    .with_context(|| format!("reading build output {path}"))?;
+                let (file, is_elf) = store_blob(repo, &repo_dir, &input, *is_tmpfiles, None)
+                    .with_context(|| format!("publishing {path}"))?;
+                Ok((*index, path.clone(), file, is_elf))
+            })?;
+            let mut per_manifest: Vec<Option<PreStagedManifest>> = (0..manifests.len())
+                .map(|_| Some((BTreeMap::new(), BTreeSet::new())))
+                .collect();
+            for (index, path, file, is_elf) in stored {
+                let (artifacts, elf_paths) = per_manifest[index].as_mut().unwrap();
+                if is_elf {
+                    elf_paths.insert(path.clone());
+                }
+                artifacts.insert(path, file);
+            }
+            per_manifest
+        } else {
+            (0..manifests.len()).map(|_| None).collect()
+        };
+
     let mut ids = Vec::with_capacity(manifests.len());
     let mut changed = false;
-    for (manifest, evidence) in manifests {
+    for ((manifest, evidence), staged) in manifests.into_iter().zip(pre_staged.iter_mut()) {
         let id = manifest.id();
         ensure!(
             !catalog.renames.contains_key(&manifest.name),
             "cannot publish {id} under a renamed package name"
         );
-        changed |= stage_manifest(
+        changed |= stage_manifest_with(
             repo,
+            &repo_dir,
             &mut catalog,
             proto,
             manifest,
             evidence,
             policy.as_ref(),
             source_cache,
+            staged.take(),
         )?;
         ids.push(id);
     }
@@ -695,6 +739,32 @@ fn stage_manifest(
     evidence: Option<&VerifiedBuild>,
     policy: Option<&PublicationPolicy>,
     source_cache: Option<&Root>,
+) -> Result<bool> {
+    let repo_dir = crate::io_util::RepoDir::open(repo)?;
+    stage_manifest_with(
+        repo,
+        &repo_dir,
+        catalog,
+        proto,
+        manifest,
+        evidence,
+        policy,
+        source_cache,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_manifest_with(
+    repo: &Path,
+    repo_dir: &crate::io_util::RepoDir,
+    catalog: &mut Catalog,
+    proto: &Root,
+    manifest: Manifest,
+    evidence: Option<&VerifiedBuild>,
+    policy: Option<&PublicationPolicy>,
+    source_cache: Option<&Root>,
+    pre_staged: Option<(BTreeMap<String, FileDigest>, BTreeSet<String>)>,
 ) -> Result<bool> {
     ensure!(
         source_cache.is_none() || policy.is_some_and(|policy| policy.archive_build_inputs),
@@ -729,38 +799,53 @@ fn stage_manifest(
             );
         }
     }
-    let tmpfiles: std::collections::BTreeSet<_> = manifest
-        .systemd
-        .iter()
-        .filter(|effect| matches!(effect, SystemdAction::Tmpfiles(_)))
-        .map(SystemdAction::path)
-        .collect();
-    let paths: Vec<_> = manifest.payload_paths().into_iter().collect();
-    let outputs = proto.as_file();
-    let artifacts = parallel::map(&paths, |&path| {
-        let expected = evidence
-            .map(|build| {
-                build
-                    .artifacts
-                    .get(path)
-                    .context("missing verified build output")
-            })
-            .transpose()?;
-        let input = Root::from_file(outputs.try_clone()?)?
-            .file(path)
-            .with_context(|| format!("reading build output {path}"))?;
-        let file = store_blob(repo, &input, tmpfiles.contains(path), expected)
-            .with_context(|| format!("publishing {path}"))?;
-        Ok((path.to_owned(), file))
-    })?
-    .into_iter()
-    .collect();
+    let (artifacts, elf_paths) = match pre_staged {
+        Some(pair) => pair,
+        None => {
+            let tmpfiles: std::collections::BTreeSet<_> = manifest
+                .systemd
+                .iter()
+                .filter(|effect| matches!(effect, SystemdAction::Tmpfiles(_)))
+                .map(SystemdAction::path)
+                .collect();
+            let paths: Vec<_> = manifest.payload_paths().into_iter().collect();
+            let proto_dir = crate::io_util::RepoDir::from_file(proto.as_file().try_clone()?);
+            let stored = parallel::map_on(6, &paths, |&path| {
+                let expected = evidence
+                    .map(|build| {
+                        build
+                            .artifacts
+                            .get(path)
+                            .context("missing verified build output")
+                    })
+                    .transpose()?;
+                let input = proto_dir
+                    .file(path)
+                    .with_context(|| format!("reading build output {path}"))?;
+                let (file, is_elf) =
+                    store_blob(repo, repo_dir, &input, tmpfiles.contains(path), expected)
+                        .with_context(|| format!("publishing {path}"))?;
+                Ok((path.to_owned(), file, is_elf))
+            })?;
+            let mut artifacts = BTreeMap::new();
+            let mut elf_paths = BTreeSet::new();
+            for (path, file, is_elf) in stored {
+                if is_elf {
+                    elf_paths.insert(path.clone());
+                }
+                artifacts.insert(path, file);
+            }
+            (artifacts, elf_paths)
+        }
+    };
     // Generated ELF declarations come from the stored blobs, the bytes that
     // the catalog publishes.
-    let blobs = Root::open(repo)?;
-    let manifest = crate::generate::elf::published_manifest(manifest, &artifacts, |_, file| {
-        blobs.file(&format!("blobs/{}", file.sha256))
-    })?;
+    let manifest = crate::generate::elf::published_manifest_with_filter(
+        manifest,
+        &artifacts,
+        |path| elf_paths.contains(path),
+        |_, file| repo_dir.file(&format!("blobs/{}", file.sha256)),
+    )?;
     let unchanged_manifest = if let Some(existing) = catalog.entries.get(&id) {
         let previous = read_package(repo, &catalog.publisher, &id, existing)?;
         ensure!(
@@ -1149,68 +1234,184 @@ fn read_publish_policy(
 static VERIFIED_BLOBS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
     std::sync::LazyLock::new(Default::default);
 
+const SMALL_BLOB_IN_MEMORY: u64 = 256 * 1024;
+
 fn store_blob(
     repo: &Path,
+    repo_dir: &crate::io_util::RepoDir,
     mut input: &File,
     validate_tmpfiles: bool,
     expected: Option<&FileDigest>,
-) -> Result<FileDigest> {
+) -> Result<(FileDigest, bool)> {
+    use std::io::Write as _;
+
+    let input_len = input.metadata()?.len();
     let limit = expected.map_or(u64::MAX, |file| file.size.saturating_add(1));
     if let Some(file) = expected {
-        ensure!(
-            input.metadata()?.len() == file.size,
-            "attested payload length mismatch"
-        );
+        ensure!(input_len == file.size, "attested payload length mismatch");
     }
-    let mut hasher = sha2::Sha256::default();
-    let size = io::copy(&mut (&mut input).take(limit), &mut hasher)?;
-    let hash = hex::encode(sha2::Digest::finalize(hasher));
+    let parent = repo.join("blobs");
+
+    // Fast path for small blobs (<= 256 KiB): read + hash in memory first so we
+    // never force Btrfs dirty-page writebacks via `ioctl_ficlone` and avoid
+    // creating tempfiles for already-stored blobs.
+    if input_len <= SMALL_BLOB_IN_MEMORY {
+        let mut bytes = Vec::with_capacity(input_len as usize);
+        (&mut input)
+            .take(SMALL_BLOB_IN_MEMORY.saturating_add(1).min(limit))
+            .read_to_end(&mut bytes)?;
+        let size = bytes.len() as u64;
+        if size <= SMALL_BLOB_IN_MEMORY {
+            let is_elf = bytes.len() >= 4 && &bytes[..4] == object::elf::ELFMAG.as_slice();
+            let hash = digest(&bytes);
+            ensure!(
+                expected.is_none_or(|file| file.size == size && file.sha256 == hash),
+                "attested payload digest mismatch"
+            );
+            if validate_tmpfiles {
+                ensure!(
+                    size <= TMPFILES_LIMIT,
+                    "tmpfiles payload exceeds {TMPFILES_LIMIT} bytes"
+                );
+                systemd::validate_tmpfiles(&bytes)?;
+            }
+            let rel = format!("blobs/{hash}");
+            let path = parent.join(&hash);
+            let exists = repo_dir.exists(&rel);
+            let already_verified = exists
+                && VERIFIED_BLOBS
+                    .lock()
+                    .is_ok_and(|verified| verified.contains(&path));
+            if !already_verified {
+                let intact = if exists {
+                    match repo_dir.optional_file(&rel)? {
+                        Some(existing) => {
+                            existing.metadata()?.len() == size
+                                && digest_reader(existing.take(size.saturating_add(1)))? == hash
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if !intact {
+                    let mut temp = NamedTempFile::new_in(&parent)?;
+                    temp.write_all(&bytes)?;
+                    temp.persist(&path)?;
+                }
+                if let Ok(mut verified) = VERIFIED_BLOBS.lock() {
+                    verified.insert(path);
+                }
+            }
+            return Ok((FileDigest { sha256: hash, size }, is_elf));
+        }
+        // File grew past SMALL_BLOB_IN_MEMORY between stat and read; rewind and stream.
+        use std::io::Seek as _;
+        input.rewind()?;
+    }
+
+    let mut temp = NamedTempFile::new_in(&parent)?;
+    // For large files (> 256 KiB) on the same CoW filesystem, reflink first so
+    // we write zero data blocks and verify the private copy in a single pass.
+    let mut is_elf = false;
+    let mut tmpfiles_buf = validate_tmpfiles.then(Vec::new);
+    let (size, hash) = if rustix::fs::ioctl_ficlone(temp.as_file(), input).is_ok() {
+        let copied_len = temp.as_file().metadata()?.len();
+        ensure!(copied_len <= limit, "attested payload length mismatch");
+        let mut reader = temp.as_file_mut().take(limit);
+        let mut hasher = sha2::Sha256::default();
+        let mut total = 0u64;
+        crate::io_util::with_io_buf(|buf| -> Result<()> {
+            loop {
+                match reader.read(buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => {
+                        let chunk = &buf[..count];
+                        if total == 0 && count >= 4 && &chunk[..4] == object::elf::ELFMAG.as_slice()
+                        {
+                            is_elf = true;
+                        }
+                        if let Some(out) = tmpfiles_buf.as_mut() {
+                            ensure!(
+                                (out.len() + count) as u64 <= TMPFILES_LIMIT,
+                                "tmpfiles payload exceeds {TMPFILES_LIMIT} bytes"
+                            );
+                            out.extend_from_slice(chunk);
+                        }
+                        sha2::Digest::update(&mut hasher, chunk);
+                        total += count as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })?;
+        (total, hex::encode(sha2::Digest::finalize(hasher)))
+    } else {
+        // Single pass: read once, hash the exact bytes written to `temp`.
+        let mut reader = (&mut input).take(limit);
+        let mut hasher = sha2::Sha256::default();
+        let mut total = 0u64;
+        crate::io_util::with_io_buf(|buf| -> Result<()> {
+            loop {
+                match reader.read(buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => {
+                        let chunk = &buf[..count];
+                        if total == 0 && count >= 4 && &chunk[..4] == object::elf::ELFMAG.as_slice()
+                        {
+                            is_elf = true;
+                        }
+                        if let Some(out) = tmpfiles_buf.as_mut() {
+                            ensure!(
+                                (out.len() + count) as u64 <= TMPFILES_LIMIT,
+                                "tmpfiles payload exceeds {TMPFILES_LIMIT} bytes"
+                            );
+                            out.extend_from_slice(chunk);
+                        }
+                        sha2::Digest::update(&mut hasher, chunk);
+                        temp.write_all(chunk)?;
+                        total += count as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })?;
+        (total, hex::encode(sha2::Digest::finalize(hasher)))
+    };
     ensure!(
         expected.is_none_or(|file| file.size == size && file.sha256 == hash),
         "attested payload digest mismatch"
     );
-    if validate_tmpfiles {
-        input.rewind()?;
-        let mut bytes = Vec::new();
-        (&mut input)
-            .take(TMPFILES_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= TMPFILES_LIMIT && digest(&bytes) == hash,
-            "tmpfiles payload exceeds {TMPFILES_LIMIT} bytes or changed while publishing"
-        );
+    if let Some(bytes) = tmpfiles_buf {
         systemd::validate_tmpfiles(&bytes)?;
     }
-    let parent = repo.join("blobs");
+    let rel = format!("blobs/{hash}");
     let path = parent.join(&hash);
-    let intact = || -> Result<bool> {
-        if VERIFIED_BLOBS
+    let exists = repo_dir.exists(&rel);
+    let already_verified = exists
+        && VERIFIED_BLOBS
             .lock()
-            .is_ok_and(|verified| verified.contains(&path))
-        {
-            return Ok(true);
-        }
-        let Ok(existing) = Root::open(repo)?.file(&format!("blobs/{hash}")) else {
-            return Ok(false);
+            .is_ok_and(|verified| verified.contains(&path));
+    if !already_verified {
+        let intact = if exists {
+            match repo_dir.optional_file(&rel)? {
+                Some(existing) => {
+                    existing.metadata()?.len() == size
+                        && digest_reader(existing.take(size.saturating_add(1)))? == hash
+                }
+                None => false,
+            }
+        } else {
+            false
         };
-        Ok(existing.metadata()?.len() == size
-            && digest_reader(existing.take(size.saturating_add(1)))? == hash)
-    };
-    // A damaged blob at this digest is replaced with the verified payload.
-    if !(path.try_exists()? && intact()?) {
-        input.rewind()?;
-        let mut temp = NamedTempFile::new_in(&parent)?;
-        io::copy(&mut (&mut input).take(limit), &mut temp)?;
-        temp.as_file_mut().rewind()?;
-        // The proto file could change between the two reads.
-        ensure!(
-            digest_reader(temp.as_file_mut())? == hash,
-            "payload changed while publishing"
-        );
-        temp.persist(&path)?;
+        if !intact {
+            temp.persist(&path)?;
+        }
+        if let Ok(mut verified) = VERIFIED_BLOBS.lock() {
+            verified.insert(path);
+        }
     }
-    if let Ok(mut verified) = VERIFIED_BLOBS.lock() {
-        verified.insert(path);
-    }
-    Ok(FileDigest { sha256: hash, size })
+    Ok((FileDigest { sha256: hash, size }, is_elf))
 }

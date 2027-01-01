@@ -65,11 +65,7 @@ pub(super) fn read_checkpoint(
 }
 
 fn read_primary<'a>(db: &Connection, state: &'a State) -> Result<Option<(Catalog, &'a str)>> {
-    let primary = &state.publishers.as_slice()[0];
-    let point = state.settings.catalog_checkpoints.get(&primary.name);
-    point
-        .map(|point| Ok((read_checkpoint(db, primary, point)?, point.catalog.as_str())))
-        .transpose()
+    read_primary_parts(db, &state.settings, &state.publishers)
 }
 
 pub(super) fn profile(
@@ -91,7 +87,9 @@ pub(super) fn profile(
 }
 
 impl super::Image {
-    /// Authenticate one committed package against its archived signed catalog.
+    /// Authenticate one committed package against its archived signed catalog,
+    /// including the primary signed release profile and companion pin when the
+    /// image follows a release profile.
     pub(crate) fn require_catalog_admission(
         &self,
         name: &str,
@@ -103,11 +101,39 @@ impl super::Image {
             .get(&installed.published.manifest.publisher)
             .context("missing installed publisher")?;
         let settings = self.settings()?;
+        let signed = if let Some(profile_name) = publishers.release_profile() {
+            let (mut primary_catalog, primary_hash) =
+                read_primary_parts(&self.db, &settings, &publishers)?
+                    .context("missing primary publisher's catalog checkpoint")?;
+            let signed_profile = profile(
+                &mut primary_catalog,
+                primary_hash,
+                profile_name,
+                &publishers,
+                &settings,
+            )?;
+            if publishers.as_slice()[0].name == publisher.name {
+                primary_catalog.check_installed(&installed.published)?;
+                return Ok(());
+            }
+            Some(signed_profile)
+        } else {
+            None
+        };
         let checkpoint = settings
             .catalog_checkpoints
             .get(&publisher.name)
             .context("missing installed publisher's catalog checkpoint")?;
-        read_checkpoint(&self.db, publisher, checkpoint)?.check_installed(&installed.published)?;
+        let catalog = read_checkpoint(&self.db, publisher, checkpoint)?;
+        if let Some(pin) = signed.as_ref().and_then(|profile| {
+            profile
+                .companions
+                .iter()
+                .find(|pin| pin.publisher == publisher.name)
+        }) {
+            pin.check_archive(&catalog, &checkpoint.catalog)?;
+        }
+        catalog.check_installed(&installed.published)?;
         Ok(())
     }
 
@@ -155,46 +181,35 @@ pub(super) fn read_applied<'a>(
     Ok(Some((catalog, &point.catalog)))
 }
 
-fn check_installed(catalog: &Catalog, publisher: &Publisher, state: &State) -> Result<()> {
-    for package in state.installed.values().map(|package| &package.published) {
-        if package.manifest.publisher == publisher.name {
-            catalog.check_installed(package).with_context(|| {
-                format!(
-                    "checking archived catalog admission for {}",
-                    package.manifest.id()
-                )
-            })?;
-        }
-    }
-    Ok(())
+pub(super) fn verify(db: &Connection, state: &State) -> Result<()> {
+    verify_parts(db, &state.settings, &state.publishers, &state.installed)
 }
 
-pub(super) fn verify(db: &Connection, state: &State) -> Result<()> {
-    let mut publishers = state.publishers.as_slice();
-    let signed = if let Some(name) = state.publishers.release_profile()
-        && let Some((mut catalog, hash)) = read_primary(db, state)?
+pub(super) fn verify_parts(
+    db: &Connection,
+    settings: &Settings,
+    publishers_cfg: &Publishers,
+    installed: &std::collections::BTreeMap<String, Installed>,
+) -> Result<()> {
+    let mut publishers = publishers_cfg.as_slice();
+    let signed = if let Some(name) = publishers_cfg.release_profile()
+        && let Some((mut catalog, hash)) = read_primary_parts(db, settings, publishers_cfg)?
     {
-        check_installed(&catalog, &publishers[0], state)?;
+        check_installed_parts(&catalog, &publishers[0], installed)?;
         publishers = &publishers[1..];
-        Some(profile(
-            &mut catalog,
-            hash,
-            name,
-            &state.publishers,
-            &state.settings,
-        )?)
+        Some(profile(&mut catalog, hash, name, publishers_cfg, settings)?)
     } else {
         None
     };
-    for package in state.installed.values() {
+    for package in installed.values() {
         let publisher = &package.published.manifest.publisher;
         ensure!(
-            state.settings.catalog_checkpoints.contains_key(publisher),
+            settings.catalog_checkpoints.contains_key(publisher),
             "missing catalog checkpoint for installed publisher {publisher}"
         );
     }
     for publisher in publishers {
-        let point = state.settings.catalog_checkpoints.get(&publisher.name);
+        let point = settings.catalog_checkpoints.get(&publisher.name);
         let pin = signed.as_ref().and_then(|profile| {
             profile
                 .companions
@@ -213,7 +228,37 @@ pub(super) fn verify(db: &Connection, state: &State) -> Result<()> {
         if let Some(pin) = pin {
             pin.check_archive(&catalog, &point.catalog)?;
         }
-        check_installed(&catalog, publisher, state)?;
+        check_installed_parts(&catalog, publisher, installed)?;
+    }
+    Ok(())
+}
+
+fn read_primary_parts<'a>(
+    db: &Connection,
+    settings: &'a Settings,
+    publishers: &Publishers,
+) -> Result<Option<(Catalog, &'a str)>> {
+    let primary = &publishers.as_slice()[0];
+    let point = settings.catalog_checkpoints.get(&primary.name);
+    point
+        .map(|point| Ok((read_checkpoint(db, primary, point)?, point.catalog.as_str())))
+        .transpose()
+}
+
+fn check_installed_parts(
+    catalog: &Catalog,
+    publisher: &Publisher,
+    installed: &std::collections::BTreeMap<String, Installed>,
+) -> Result<()> {
+    for package in installed.values().map(|package| &package.published) {
+        if package.manifest.publisher == publisher.name {
+            catalog.check_installed(package).with_context(|| {
+                format!(
+                    "checking archived catalog admission for {}",
+                    package.manifest.id()
+                )
+            })?;
+        }
     }
     Ok(())
 }
