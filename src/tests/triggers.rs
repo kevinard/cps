@@ -67,14 +67,10 @@ package "desktop/glib" publisher="canopa" version="2.86.0-0" {
         ),
         (
             output,
-            r#"output "usr/lib/sysimage/cps/cache""#,
+            r#"output ".cps/cache""#,
             "covers reserved image state",
         ),
-        (
-            output,
-            r#"output "usr/lib/cache""#,
-            "outside usr, usr/lib, usr/lib/sysimage",
-        ),
+        (output, r#"output "usr/lib/cache""#, "outside usr, usr/lib"),
         (output, r#"output "var/cache/fontconfig""#, "is under /var"),
         (
             r#"watch "usr/share/glib-2.0/schemas/*.xml""#,
@@ -1154,21 +1150,21 @@ fn triggers_run_beside_a_mount_point_in_the_image() -> Result<()> {
 /// The body of [`triggers_run_beside_a_mount_point_in_the_image`], which
 /// runs it in a user and mount namespace so that it can mount. Offline
 /// images refuse mounts, so it runs the trigger as a live change reaches it.
+/// A `/usr` on another filesystem is refused, since staged files could not be
+/// renamed into it.
 #[test]
 #[ignore = "triggers_run_beside_a_mount_point_in_the_image runs it in a namespace"]
 fn mount_point_worker() -> Result<()> {
     let f = running_fixture()?;
     let (install, _, _, next) = with_states(&f.root, install(&["test/index", "test/a"]))?;
     apply(&f.root, &install)?;
+    let mount_tmpfs = |path| {
+        let flags = rustix::mount::MountFlags::empty();
+        rustix::mount::mount("none", path, "tmpfs", flags, None)
+    };
     let mount = f.root.join("cps");
     fs::create_dir(&mount)?;
-    rustix::mount::mount(
-        "none",
-        &mount,
-        "tmpfs",
-        rustix::mount::MountFlags::empty(),
-        None,
-    )?;
+    mount_tmpfs(&mount)?;
     // Unmount before the fixture is removed, which a mount point would block.
     let _mounted = Unmount(&mount);
     fs::write(f.root.join(MOUNTED_SENTINEL), "")?;
@@ -1182,6 +1178,19 @@ fn mount_point_worker() -> Result<()> {
         crate::triggers::Sandbox::default(),
     )?;
     assert_eq!(run_count(&f, INDEX_RUNS)?, 2);
+    drop(image);
+
+    let usr = f.root.join("usr");
+    mount_tmpfs(&usr)?;
+    let _mounted_usr = Unmount(&usr);
+    let Err(error) = crate::image::Image::open_for_apply(&f.root) else {
+        panic!("opened an image whose /usr is a separate filesystem");
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("/usr must be on the image's own filesystem"),
+        "{message}"
+    );
     Ok(())
 }
 

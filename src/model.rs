@@ -89,19 +89,13 @@ pub(crate) fn under_var(path: &str) -> bool {
 
 /// Check a path that a package action names.
 ///
-/// Packages cannot ship the reserved `.cps` tree, the CPS image state, or
-/// anything at or below `var`. A mounted `/var` is outside the image's
-/// filesystem, so CPS could not write there, and the mount point must stay
-/// empty in every boot environment.
+/// Packages cannot ship the CPS image state or anything at or below `var`. A
+/// mounted `/var` is outside the image's filesystem, so CPS could not write
+/// there, and the mount point must stay empty in every boot environment.
 pub(crate) fn validate_package_path(path: &str) -> Result<()> {
     validate_path(path)?;
     ensure!(
-        path.split('/').next() != Some(".cps"),
-        "reserved image path {path}"
-    );
-    let state = crate::image::STATE_DIRECTORY;
-    ensure!(
-        path != state && !path.starts_with(&format!("{state}/")),
+        path.split('/').next() != Some(crate::image::STATE_DIRECTORY),
         "reserved image state path {path}"
     );
     ensure!(!under_var(path), "{path} is under /var: {VAR_ADVICE}");

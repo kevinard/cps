@@ -13,7 +13,7 @@ const PRESERVED: &str = "etc/canopa/preserved.conf";
 const STABLE: &str = "etc/canopa/stable.conf";
 const VENDOR: &str = "etc/canopa/vendor.conf";
 const REMOVED: &str = "etc/canopa/removed.conf";
-const STASH: &str = "usr/lib/sysimage/cps/config-updates/etc-merge/2";
+const STASH: &str = ".cps/config-updates/etc-merge/2";
 const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nbin:x:1:1::/:/usr/bin/nologin\n";
 
 fn package(f: &Fixture, version: &str, vendor: &str) -> Result<()> {
@@ -129,10 +129,7 @@ fn read(root: &Path, path: &str) -> Result<String> {
 fn check_merged(f: &Fixture, trial: &Path) -> Result<()> {
     assert_eq!(read(trial, PRESERVED)?, "local edit");
     assert_eq!(
-        read(
-            trial,
-            &format!("usr/lib/sysimage/cps/config-updates/2/{PRESERVED}")
-        )?,
+        read(trial, &format!(".cps/config-updates/2/{PRESERVED}"))?,
         "vendor two"
     );
     assert_eq!(read(trial, STABLE)?, "local stable");
@@ -184,7 +181,7 @@ fn check_merged(f: &Fixture, trial: &Path) -> Result<()> {
         saved,
         [(2, VENDOR.to_owned()), (2, "etc/hostname".to_owned())]
     );
-    assert!(!trial.join("usr/lib/sysimage/cps/etc-merge").exists());
+    assert!(!trial.join(".cps/etc-merge").exists());
     Ok(())
 }
 
@@ -192,7 +189,7 @@ fn check_merged(f: &Fixture, trial: &Path) -> Result<()> {
 fn shutdown_merge_carries_local_changes_into_the_staged_root() -> Result<()> {
     let (f, trials) = prepare(1)?;
     let trial = &trials[0];
-    let base = trial.join("usr/lib/sysimage/cps").join(etc_merge::BASE);
+    let base = trial.join(".cps").join(etc_merge::BASE);
     assert_eq!(fs::metadata(&base)?.mode() & 0o777, 0o600);
     let staged = tree(trial)?;
 
@@ -327,7 +324,7 @@ fn shutdown_merge_needs_a_base_and_a_running_etc() -> Result<()> {
     assert!(format!("{error:#}").contains("no /etc"), "{error:#}");
     drop(image);
     assert_eq!(tree(trial)?, staged);
-    fs::remove_file(trial.join("usr/lib/sysimage/cps").join(etc_merge::BASE))?;
+    fs::remove_file(trial.join(".cps").join(etc_merge::BASE))?;
     assert!(merge(&f, trial, |_| Ok(()))?.is_none());
     assert_eq!(tree(trial)?, staged);
     Ok(())
@@ -359,7 +356,7 @@ fn a_trial_waiting_for_its_etc_merge_is_not_healthy() -> Result<()> {
         "{findings:?}"
     );
     // A completed merge for the trial's revision satisfies the requirement.
-    let state = f.root.join("usr/lib/sysimage/cps");
+    let state = f.root.join(".cps");
     let report = crate::boot::EtcMergeReport {
         revision: image.settings()?.revision,
         ..Default::default()

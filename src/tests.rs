@@ -1400,7 +1400,7 @@ fn boot_environment_keeps_its_own_image_state() -> Result<()> {
         },
     )?;
     apply(&f.root, &install)?;
-    let database = "usr/lib/sysimage/cps/state.sqlite";
+    let database = ".cps/state.sqlite";
     let base_state = fs::read(f.root.join(database))?;
 
     f.package(name, "2.0.0-0", f.file(COMPOSITOR, "trial", "0755", "")?)?;
@@ -1410,7 +1410,6 @@ fn boot_environment_keeps_its_own_image_state() -> Result<()> {
     assert_eq!(fs::read(f.root.join(database))?, base_state);
     assert_ne!(fs::read(staged.join(database))?, base_state);
     for (root, payload) in [(&f.root, "previous"), (&staged, "trial")] {
-        assert!(!root.join(".cps").exists());
         assert_eq!(fs::read_to_string(root.join(COMPOSITOR))?, payload);
         assert!(crate::verify_pristine(root)?.is_empty());
     }
@@ -1428,11 +1427,11 @@ fn boot_environment_keeps_its_own_image_state() -> Result<()> {
 }
 
 #[test]
-fn images_keep_state_in_usr_and_start_with_an_empty_var_mount_point() -> Result<()> {
+fn images_keep_state_outside_usr_and_start_with_an_empty_var_mount_point() -> Result<()> {
     let f = Fixture::new()?;
     f.create()?;
     let var = f.root.join("var");
-    assert!(f.root.join("usr/lib/sysimage/cps/state.sqlite").is_file());
+    assert!(f.root.join(".cps/state.sqlite").is_file());
     assert!(var.is_dir() && fs::read_dir(&var)?.next().is_none());
     assert!(crate::verify_pristine(&f.root)?.is_empty());
 
@@ -1466,7 +1465,7 @@ fn images_keep_state_in_usr_and_start_with_an_empty_var_mount_point() -> Result<
     fs::create_dir_all(busy.join("var/log"))?;
     let error = create(&busy).unwrap_err();
     assert!(format!("{error:#}").contains("requires an empty directory"));
-    assert!(!busy.join("usr").exists());
+    assert!(!busy.join(".cps").exists());
     Ok(())
 }
 
@@ -1743,7 +1742,7 @@ build architecture="x86_64" epoch=1700000000 {{
     assert!(audit.failures.is_empty());
 
     {
-        let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+        let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
         assert_eq!(
             db.execute("UPDATE build_receipts SET envelope=x'00'", [])?,
             1
@@ -1760,7 +1759,7 @@ build architecture="x86_64" epoch=1700000000 {{
         },
     )?;
     assert_eq!(apply(&f.root, &remove)?, 2);
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     let count: u32 = db.query_row("SELECT count(*) FROM build_receipts", [], |row| row.get(0))?;
     assert_eq!(count, 0);
     Ok(())
@@ -3616,7 +3615,7 @@ fn rejects_development_journals_and_verifies_completed_transactions() -> Result<
         &install,
         COMPOSITOR,
     )?;
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     let journal: String =
         db.query_row("SELECT data FROM pending WHERE id=1", [], |row| row.get(0))?;
     let journal: serde_json::Value = serde_json::from_str(&journal)?;
@@ -3837,10 +3836,7 @@ fn install_upgrade_and_resume_offline() -> Result<()> {
         "administrator edit"
     );
     assert_eq!(
-        fs::read_to_string(
-            f.root
-                .join(format!("usr/lib/sysimage/cps/config-updates/3/{CONFIG}"))
-        )?,
+        fs::read_to_string(f.root.join(format!(".cps/config-updates/3/{CONFIG}")))?,
         "vendor config 2"
     );
     assert!(!f.root.join(MANPAGE).exists());
@@ -3937,10 +3933,7 @@ fn reconciles_preserved_config_metadata_atomically() -> Result<()> {
     assert_eq!(fs::read_to_string(&alias)?, LOCAL);
     // The replaced inode stays staged under its digest until the commit, so
     // an abort can restore the local configuration.
-    let retained = f
-        .root
-        .join("usr/lib/sysimage/cps/stage")
-        .join(digest(LOCAL.as_bytes()));
+    let retained = f.root.join(".cps/stage").join(digest(LOCAL.as_bytes()));
     assert_eq!(fs::read_to_string(&retained)?, LOCAL);
 
     fs::rename(&f.repo, f.repo.with_extension("offline"))?;
@@ -4371,7 +4364,7 @@ fn rejects_the_old_image_state_layout_and_format() -> Result<()> {
     f.package("test/pkg", "1.0.0-0", String::new())?;
     assert!(crate::create_configured_image(&f.root, &config).is_err());
     f.create()?;
-    let state_dir = f.root.join("usr/lib/sysimage/cps");
+    let state_dir = f.root.join(".cps");
     assert_eq!(
         crate::image::Image::open_query(&f.root)?.settings()?.format,
         1
@@ -4395,8 +4388,6 @@ fn rejects_the_old_image_state_layout_and_format() -> Result<()> {
         panic!("accepted a development image database without an application ID");
     };
     assert!(format!("{error:#}").contains("unsupported image database layout"));
-    fs::rename(state_dir, f.root.join(".cps"))?;
-    assert!(verify(&f.root).is_err());
     Ok(())
 }
 
@@ -4846,7 +4837,7 @@ fn image_state_that_another_user_could_change_is_refused() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new()?;
     f.create()?;
-    let state = f.root.join("usr/lib/sysimage/cps");
+    let state = f.root.join(".cps");
     let refused = |expected: &str| {
         let Err(error) = crate::image::Image::open_query(&f.root) else {
             panic!("opened an image whose state {expected}");
@@ -4864,7 +4855,7 @@ fn image_state_that_another_user_could_change_is_refused() -> Result<()> {
         fs::Permissions::from_mode(0o644),
     )?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o777))?;
-    refused("/usr/lib/sysimage/cps is writable by its group or by other users");
+    refused("/.cps is writable by its group or by other users");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
     std::os::unix::fs::symlink("state.sqlite", state.join("state.sqlite-wal"))?;
     refused("state.sqlite-wal is not a regular file");
@@ -5056,7 +5047,7 @@ fn transactions_record_fingerprints_that_quick_verification_trusts() -> Result<(
     assert!(crate::verify_quick(&f.root)?.is_empty());
 
     // Quick verification believes a matching record instead of hashing.
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     let tamper = |sha256: &str| {
         db.execute(
             "UPDATE files SET sha256=?1 WHERE path='usr/share/one'",
@@ -5120,7 +5111,7 @@ fn copied_roots_do_not_trust_the_source_fingerprints() -> Result<()> {
         .arg(&copy)
         .status()?;
     assert!(status.success());
-    let db = rusqlite::Connection::open(copy.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(copy.join(".cps/state.sqlite"))?;
     let changed = db.execute(
         "UPDATE files SET sha256=?1 WHERE path='usr/share/one'",
         [digest(b"other")],
@@ -5170,7 +5161,7 @@ fn journal_records_only_changes_to_the_committed_state() -> Result<()> {
         &saved,
         "usr/share/two",
     )?;
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     let original: String =
         db.query_row("SELECT data FROM pending WHERE id=1", [], |row| row.get(0))?;
     let journal: serde_json::Value = serde_json::from_str(&original)?;

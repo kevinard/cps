@@ -82,8 +82,7 @@ reject 'Btrfs subvolume identity differs' "$base"
 $bb cat /run/original-entry > "$entry"
 
 $bb mkfifo /run/release-destroy
-state_dir=usr/lib/sysimage/cps
-if [ -d /volume/@/.cps ]; then state_dir=.cps; fi
+state_dir=.cps
 flock --shared "/volume/@/$state_dir/lock" sh -c ': > /run/destroy-locked; read released < /run/release-destroy' &
 holding=$!
 while [ ! -e /run/destroy-locked ]; do $bb sleep 0.01; done

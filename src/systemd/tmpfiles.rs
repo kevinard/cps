@@ -168,7 +168,7 @@ fn beneath(path: &[String], prefix: &str) -> bool {
 
 /// Where a tmpfiles path lands in the root. `systemd-tmpfiles --root` follows
 /// the root's symlinks, with absolute targets taken from the root, so a rule
-/// for `/lib/sysimage/cps/x` or for `/srv/x`, when `/srv` links to `/var/srv`,
+/// for `/srv/x`, when `/srv` links to `/var/srv`,
 /// writes beneath a prefix that its text does not name. `links` holds the
 /// symlinks that earlier rules of the same run create. The path has no
 /// specifiers left; [`TmpfilesRule::parse`] expanded or refused them.
@@ -329,11 +329,11 @@ mod tests {
     fn tmpfiles_rules_cannot_reach_excluded_trees_through_symlinks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let top = dir.path();
-        fs::create_dir_all(top.join("usr/lib/sysimage/cps"))?;
+        fs::create_dir_all(top.join(".cps"))?;
         fs::create_dir_all(top.join("usr/share/factory"))?;
         fs::create_dir_all(top.join("var"))?;
         fs::create_dir_all(top.join("etc"))?;
-        std::os::unix::fs::symlink("usr/lib", top.join("lib"))?;
+        std::os::unix::fs::symlink(".cps", top.join("state"))?;
         std::os::unix::fs::symlink("var/srv", top.join("srv"))?;
         std::os::unix::fs::symlink("/var/opt", top.join("opt"))?;
         std::os::unix::fs::symlink("../var/log/app.log", top.join("etc/app.log"))?;
@@ -343,7 +343,7 @@ mod tests {
             L /etc/app.log - - - - /var/log/app.log\n\
             L /etc/cache - - - - /var/cache\n\
             d /var/lib/example 0755 - - -\n\
-            d /lib/sysimage/cps/stage 0755 - - -\n\
+            d /state/stage 0755 - - -\n\
             d /srv/www 0755 - - -\n\
             d /opt/app 0755 - - -\n\
             f /etc/app.log 0644 - - -\n\
@@ -359,7 +359,7 @@ mod tests {
         // A running root keeps /var, and still never writes the CPS state.
         let kept = filter_tmpfiles(&root, rules, true)?;
         assert!(kept.contains("d /srv/www") && kept.contains("d /etc/cache/app"));
-        assert!(!kept.contains("sysimage"));
+        assert!(!kept.contains("/state"));
 
         // A copy that creates a tree hides where the paths inside it lead.
         let error =

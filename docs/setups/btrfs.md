@@ -217,9 +217,9 @@ it to the front of `BootOrder`.
 
 ## Share /var between boot environments
 
-Packages never ship files in `/var` and CPS keeps its database inside
-`/usr/lib/sysimage/cps`, so `/var` holds purely machine-local state (logs,
-databases, mirror caches). Keep it on a sibling subvolume mounted at `/var`:
+Packages never ship files in `/var` and CPS keeps its database in `/.cps`, so
+`/var` holds purely machine-local state (logs, databases, mirror caches). Keep
+it on a sibling subvolume mounted at `/var`:
 
 ```sh
 mount -t btrfs -o subvolid=5 /dev/mapper/root /cps

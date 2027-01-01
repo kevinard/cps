@@ -21,11 +21,11 @@ encounters; the second covers packaging, builds, and repository trust.
 
 ## Images and transactions
 
-An **image** is a Linux root filesystem paired with its package database under
-`/usr/lib/sysimage/cps`. Keeping the database inside the root ensures any Btrfs
-snapshot carries the exact package state matching its files. Packages never ship
-files under `/var`; every image starts with an empty `/var` mount point that
-`tmpfiles.d` and `sysusers.d` populate at boot.
+An **image** is a Linux root filesystem paired with its package database in
+`/.cps`. Keeping the database inside the root ensures any Btrfs snapshot carries
+the exact package state matching its files. Packages never ship files under
+`/var`; every image starts with an empty `/var` mount point that `tmpfiles.d`
+and `sysusers.d` populate at boot.
 
 Every change — live on `/` or offline with `--root` — runs as a recoverable
 **transaction**. CPS plans the change against pinned signed catalogs, fetches

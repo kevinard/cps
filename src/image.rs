@@ -50,11 +50,11 @@ const IMAGE_APPLICATION_ID: i32 = i32::from_be_bytes(*b"CPSI");
 /// A CPS that changes the tables raises it and migrates older databases.
 const IMAGE_SCHEMA_VERSION: i32 = 1;
 /// The image state: the package database, transaction staging, prepared
-/// kernels and vendor configuration proposals. It lives in `/usr`, so each
-/// Btrfs boot environment snapshot carries the state that matches its files,
-/// while `/var` can be a separate mount shared by every environment.
-pub(crate) const STATE_DIRECTORY: &str = "usr/lib/sysimage/cps";
-pub(crate) const STATE_ANCESTORS: &[&str] = &["usr", "usr/lib", "usr/lib/sysimage"];
+/// kernels and vendor configuration proposals. It is a directory of the root
+/// filesystem, so each Btrfs boot environment snapshot carries the state that
+/// matches its files. `/var` can be a mount shared by every environment, and
+/// `/usr` holds only what packages and triggers put there.
+pub(crate) const STATE_DIRECTORY: &str = ".cps";
 /// Marks an unfinished adoption of the image by root.
 const ADOPTING: &str = "adopting";
 
@@ -67,7 +67,7 @@ const STATE_FILES: &[&str] = &[
     "state.sqlite-wal",
     "state.sqlite-shm",
 ];
-pub(crate) const CONFIG_UPDATES_DIRECTORY: &str = "usr/lib/sysimage/cps/config-updates";
+pub(crate) const CONFIG_UPDATES_DIRECTORY: &str = ".cps/config-updates";
 /// The mount point of `/var`. Packages never ship anything at or below it.
 /// An image starts with it as an empty directory, and tmpfiles.d and
 /// sysusers.d populate `/var` at boot or during a live transaction.
@@ -168,14 +168,6 @@ impl Settings {
                     .is_some_and(|(path, _)| path.starts_with(&prefix)),
             "reserved image state path {directory}"
         );
-        for &ancestor in STATE_ANCESTORS {
-            if let Some(managed) = paths.get(ancestor) {
-                ensure!(
-                    matches!(&managed.node, Node::Dir { mode, owner, .. } if owner == accounts::ROOT && mode & 0o022 == 0),
-                    "unsafe image state ancestor {ancestor}"
-                );
-            }
-        }
         Ok(())
     }
 
@@ -971,11 +963,6 @@ fn initialize(
     let scratch = tempfile::Builder::new()
         .prefix(".cps-init-")
         .tempdir_in(path)?;
-    for ancestor in STATE_ANCESTORS {
-        let directory = scratch.path().join(ancestor);
-        fs::create_dir(&directory)?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
-    }
     if !existing_var {
         let var = scratch.path().join(VAR_DIRECTORY);
         fs::create_dir(&var)?;
@@ -1022,9 +1009,6 @@ fn initialize(
     tx.commit()?;
     drop(db);
     File::open(state)?.sync_all()?;
-    for ancestor in STATE_ANCESTORS.iter().rev() {
-        File::open(scratch.path().join(ancestor))?.sync_all()?;
-    }
     let source = Root::open(scratch.path())?;
     // The empty /var mount point goes first. The state goes last, and
     // publishing it creates the image.
@@ -1038,12 +1022,11 @@ fn initialize(
         )
         .context("creating the /var mount point")?;
     }
-    let entry = STATE_ANCESTORS[0];
     renameat_with(
         source.as_file(),
-        entry,
+        STATE_DIRECTORY,
         root.as_file(),
-        entry,
+        STATE_DIRECTORY,
         RenameFlags::NOREPLACE,
     )
     .context("publishing image state")?;

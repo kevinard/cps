@@ -188,7 +188,7 @@ def manual(binary):
         ".I /etc/cps/image.kdl",
         "Default configuration for system commands.",
         ".TP",
-        ".I /usr/lib/sysimage/cps/",
+        ".I /.cps/",
         "Package database, transaction staging, prepared kernel files, and vendor configuration "
         "proposals within an image. Packages never ship /var, which tmpfiles.d populates at boot.",
         *exit_status(),

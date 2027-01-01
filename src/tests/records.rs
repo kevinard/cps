@@ -87,6 +87,8 @@ fn persisted_records_keep_their_shapes() -> Result<()> {
     actions += "    hardlink \"usr/bin/tool-alias\" target=\"usr/bin/tool\"\n";
     f.package("test/records", "1.0.0-0", actions)?;
     f.create()?;
+    // The plan also records a directory that it finds in the image.
+    fs::create_dir(f.root.join("usr"))?;
     let request = Request::Install {
         packages: vec!["test/records".into()],
     };
@@ -190,7 +192,7 @@ fn records_from_another_version_are_reported_not_fatal() -> Result<()> {
         },
     )?;
     apply(&f.root, &install)?;
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
 
     // Details with a field this version does not know still list the
     // transaction and its operation.

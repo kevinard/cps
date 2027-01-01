@@ -1220,7 +1220,7 @@ fn offline_build_audit_requires_the_catalog_admitted_attestation() -> Result<()>
         ),
     )?;
     crate::set_publisher_build_trust(&f.root, "canopa", &policy, false)?;
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     let supplemental: String = db.query_row(
         "SELECT hash FROM build_admission_catalogs WHERE publisher='canopa'",
         [],
@@ -1376,7 +1376,7 @@ publisher "seed" {{
     apply(&f.root, &followup)?;
 
     {
-        let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+        let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
         // The same valid DSSE envelope with different bytes has a different
         // digest and must not stand in for the catalog's admitted object.
         let mut alternative = envelope.clone();
@@ -1448,7 +1448,7 @@ publisher "seed" {{
     assert_eq!(audit.verified, 0);
     assert_eq!(audit.failures.len(), 1);
 
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     assert_eq!(
         db.execute(
             "UPDATE catalog_archives SET catalog=?1 WHERE publisher='canopa'",

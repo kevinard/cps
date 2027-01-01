@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     build::pattern,
     image::{
-        Installed, Managed, STATE_ANCESTORS, STATE_DIRECTORY, State,
+        Installed, Managed, STATE_DIRECTORY, State,
         root::{DirSyncs, ReplacementSource, Root},
     },
     model::{Node, digest_reader, validate_path},
@@ -61,8 +61,11 @@ const MAX_ARGUMENTS: usize = 64;
 /// Generated files larger than this fail the handler.
 const FILE_LIMIT: u64 = 4 << 30;
 const BWRAP: &str = "/usr/bin/bwrap";
+/// Directories too broad to open to a handler for one output.
+const SHARED: &[&str] = &["usr", "usr/lib"];
 /// Top-level image entries that the sandbox replaces or never exposes.
 const HIDDEN: &[&str] = &[
+    STATE_DIRECTORY,
     "proc",
     "sys",
     "dev",
@@ -220,12 +223,12 @@ fn validate_output(output: &str) -> Result<()> {
     pattern::validate(output)?;
     let base = static_base(output);
     ensure!(
-        !base.is_empty() && !STATE_ANCESTORS.contains(&base.as_str()),
+        !base.is_empty() && !SHARED.contains(&base.as_str()),
         "output {output:?} must name a file inside a directory below the image root, outside {}",
-        STATE_ANCESTORS.join(", ")
+        SHARED.join(", ")
     );
     ensure!(
-        output.split('/').next() != Some(".cps") && !intersects(output, STATE_DIRECTORY),
+        output.split('/').next() != Some(STATE_DIRECTORY),
         "output {output:?} covers reserved image state"
     );
     ensure!(
@@ -1262,9 +1265,7 @@ fn existing_base(root: &Root, output: &str) -> Result<String> {
     let mut base = static_base(output);
     loop {
         ensure!(
-            !base.is_empty()
-                && !STATE_ANCESTORS.contains(&base.as_str())
-                && !STATE_DIRECTORY.starts_with(&format!("{base}/")),
+            !base.is_empty() && !SHARED.contains(&base.as_str()),
             "the image must contain the directory that holds {output}; ship it in the trigger's package"
         );
         match kind(root, &base)? {
@@ -1419,10 +1420,6 @@ fn execute(
             }
             _ => {}
         }
-    }
-    if root.exists(STATE_DIRECTORY)? {
-        let hidden = format!("/{STATE_DIRECTORY}");
-        command.args(["--tmpfs", &hidden, "--remount-ro", &hidden]);
     }
     for layer in layers {
         let base = sandbox_source(root.as_file(), &layer.base)?;
@@ -1898,8 +1895,7 @@ assert os.waitpid(child, 0)[1] == 0
             "*/x",
             "usr/x",
             "usr/lib/x",
-            "usr/lib/sysimage/x",
-            "usr/lib/sysimage/cps/x",
+            ".cps/x",
             "usr/lib/**",
             "var/cache/fontconfig",
             "var/lib/x/y",
@@ -1908,6 +1904,5 @@ assert os.waitpid(child, 0)[1] == 0
             assert!(validate_output(invalid).is_err(), "accepted {invalid}");
         }
         validate_output("usr/lib/fontconfig/cache").unwrap();
-        validate_output("usr/lib/sysimage/other/x").unwrap();
     }
 }

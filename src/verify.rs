@@ -540,10 +540,6 @@ fn check_state(
             |path, entry, info| {
                 let kind = FileType::from_raw_mode(info.st_mode);
                 let Some(managed) = expected.get(path) else {
-                    if kind == FileType::Directory && crate::image::STATE_ANCESTORS.contains(&path)
-                    {
-                        return Ok(true);
-                    }
                     if crate::triggers::generated(&generated, path) {
                         return Ok(false);
                     }

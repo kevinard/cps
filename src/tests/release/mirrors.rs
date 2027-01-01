@@ -657,11 +657,7 @@ fn automatic_payload_pruning_keeps_cached_versions_and_registered_roots() -> Res
             },
         )?;
         apply(root, &plan)?;
-        assert!(
-            fs::read_dir(root.join("usr/lib/sysimage/cps/stage"))?
-                .next()
-                .is_none()
-        );
+        assert!(fs::read_dir(root.join(".cps/stage"))?.next().is_none());
         Ok(())
     };
     let fallback = work.join("fallback");
@@ -1301,7 +1297,7 @@ fn offline_verification_checks_catalog_admission_and_pending_archives() -> Resul
     interrupt_apply_at(&f.root, &saved, &plan, COMPOSITOR)?;
     fs::remove_file(saved)?;
     fs::rename(&f.repo, f.repo.with_extension("offline"))?;
-    let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+    let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
     let status = crate::transaction_status(&f.root)?;
     assert_eq!(status.revision, 1);
     let pending = status.pending.unwrap();
@@ -1347,10 +1343,7 @@ fn offline_verification_checks_catalog_admission_and_pending_archives() -> Resul
         "INSERT INTO catalog_archives VALUES ('canopa', ?1)",
         [&archive],
     )?;
-    let payload = f
-        .root
-        .join("usr/lib/sysimage/cps/stage")
-        .join(digest(b"second"));
+    let payload = f.root.join(".cps/stage").join(digest(b"second"));
     fs::write(&payload, b"broken")?;
     let error = crate::apply::resume_transaction(&f.root).unwrap_err();
     assert!(format!("{error:#}").contains("is corrupt"));

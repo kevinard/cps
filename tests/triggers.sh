@@ -220,8 +220,8 @@ cd /usr/share/test-escape
 echo declared > declared
 ! echo x 2>/dev/null > /usr/bin/escape || exit 10
 ! echo x 2>/dev/null > /etc-escape || exit 11
-! echo x 2>/dev/null > /usr/lib/sysimage/cps/escape || exit 12
-[[ ! -e /usr/lib/sysimage/cps/state.sqlite ]] || exit 16
+! echo x 2>/dev/null > /.cps/escape || exit 12
+[[ ! -e /.cps/state.sqlite ]] || exit 16
 # The shared /var is not part of the image: handlers get a private, empty one.
 [[ -d /var && -z $(ls -A /var) ]] || exit 17
 echo x > /var/scratch || exit 18
@@ -248,7 +248,7 @@ test ! -e escape/usr/share/test-escape/undeclared
 test ! -e escape/usr/share/test-escape/declared
 test ! -e escape/usr/bin/escape
 test ! -e escape/etc-escape
-test ! -e escape/usr/lib/sysimage/cps/escape
+test ! -e escape/.cps/escape
 test -z "$(ls -A escape/var)"
 
 # A trigger can generate a kernel's initramfs. The boot artifacts follow
@@ -294,7 +294,7 @@ HANDLER
     printf 'initramfs for %s\nkernel/base.ko\n' "$release" | cmp - "boot/usr/lib/modules/$release/initrd"
     prepared() {
         local dir
-        dir=$(ls -d boot/usr/lib/sysimage/cps/kernel-*)
+        dir=$(ls -d boot/.cps/kernel-*)
         test "$(sha256sum < "$dir/initrd" | cut -d' ' -f1)" = "$(cat "$dir/initrd.sha256")"
         cmp "$dir/initrd" "boot/usr/lib/modules/$release/initrd"
     }
@@ -334,14 +334,14 @@ SHIM
     prepared
     echo base > "boot/usr/lib/modules/$release/kernel/base.ko"
     "$cps" abort --root boot
-    test "$(find boot/usr/lib/sysimage/cps -maxdepth 1 -name 'kernel-*' | wc -l)" -eq 1
+    test "$(find boot/.cps -maxdepth 1 -name 'kernel-*' | wc -l)" -eq 1
     printf 'initramfs for %s\nkernel/base.ko\n' "$release" | cmp - "boot/usr/lib/modules/$release/initrd"
     prepared
     "$cps" verify --root boot --pristine
     plan_apply boot remove test/mkinitrd
     test ! -e "boot/usr/lib/modules/$release/initrd"
     without=0
-    for dir in boot/usr/lib/sysimage/cps/kernel-*; do
+    for dir in boot/.cps/kernel-*; do
         [[ -e $dir/initrd ]] || without=$((without + 1))
     done
     test "$without" -eq 1

@@ -711,15 +711,7 @@ mod tests {
             excluded_subvolumes(&["/var/lib/docker/".into(), "var/lib/machines".into()])?,
             ["var/lib/docker", "var/lib/machines", "var/lib/portables"]
         );
-        for invalid in [
-            "",
-            "/",
-            "var/../etc",
-            "var",
-            "/var/",
-            "usr",
-            "usr/lib/sysimage",
-        ] {
+        for invalid in ["", "/", "var/../etc", "var", "/var/", ".cps"] {
             assert!(
                 excluded_subvolumes(&[invalid.into()]).is_err(),
                 "{invalid} was accepted"

@@ -212,7 +212,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
             &read_trust_root(&seed.trust)?,
         )?
         .sequence();
-        let db = rusqlite::Connection::open(f.root.join("usr/lib/sysimage/cps/state.sqlite"))?;
+        let db = rusqlite::Connection::open(f.root.join(".cps/state.sqlite"))?;
         let settings: String =
             db.query_row("SELECT data FROM image WHERE id=1", [], |row| row.get(0))?;
         db.execute(
