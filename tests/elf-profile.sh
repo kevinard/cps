@@ -108,7 +108,7 @@ library_hash=$(sha256sum runtime/usr/lib/libcps-demo.so.1.0 | cut -d' ' -f1)
 library_blob="companion/blobs/$library_hash"
 cp -- "$library_blob" saved-library
 printf x | dd of="$library_blob" bs=1 seek=0 conv=notrunc status=none
-reject_refresh 'payload digest differs from manifest'
+reject_refresh "from runtime: payload digest mismatch for $library_hash"
 mv -- saved-library "$library_blob"
 # The generated capability requirement declares the library, but the
 # path-based interpreter still needs a direct require.

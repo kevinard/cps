@@ -63,15 +63,15 @@ pub(super) fn check(
         let items: Vec<(&str, u64)> = wanted.iter().map(|(&h, &(sz, _))| (h, sz)).collect();
         let inspected = store.visit_blobs(&items, |hash, content| {
             let (size, sample_path) = wanted[hash];
-            let res = match content {
+            let inspected = content.and_then(|content| match content {
                 crate::repo::release::pack_cache::BlobContent::Bytes(bytes) => {
                     elf::inspect_verified_bytes(bytes)
                 }
                 crate::repo::release::pack_cache::BlobContent::File(file) => {
                     elf::inspect(file, size, hash)
                 }
-            };
-            res.with_context(|| format!("inspecting {sample_path} from {pub_name}"))
+            });
+            inspected.with_context(|| format!("inspecting {sample_path} from {pub_name}"))
         })?;
         for (hash, elf) in inspected {
             payloads.insert((pub_name, hash), elf);

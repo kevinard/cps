@@ -912,11 +912,13 @@ impl PayloadStore {
 
     /// Visit a batch of `(hash, size)` payloads in parallel, grouping packed
     /// blobs so each `.cpsp` pack is decompressed at most once, with verified
-    /// fallback across candidate packs and loose `blobs/<hash>`.
+    /// fallback across candidate packs and loose `blobs/<hash>`. `visit` gets the
+    /// error when no copy of a payload is intact, so that it can say what the
+    /// payload is for.
     pub(crate) fn visit_blobs<T: Send>(
         &self,
         blobs: &[(&str, u64)],
-        visit: impl Fn(&str, BlobContent<'_>) -> Result<T> + Sync,
+        visit: impl Fn(&str, Result<BlobContent<'_>>) -> Result<T> + Sync,
     ) -> Result<Vec<(String, T)>> {
         type PackVisitMap<'a> = HashMap<[u8; 32], (&'a str, u64)>;
 
@@ -967,8 +969,8 @@ impl PayloadStore {
             if !loose.is_empty() {
                 loose.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
                 let loose_results = parallel::map_on(6, &loose, |&(hash, size)| {
-                    let file = self.open_verified_loose(hash, size)?;
-                    let value = visit(hash, BlobContent::File(file))?;
+                    let content = self.open_verified_loose(hash, size).map(BlobContent::File);
+                    let value = visit(hash, content)?;
                     Ok((hash.to_owned(), value))
                 });
                 match loose_results {
@@ -1019,7 +1021,7 @@ impl PayloadStore {
                         bytes.len() as u64 == expected_size,
                         "payload length mismatch for {hash_str}"
                     );
-                    let value = visit(hash_str, BlobContent::Bytes(bytes))?;
+                    let value = visit(hash_str, Ok(BlobContent::Bytes(bytes)))?;
                     done.push((hash_str.to_owned(), value));
                     done_hashes.insert(blob_sha);
                     Ok(())

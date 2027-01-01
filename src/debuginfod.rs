@@ -134,7 +134,7 @@ pub(crate) fn export_debuginfod(
         // persists already-scanned payloads in `cps-debuginfod.json`.
         let scanned = std::sync::Mutex::new(BTreeMap::new());
         let res = blobs.visit_blobs(&items, |hash, content| {
-            let id = match content {
+            let id = match content? {
                 crate::repo::release::pack_cache::BlobContent::Bytes(bytes) => {
                     build_id_bytes(bytes)
                 }
