@@ -1368,8 +1368,41 @@ impl LoadedMirror {
         pack: &PackRecord,
         wanted: HashSet<(ObjectKind, [u8; 32])>,
         repo: &Path,
-    ) -> Result<()> {
+    ) -> Result<Option<PackRecord>> {
         let served = pack.served_name();
+        let store_intact =
+            !pack.entries.is_empty() && pack.entries.iter().all(|e| e.kind == ObjectKind::Blobs);
+        if store_intact {
+            let packs_root = super::pack_cache::ensure_packs_dir(repo)?;
+            let packs_dir = Root::fd_path(packs_root.as_file());
+            let mut temp = NamedTempFile::new_in(&packs_dir)?;
+            self.download_served_file(&served, pack.length, Some(&pack.sha256), &mut temp)
+                .await?;
+            let pack_owned = pack.clone();
+            let temp = blocking(move || {
+                temp.rewind()?;
+                match pack::verify_verified_pack(temp.as_file_mut(), &pack_owned) {
+                    Ok(()) => Ok(temp),
+                    Err(pack::ExtractError::Mirror(err)) => {
+                        let msg = format!("{err:#}");
+                        let label = if msg.contains("digest mismatch")
+                            || msg.contains("length or digest")
+                        {
+                            format!("Hash mismatch extracting pack {served}: {msg}")
+                        } else {
+                            format!("extracting pack {served}: {msg}")
+                        };
+                        Err(anyhow::Error::new(MirrorContent(label)))
+                    }
+                    Err(pack::ExtractError::Local(err)) => Err(err),
+                }
+            })
+            .await?;
+            self.mark_dirty(repo)?;
+            temp.persist(packs_dir.join(super::pack_cache::pack_file_name(&pack.sha256)))?;
+            return Ok(Some(pack.clone()));
+        }
+
         let mut spooled = spooled_tempfile_in(PACK_IN_MEMORY, repo);
         self.download_served_file(&served, pack.length, Some(&pack.sha256), &mut spooled)
             .await?;
@@ -1381,7 +1414,7 @@ impl LoadedMirror {
         blocking(move || {
             spooled.rewind()?;
             match pack::extract_verified_pack(spooled, &pack_owned, &wanted, &repo_owned) {
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(None),
                 Err(pack::ExtractError::Mirror(err)) => {
                     let msg = format!("{err:#}");
                     let label =
@@ -1501,17 +1534,40 @@ impl LoadedMirror {
             resolved.push((item.kind, item.hash, hash_bytes, signed_len, location));
         }
 
-        // Check locally cached objects in parallel via RepoDir (avoids Root::open overhead).
-        let check_items: Vec<(String, String, u64)> = resolved
+        // Check locally cached objects in parallel via PayloadStore (checking
+        // loose files and verified intact payload packs in `packs/`).
+        let check_items: Vec<(ObjectKind, String, u64)> = resolved
             .iter()
-            .map(|(kind, hash, _, len, _)| (format!("{}/{}", kind.dir(), hash), hash.clone(), *len))
+            .map(|(kind, hash, _, len, _)| (*kind, hash.clone(), *len))
             .collect();
         let repo_owned = repo.to_owned();
         let cached_flags = blocking(move || {
-            let repo_dir = crate::io_util::RepoDir::open(&repo_owned)?;
-            parallel::map(&check_items, |(name, hash, len)| {
-                cached_object_in(&repo_dir, name, hash, *len)
-            })
+            let store = super::pack_cache::PayloadStore::open(&repo_owned)?;
+            let blob_items: Vec<(&str, u64)> = check_items
+                .iter()
+                .filter(|(kind, _, _)| *kind == ObjectKind::Blobs)
+                .map(|(_, hash, len)| (hash.as_str(), *len))
+                .collect();
+            let blob_results = store.check_blobs(&blob_items)?;
+            let mut blob_iter = blob_results.into_iter();
+            let mut out = vec![false; check_items.len()];
+            let mut non_blobs = Vec::new();
+            for (idx, (kind, hash, len)) in check_items.iter().enumerate() {
+                if *kind == ObjectKind::Blobs {
+                    out[idx] = blob_iter.next().unwrap_or(false);
+                } else {
+                    non_blobs.push((idx, format!("{}/{hash}", kind.dir()), hash.as_str(), *len));
+                }
+            }
+            if !non_blobs.is_empty() {
+                let meta_flags = parallel::map(&non_blobs, |&(idx, ref name, hash, len)| {
+                    Ok((idx, cached_object_in(store.repo_dir(), name, hash, len)?))
+                })?;
+                for (idx, present) in meta_flags {
+                    out[idx] = present;
+                }
+            }
+            Ok(out)
         })
         .await?;
 
@@ -1565,16 +1621,17 @@ impl LoadedMirror {
         let cancelled = AtomicBool::new(false);
         let packs_fut = async {
             let mut errs = Vec::new();
+            let mut cached_packs = Vec::new();
             if !packs_needed.is_empty() {
                 let mut pack_list: Vec<_> = packs_needed.into_iter().collect();
                 pack_list.sort_by_key(|&(idx, _)| std::cmp::Reverse(index.index.packs[idx].length));
-                let results: Vec<Result<()>> = stream::iter(pack_list)
+                let results: Vec<Result<Option<PackRecord>>> = stream::iter(pack_list)
                     .map(|(pack_idx, wanted_set)| {
                         let pack = &index.index.packs[pack_idx];
                         let cancelled = &cancelled;
                         async move {
                             if cancelled.load(Ordering::Relaxed) {
-                                return Ok(());
+                                return Ok(None);
                             }
                             let res = self.fetch_pack(pack, wanted_set, repo).await;
                             if res.is_err() {
@@ -1586,9 +1643,15 @@ impl LoadedMirror {
                     .buffer_unordered(PACK_DOWNLOADS)
                     .collect()
                     .await;
-                errs.extend(results.into_iter().filter_map(Result::err));
+                for result in results {
+                    match result {
+                        Ok(Some(record)) => cached_packs.push(record),
+                        Ok(None) => {}
+                        Err(err) => errs.push(err),
+                    }
+                }
             }
-            errs
+            (errs, cached_packs)
         };
 
         let standalone_fut = async {
@@ -1617,8 +1680,21 @@ impl LoadedMirror {
             errs
         };
 
-        let (pack_errs, standalone_errs) =
+        let ((pack_errs, cached_packs), standalone_errs) =
             futures_util::future::join(packs_fut, standalone_fut).await;
+        if !cached_packs.is_empty() {
+            // Record all packs that were already verified and persisted on disk
+            // before returning any error so failover mirrors reuse them.
+            let record_res = super::pack_cache::record_packs(repo, &cached_packs);
+            if let Err(err) = record_res {
+                return Err(pack_errs
+                    .into_iter()
+                    .chain(standalone_errs)
+                    .chain(std::iter::once(err))
+                    .min_by_key(download_error_priority)
+                    .unwrap());
+            }
+        }
         if let Some(err) = pack_errs
             .into_iter()
             .chain(standalone_errs)
@@ -2227,12 +2303,12 @@ fn fetch_payload_set<'a>(
 ) -> Result<()> {
     let mut missing: Vec<_> = blobs.into_iter().collect();
     if path_present(repo)? {
-        let repo_dir = crate::io_util::RepoDir::open(repo)?;
-        let mut cached = parallel::map(&missing, |&(hash, length, _)| {
-            validate_digest(hash)?;
-            cached_object_in(&repo_dir, &format!("blobs/{hash}"), hash, length)
-        })?
-        .into_iter();
+        let store = super::pack_cache::PayloadStore::open(repo)?;
+        let check_items: Vec<(&str, u64)> = missing
+            .iter()
+            .map(|&(hash, length, _)| (hash, length))
+            .collect();
+        let mut cached = store.check_blobs(&check_items)?.into_iter();
         missing.retain(|_| cached.next() == Some(false));
     } else {
         for &(hash, _, _) in &missing {
@@ -2261,16 +2337,21 @@ fn fetch_payload_set<'a>(
         mirrors::local_list_path(&image_config_dir(&Root::fd_path(root.as_file())), publisher)
     });
     let runtime = crate::transport::runtime()?;
-    let repo_dir = crate::io_util::RepoDir::open(repo)?;
     let mut wrote_any = false;
     try_mirrors(publisher, &mirror, |endpoint| {
         let auth = MirrorSources::resolve_fetch_auth(&directory, endpoint, local_list.as_deref())?;
         runtime.block_on(async {
             let loaded = load_mirror(&state, &directory, endpoint, None, auth.as_ref()).await?;
+            let store = super::pack_cache::PayloadStore::open(repo)?;
+            let check_items: Vec<(&str, u64)> = missing
+                .iter()
+                .map(|&(hash, length, _)| (hash, length))
+                .collect();
+            let already_cached = store.check_blobs(&check_items)?;
             let mut full = Vec::new();
-            for &(hash, length, base) in &missing {
+            for (&(hash, length, base), is_cached) in missing.iter().zip(already_cached) {
                 // An earlier mirror may have delivered it before failing.
-                if cached_object_in(&repo_dir, &format!("blobs/{hash}"), hash, length)? {
+                if is_cached {
                     continue;
                 }
                 if let (Some(root), Some(base)) = (root, base)
@@ -2341,8 +2422,8 @@ async fn try_delta(
         );
         DeltaSource::Legacy(target_name, target)
     };
-    let base_file = Root::open(repo)?
-        .file(&format!("blobs/{}", base.hash))
+    let base_file = super::pack_cache::PayloadStore::open(repo)
+        .and_then(|store| store.open_blob_file(base.hash, base.length))
         .and_then(|file| delta::verified_file(file, base.hash, base.length))
         .or_else(|_| delta::verified_file(image.file(base.path)?, base.hash, base.length))?;
     let parent = repo.join("blobs");
@@ -3083,6 +3164,9 @@ fn checked_target<'a>(
 pub(crate) fn cached_object(repo: &Path, name: &str, hash: &str, length: u64) -> Result<bool> {
     if !path_present(repo)? {
         return Ok(false);
+    }
+    if name.strip_prefix("blobs/") == Some(hash) {
+        return super::pack_cache::PayloadStore::open(repo)?.contains_blob(hash, length);
     }
     let repo_dir = crate::io_util::RepoDir::open(repo)?;
     cached_object_in(&repo_dir, name, hash, length)

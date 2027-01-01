@@ -183,6 +183,7 @@ pub(crate) struct CacheRetention<'a> {
 #[derive(Debug)]
 pub(crate) struct PruneReport {
     pub blobs: Vec<(String, u64)>,
+    pub packs: Vec<(String, u64)>,
     pub bytes: u64,
     pub registered_roots: Vec<RetainedRoot>,
 }
@@ -468,13 +469,23 @@ fn prune(
             cached.insert(hash, entry.metadata()?.len());
         }
     }
+    let super::super::pack_cache::ScannedPacks {
+        cached_blobs: packed_blobs,
+        index: pack_index,
+        indexed_on_disk,
+        orphans: orphan_packs,
+    } = super::super::pack_cache::scan_cached_packs(&repo)?;
+    let mut cached_all = cached.clone();
+    for (hash, length) in packed_blobs {
+        cached_all.entry(hash).or_insert(length);
+    }
     if let Some(versions) = versions {
-        if versions > 0 && !cached.is_empty() {
+        if versions > 0 && !cached_all.is_empty() {
             keep_cached_versions(
                 &repo,
                 publisher,
                 key,
-                &cached,
+                &cached_all,
                 versions,
                 &architectures,
                 &mut live,
@@ -492,6 +503,7 @@ fn prune(
     }
     let mut report = PruneReport {
         blobs: Vec::new(),
+        packs: Vec::new(),
         bytes: 0,
         registered_roots,
     };
@@ -505,12 +517,46 @@ fn prune(
             .context("payload size total overflow")?;
         report.blobs.push((hash, length));
     }
+    let mut dead_pack_shas = std::collections::HashSet::new();
+    let mut dead_pack_files = Vec::new();
+    for (&pack_sha, pack) in &pack_index.packs {
+        let pack_live = pack
+            .entries
+            .iter()
+            .any(|(blob_sha, _)| live.contains(&hex::encode(blob_sha)));
+        if !pack_live {
+            let name = pack.file_name();
+            dead_pack_shas.insert(pack_sha);
+            if indexed_on_disk.contains(&name) {
+                report.bytes = report
+                    .bytes
+                    .checked_add(pack.length)
+                    .context("payload size total overflow")?;
+                report.packs.push((name.clone(), pack.length));
+                dead_pack_files.push(name);
+            }
+        }
+    }
+    for (name, length) in orphan_packs {
+        report.bytes = report
+            .bytes
+            .checked_add(length)
+            .context("payload size total overflow")?;
+        report.packs.push((name.clone(), length));
+        dead_pack_files.push(name);
+    }
     if apply {
         for (hash, _) in &report.blobs {
             unlinkat(&directory, hash.as_str(), AtFlags::empty())
                 .with_context(|| format!("removing cached payload {hash}"))?;
         }
         directory.sync_all()?;
+        super::super::pack_cache::prune_pack_files(
+            &repo,
+            pack_index,
+            &dead_pack_shas,
+            &dead_pack_files,
+        )?;
     }
     Ok(report)
 }

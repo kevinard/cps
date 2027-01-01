@@ -23,7 +23,7 @@ use crate::{
     repo::{
         BuildReceipt, Published,
         release::{ArchiveCache, DeltaBase, fetch_payloads},
-        stage_blob, stage_blob_from,
+        stage_blob,
     },
     systemd::{self, Action as SystemdAction},
     triggers,
@@ -559,16 +559,25 @@ pub(crate) fn payload_cache_status(plan: &Plan, state: &State) -> Result<Payload
     let mut payloads_cached = true;
     let mut download_bytes: u64 = 0;
     for (publisher, blobs) in payload_sources(&plan.writes, state)? {
-        for (hash, payload) in blobs {
-            let Node::File { size, .. } = payload.node else {
-                unreachable!("payloads contain only files");
-            };
-            if !crate::repo::release::cached_object(
-                &publisher.repo,
-                &format!("blobs/{hash}"),
-                hash,
-                *size,
-            )? {
+        let items: Vec<(&str, u64)> = blobs
+            .iter()
+            .map(|(&hash, payload)| {
+                let Node::File { size, .. } = payload.node else {
+                    unreachable!("payloads contain only files");
+                };
+                (hash, *size)
+            })
+            .collect();
+        if !publisher.repo.try_exists()? {
+            payloads_cached = false;
+            for &(_, size) in &items {
+                download_bytes = download_bytes.saturating_add(size);
+            }
+            continue;
+        }
+        let store = crate::repo::release::pack_cache::PayloadStore::open(&publisher.repo)?;
+        for ((_, size), present) in items.iter().zip(store.check_blobs(&items)?) {
+            if !present {
                 payloads_cached = false;
                 download_bytes = download_bytes.saturating_add(*size);
             }
@@ -583,16 +592,24 @@ pub(crate) fn payload_cache_status(plan: &Plan, state: &State) -> Result<Payload
 pub(crate) fn validate_cached_payloads(plan: &Plan, state: &State) -> Result<()> {
     let mut unavailable = Vec::new();
     for (publisher, blobs) in payload_sources(&plan.writes, state)? {
-        for (hash, payload) in blobs {
-            let Node::File { size, .. } = payload.node else {
-                unreachable!("payloads contain only files");
-            };
-            if !crate::repo::release::cached_object(
-                &publisher.repo,
-                &format!("blobs/{hash}"),
-                hash,
-                *size,
-            )? {
+        let items: Vec<(&str, u64)> = blobs
+            .iter()
+            .map(|(&hash, payload)| {
+                let Node::File { size, .. } = payload.node else {
+                    unreachable!("payloads contain only files");
+                };
+                (hash, *size)
+            })
+            .collect();
+        if !publisher.repo.try_exists()? {
+            for (hash, _) in items {
+                unavailable.push(format!("{} {hash}", publisher.name));
+            }
+            continue;
+        }
+        let store = crate::repo::release::pack_cache::PayloadStore::open(&publisher.repo)?;
+        for ((hash, _), present) in items.iter().zip(store.check_blobs(&items)?) {
+            if !present {
                 unavailable.push(format!("{} {hash}", publisher.name));
             }
         }
@@ -2462,19 +2479,12 @@ fn prepare(root: &Root, stage: &Root, plan: &Plan, state: &State) -> Result<Stag
         staged.extend([persist(file, sha256)?]);
     }
     for (publisher, blobs) in sources {
-        let repo_dir = crate::io_util::RepoDir::open(&publisher.repo)?;
-        let mut blobs: Vec<_> = blobs.into_iter().collect();
-        blobs.sort_by_key(|(_, payload)| {
-            std::cmp::Reverse(match payload.node {
-                Node::File { size, .. } => *size,
-                _ => 0,
-            })
-        });
-        staged.extend(parallel::map_on(6, &blobs, |(hash, payload)| {
-            let mut file = NamedTempFile::new_in(&dir)?;
-            stage_blob_from(&repo_dir, payload.node, file.as_file_mut())?;
-            persist(file, hash)
-        })?);
+        let store = crate::repo::release::pack_cache::PayloadStore::open(&publisher.repo)?;
+        let items: Vec<(&str, &Node)> = blobs
+            .into_iter()
+            .map(|(hash, payload)| (hash, payload.node))
+            .collect();
+        staged.extend(store.stage_blobs(&items, &dir, persist)?);
     }
     // The journal is about to rely on every staged payload.
     if few {

@@ -3,6 +3,7 @@
 mod client;
 mod delta;
 mod pack;
+pub(crate) mod pack_cache;
 mod server;
 
 use std::{

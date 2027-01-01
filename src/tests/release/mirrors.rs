@@ -2593,3 +2593,129 @@ fn signed_compressed_payload(export: &Path, mirror: &Path, hash: &str) -> Result
         .join("targets")
         .join(format!("{compressed_hash}.{name}")))
 }
+
+#[test]
+fn packed_payload_cache_installs_repairs_and_prunes_without_loose_blobs() -> Result<()> {
+    let f = Fixture::new()?;
+    let work = f.dir.path();
+    let anchor = work.join("root.json");
+    let key = work.join("tuf.der");
+    sign_root(&anchor, &key, None)?;
+    let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
+
+    // A multi-file package packs its small blobs into a single payload pack.
+    let v1_body = format!(
+        "{}{}",
+        f.file("usr/share/demo/one", "alpha-v1", "0644", "")?,
+        f.file("usr/share/demo/two", "beta-v1", "0644", "")?,
+    );
+    f.package("demo/packed", "1.0.0-0", v1_body)?;
+    let m1 = work.join("mirror-1");
+    f.sign_release(&m1, 1, fresh, &anchor, &key)?;
+
+    let cache = work.join("cache");
+    let sync_from = |mirror: &Path| {
+        mirror_release::sync_index(
+            &cache,
+            &anchor,
+            Url::from_directory_path(mirror.join("metadata"))
+                .unwrap()
+                .as_str(),
+            Url::from_directory_path(mirror.join("targets"))
+                .unwrap()
+                .as_str(),
+            "canopa",
+            &f.trust,
+        )
+    };
+    sync_from(&m1)?;
+    create_image(
+        &f.root,
+        &cache,
+        "canopa",
+        &f.trust,
+        "x86_64",
+        BTreeMap::new(),
+    )?;
+    let install = plan(
+        &f.root,
+        Request::Install {
+            packages: vec!["demo/packed".into()],
+        },
+    )?;
+    assert_eq!(fetch_plan(&f.root, &install)?, 2);
+
+    // Both small payloads live intact inside cache/packs/*.cpsp, not as loose blobs.
+    assert!(!cache.join("blobs").join(digest(b"alpha-v1")).exists());
+    assert!(!cache.join("blobs").join(digest(b"beta-v1")).exists());
+    let packs_v1: Vec<_> = fs::read_dir(cache.join("packs"))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".cpsp"))
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(packs_v1.len(), 1);
+
+    // Apply stages directly from the cached pack, even with the mirror offline.
+    let offline = work.join("mirror-1-offline");
+    fs::rename(&m1, &offline)?;
+    apply(&f.root, &install)?;
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/demo/one"))?,
+        "alpha-v1"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/demo/two"))?,
+        "beta-v1"
+    );
+    assert!(verify(&f.root)?.iter().all(|finding| !finding.is_error));
+
+    // Corrupting the cached pack file is detected and repaired on re-fetch.
+    fs::rename(&offline, &m1)?;
+    let mut bad = fs::read(&packs_v1[0])?;
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0xff;
+    fs::write(&packs_v1[0], &bad)?;
+    fs::write(f.root.join("usr/share/demo/one"), "damaged")?;
+    let repair = plan(&f.root, Request::Repair { packages: vec![] })?;
+    assert_eq!(fetch_plan(&f.root, &repair)?, 1);
+    apply(&f.root, &repair)?;
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/demo/one"))?,
+        "alpha-v1"
+    );
+
+    // Upgrade to v2 and verify pruning reclaims the unreferenced v1 pack.
+    let v2_body = format!(
+        "{}{}",
+        f.file("usr/share/demo/one", "alpha-v2", "0644", "")?,
+        f.file("usr/share/demo/two", "beta-v2", "0644", "")?,
+    );
+    f.package("demo/packed", "2.0.0-0", v2_body)?;
+    withdraw_package(&f.repo, &f.private, "cps://canopa/demo/packed@1.0.0-0")?;
+    let m2 = work.join("mirror-2");
+    f.sign_release(&m2, 2, fresh, &anchor, &key)?;
+    sync_from(&m2)?;
+    let upgrade = plan(&f.root, Request::Update)?;
+    assert_eq!(fetch_plan(&f.root, &upgrade)?, 2);
+    apply(&f.root, &upgrade)?;
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/demo/one"))?,
+        "alpha-v2"
+    );
+
+    let report = mirror_release::prune_payloads(
+        &cache,
+        "canopa",
+        &f.trust,
+        mirror_release::CacheRetention {
+            catalogs: &[],
+            images: std::slice::from_ref(&f.root),
+            plans: &[],
+        },
+        true,
+    )?;
+    assert_eq!(report.packs.len(), 1);
+    assert!(!packs_v1[0].exists());
+    assert!(verify(&f.root)?.iter().all(|finding| !finding.is_error));
+    Ok(())
+}

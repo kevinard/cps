@@ -1025,10 +1025,224 @@ fn extract_pack_inner(
     writer.finish().map_err(ExtractError::Mirror)
 }
 
+/// Verify every entry header and SHA-256 inside a pack whose outer length and
+/// SHA-256 were already verified, without writing any extracted files to disk.
+pub(crate) fn verify_verified_pack(
+    compressed: impl Read,
+    pack: &PackRecord,
+) -> std::result::Result<(), ExtractError> {
+    let empty = HashSet::new();
+    extract_pack_inner(compressed, pack, &empty, Path::new("/nonexistent"), false)
+}
+
 /// Verify an existing served pack file's outer digest and every entry inside it.
 pub(crate) fn verify_pack_file(file: File, pack: &PackRecord) -> Result<()> {
     let empty = HashSet::new();
     extract_pack(file, pack, &empty, Path::new("/nonexistent"))
+}
+
+/// Verify a compressed pack's outer SHA-256 and length, decompress it in one
+/// streaming pass, verify every entry's header and SHA-256, and invoke
+/// `on_blob(sha256, bytes)` for each entry whose hash is in `wanted`.
+pub(crate) fn stream_pack_blobs(
+    compressed: impl Read,
+    pack: &PackRecord,
+    wanted: &HashSet<[u8; 32]>,
+    mut on_blob: impl FnMut([u8; 32], &[u8]) -> Result<()>,
+) -> Result<()> {
+    struct CallbackWriter<'a, F> {
+        pack: &'a PackRecord,
+        wanted: &'a HashSet<[u8; 32]>,
+        on_blob: &'a mut F,
+        state: CallbackState,
+        entry_idx: usize,
+        entry_buf: Vec<u8>,
+        delivered: usize,
+        callback_err: Option<anyhow::Error>,
+    }
+
+    enum CallbackState {
+        Magic([u8; 8], usize),
+        Header([u8; 41], usize),
+        Body {
+            expected_hash: [u8; 32],
+            remaining: u64,
+            hasher: Sha256,
+            wanted: bool,
+        },
+        Done,
+    }
+
+    impl<F: FnMut([u8; 32], &[u8]) -> Result<()>> CallbackWriter<'_, F> {
+        fn start_next(&mut self) {
+            if self.entry_idx >= self.pack.entries.len() {
+                self.state = CallbackState::Done;
+            } else {
+                self.state = CallbackState::Header([0; 41], 0);
+            }
+        }
+    }
+
+    impl<F: FnMut([u8; 32], &[u8]) -> Result<()>> Write for CallbackWriter<'_, F> {
+        fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+            let initial = buf.len();
+            while !buf.is_empty() {
+                match &mut self.state {
+                    CallbackState::Magic(magic, pos) => {
+                        let take = (8 - *pos).min(buf.len());
+                        magic[*pos..*pos + take].copy_from_slice(&buf[..take]);
+                        *pos += take;
+                        buf = &buf[take..];
+                        if *pos == 8 {
+                            if magic != PACK_MAGIC {
+                                return Err(io::Error::other("invalid pack magic header"));
+                            }
+                            self.start_next();
+                        }
+                    }
+                    CallbackState::Header(hdr, pos) => {
+                        let take = (41 - *pos).min(buf.len());
+                        hdr[*pos..*pos + take].copy_from_slice(&buf[..take]);
+                        *pos += take;
+                        buf = &buf[take..];
+                        if *pos == 41 {
+                            let kind = ObjectKind::from_u8(hdr[0])
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            let hash: [u8; 32] = hdr[1..33].try_into().unwrap();
+                            let len = u64::from_le_bytes(hdr[33..41].try_into().unwrap());
+                            let expected = &self.pack.entries[self.entry_idx];
+                            if kind != ObjectKind::Blobs
+                                || kind != expected.kind
+                                || hash != expected.sha256
+                                || len != expected.length
+                                || len > PACK_MAX_PAYLOAD
+                            {
+                                return Err(io::Error::other(
+                                    "pack entry header does not match cached pack index",
+                                ));
+                            }
+                            self.entry_idx += 1;
+                            let is_wanted = self.wanted.contains(&hash);
+                            if len == 0 {
+                                let actual: [u8; 32] = Sha256::new().finalize().into();
+                                if actual != hash {
+                                    return Err(io::Error::other(
+                                        "empty pack entry digest mismatch",
+                                    ));
+                                }
+                                if is_wanted {
+                                    if let Err(err) = (self.on_blob)(hash, &[]) {
+                                        self.callback_err = Some(err);
+                                        return Err(io::Error::other("pack blob callback failed"));
+                                    }
+                                    self.delivered += 1;
+                                }
+                                self.start_next();
+                            } else {
+                                if is_wanted {
+                                    self.entry_buf.clear();
+                                    self.entry_buf.reserve(len as usize);
+                                }
+                                self.state = CallbackState::Body {
+                                    expected_hash: hash,
+                                    remaining: len,
+                                    hasher: Sha256::new(),
+                                    wanted: is_wanted,
+                                };
+                            }
+                        }
+                    }
+                    CallbackState::Body {
+                        expected_hash,
+                        remaining,
+                        hasher,
+                        wanted,
+                    } => {
+                        let take = (*remaining as usize).min(buf.len());
+                        let chunk = &buf[..take];
+                        hasher.update(chunk);
+                        if *wanted {
+                            self.entry_buf.extend_from_slice(chunk);
+                        }
+                        *remaining -= take as u64;
+                        buf = &buf[take..];
+                        if *remaining == 0 {
+                            let actual: [u8; 32] = hasher.clone().finalize().into();
+                            if actual != *expected_hash {
+                                return Err(io::Error::other(format!(
+                                    "pack entry digest mismatch for {}",
+                                    hex::encode(*expected_hash)
+                                )));
+                            }
+                            if *wanted {
+                                let hash = *expected_hash;
+                                if let Err(err) = (self.on_blob)(hash, &self.entry_buf) {
+                                    self.callback_err = Some(err);
+                                    return Err(io::Error::other("pack blob callback failed"));
+                                }
+                                self.delivered += 1;
+                            }
+                            self.start_next();
+                        }
+                    }
+                    CallbackState::Done => {
+                        return Err(io::Error::other("unexpected trailing data in pack stream"));
+                    }
+                }
+            }
+            Ok(initial)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = CallbackWriter {
+        pack,
+        wanted,
+        on_blob: &mut on_blob,
+        state: CallbackState::Magic([0; 8], 0),
+        entry_idx: 0,
+        entry_buf: Vec::new(),
+        delivered: 0,
+        callback_err: None,
+    };
+    let mut hashing = Hashing::new(compressed.take(pack.length.saturating_add(1)));
+    let res = crate::io_util::decompress_stream(
+        &mut hashing,
+        &mut writer,
+        Some(PAYLOAD_ZSTD_WINDOW_LOG),
+        pack.uncompressed_length,
+        true,
+    )
+    .with_context(|| format!("decompressing cached pack {}", pack.target_name()));
+    if let Err(err) = res {
+        if let Some(cb_err) = writer.callback_err.take() {
+            return Err(cb_err);
+        }
+        return Err(err);
+    }
+    with_io_buf(|buf| -> io::Result<()> {
+        while hashing.read(buf)? != 0 {}
+        Ok(())
+    })?;
+    let outer = hashing.finish();
+    ensure!(
+        outer.length == pack.length && outer.sha256 == hex::encode(pack.sha256),
+        "cached pack {} length or digest mismatch",
+        pack.target_name()
+    );
+    ensure!(
+        matches!(writer.state, CallbackState::Done) && writer.entry_idx == pack.entries.len(),
+        "cached pack stream ended early"
+    );
+    ensure!(
+        writer.delivered == wanted.len(),
+        "cached pack {} missing requested blob(s)",
+        pack.target_name()
+    );
+    Ok(())
 }
 
 /// Open a public file (`0o644`) for writing inside a staging directory.

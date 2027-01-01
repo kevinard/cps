@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    image::root::Root,
     model::{Action, digest_reader},
     repo::{load_catalog_packages, read_trust_root, read_verified_catalog},
 };
@@ -91,7 +90,7 @@ pub(crate) fn export_debuginfod(
     let key = read_trust_root(trust_root)?;
     let (mut catalog, hash) = read_verified_catalog(repo, publisher, &key, None)?;
     let packages = load_catalog_packages(repo, &mut catalog)?;
-    let blobs = Root::open(repo)?;
+    let blobs = crate::repo::release::pack_cache::PayloadStore::open(repo)?;
     fs::create_dir_all(output.join("buildid"))
         .with_context(|| format!("creating {}", output.display()))?;
     let index_path = output.join(INDEX);
@@ -166,15 +165,12 @@ pub(crate) fn export_debuginfod(
     Ok(export)
 }
 
-fn open_payload(blobs: &Root, sha256: &str, size: u64) -> Result<File> {
-    let file = blobs
-        .file(&format!("blobs/{sha256}"))
-        .with_context(|| format!("opening repository payload {sha256}"))?;
-    ensure!(
-        file.metadata()?.len() == size,
-        "payload length mismatch for {sha256}"
-    );
-    Ok(file)
+fn open_payload(
+    blobs: &crate::repo::release::pack_cache::PayloadStore,
+    sha256: &str,
+    size: u64,
+) -> Result<File> {
+    blobs.open_blob_file(sha256, size)
 }
 
 /// The hex GNU build ID of an ELF file. Only the headers and notes are read.
@@ -191,7 +187,12 @@ fn build_id(file: &File) -> Option<String> {
 
 /// Copy a payload to `destination`, replacing it atomically, after checking
 /// its length and digest.
-fn write_endpoint(blobs: &Root, sha256: &str, size: u64, destination: &Path) -> Result<()> {
+fn write_endpoint(
+    blobs: &crate::repo::release::pack_cache::PayloadStore,
+    sha256: &str,
+    size: u64,
+    destination: &Path,
+) -> Result<()> {
     let directory = destination.parent().context("endpoint has no directory")?;
     fs::create_dir_all(directory)?;
     let source = open_payload(blobs, sha256, size)?;

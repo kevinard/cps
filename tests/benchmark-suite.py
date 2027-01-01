@@ -244,6 +244,10 @@ def measure(cps, server, work, source, manifests, updates, options):
         run("plan_install", "install", "--root", "image", "-n",
             "--save-plan", "plan.json", *names)
         run("fetch_install", "fetch", "--root", "image", "plan.json", stats_port=stats_port)
+        blob_files, blob_bytes = dir_stats(work / "cache/blobs")
+        pack_files, pack_bytes = dir_stats(work / "cache/packs")
+        footprints["cache_payload_files"] = blob_files + pack_files
+        footprints["cache_payload_mib"] = round((blob_bytes + pack_bytes) / (1024 * 1024), 2)
 
         can_apply = (not existing) or os.geteuid() == 0
         if can_apply:
