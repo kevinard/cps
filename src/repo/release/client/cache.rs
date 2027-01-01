@@ -183,8 +183,19 @@ pub(crate) struct CacheRetention<'a> {
 #[derive(Debug)]
 pub(crate) struct PruneReport {
     pub blobs: Vec<(String, u64)>,
+    pub packs: Vec<(String, u64)>,
     pub bytes: u64,
     pub registered_roots: Vec<RetainedRoot>,
+}
+
+impl PruneReport {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blobs.is_empty() && self.packs.is_empty()
+    }
+
+    pub(crate) fn file_count(&self) -> usize {
+        self.blobs.len() + self.packs.len()
+    }
 }
 
 #[derive(Debug)]
@@ -468,13 +479,25 @@ fn prune(
             cached.insert(hash, entry.metadata()?.len());
         }
     }
+    let super::super::pack_cache::ScannedPacks {
+        index: pack_index,
+        indexed_on_disk,
+        verified_shas,
+        orphans: orphan_packs,
+        index_needs_save,
+    } = super::super::pack_cache::scan_cached_packs(&repo)?;
     if let Some(versions) = versions {
-        if versions > 0 && !cached.is_empty() {
+        if versions > 0 && (!cached.is_empty() || !pack_index.packs.is_empty()) {
+            let store = super::super::pack_cache::PayloadStore::from_verified_index(
+                &repo,
+                pack_index.clone(),
+                &verified_shas,
+            )?;
             keep_cached_versions(
                 &repo,
                 publisher,
                 key,
-                &cached,
+                &store,
                 versions,
                 &architectures,
                 &mut live,
@@ -492,6 +515,7 @@ fn prune(
     }
     let mut report = PruneReport {
         blobs: Vec::new(),
+        packs: Vec::new(),
         bytes: 0,
         registered_roots,
     };
@@ -505,12 +529,47 @@ fn prune(
             .context("payload size total overflow")?;
         report.blobs.push((hash, length));
     }
+    let mut dead_pack_shas = std::collections::HashSet::new();
+    let mut dead_pack_files = Vec::new();
+    for (&pack_sha, pack) in &pack_index.packs {
+        let pack_live = pack
+            .entries
+            .iter()
+            .any(|(blob_sha, _)| live.contains(&hex::encode(blob_sha)));
+        if !pack_live {
+            let name = pack.file_name();
+            dead_pack_shas.insert(pack_sha);
+            if indexed_on_disk.contains(&name) {
+                report.bytes = report
+                    .bytes
+                    .checked_add(pack.length)
+                    .context("payload size total overflow")?;
+                report.packs.push((name.clone(), pack.length));
+                dead_pack_files.push(name);
+            }
+        }
+    }
+    for (name, length) in orphan_packs {
+        report.bytes = report
+            .bytes
+            .checked_add(length)
+            .context("payload size total overflow")?;
+        report.packs.push((name.clone(), length));
+        dead_pack_files.push(name);
+    }
     if apply {
         for (hash, _) in &report.blobs {
             unlinkat(&directory, hash.as_str(), AtFlags::empty())
                 .with_context(|| format!("removing cached payload {hash}"))?;
         }
         directory.sync_all()?;
+        super::super::pack_cache::prune_pack_files(
+            &repo,
+            pack_index,
+            &dead_pack_shas,
+            &dead_pack_files,
+            index_needs_save,
+        )?;
     }
     Ok(report)
 }
@@ -519,7 +578,7 @@ fn keep_cached_versions(
     repo: &Path,
     publisher: &str,
     key: &[u8],
-    cached: &BTreeMap<String, u64>,
+    store: &super::super::pack_cache::PayloadStore,
     versions: usize,
     architectures: &BTreeSet<String>,
     live: &mut BTreeSet<String>,
@@ -527,7 +586,8 @@ fn keep_cached_versions(
     let root = Root::open(repo)?;
     let catalogs = root.dir("catalogs")?;
     let mut seen = BTreeSet::new();
-    let mut packages = BTreeMap::<_, BTreeMap<Version, BTreeSet<String>>>::new();
+    let mut candidates = Vec::new();
+    let mut unique_blobs: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for catalog in fs::read_dir(Root::fd_path(&catalogs))? {
         let catalog = catalog?;
         let Ok(hash) = catalog.file_name().into_string() else {
@@ -539,36 +599,66 @@ fn keep_cached_versions(
         let catalog = read_catalog(repo, &hash, publisher, key)
             .with_context(|| format!("reading cached catalog {hash}"))?;
         for (id, entry) in catalog.entries {
-            let targets = architectures
+            let targets: Vec<&String> = architectures
                 .iter()
-                .filter(|arch| entry.supports_architecture(arch));
+                .filter(|arch| entry.supports_architecture(arch))
+                .collect();
             let digest = entry.manifest_digest();
             // A cached predecessor can supply lineage without its manifests.
-            if targets.clone().next().is_none()
+            if targets.is_empty()
                 || !seen.insert(digest.to_owned())
                 || !path_present(&repo.join("manifests").join(digest))?
             {
                 continue;
             }
             let package = read_package(repo, publisher, &id, &entry)?;
-            let present: BTreeSet<_> = release_blobs([&package])?
+            let blobs: Vec<(String, u64)> = release_blobs([&package])?
                 .into_iter()
-                .filter(|(hash, length)| cached.get(*hash) == Some(length))
-                .map(|(hash, _)| hash.to_owned())
+                .map(|(h, len)| (h.to_owned(), len))
                 .collect();
-            if present.is_empty() {
-                continue;
+            for (h, len) in &blobs {
+                unique_blobs.entry(h.clone()).or_default().insert(*len);
             }
-            let manifest = package.manifest;
-            for arch in targets {
-                let retained = packages.entry((manifest.name.clone(), arch)).or_default();
-                retained
-                    .entry(manifest.version.clone())
-                    .or_default()
-                    .extend(present.iter().cloned());
-                if retained.len() > versions {
-                    retained.pop_first();
-                }
+            candidates.push((
+                package.manifest.name,
+                package.manifest.version,
+                targets,
+                blobs,
+            ));
+        }
+    }
+    let check_list: Vec<(String, u64)> = unique_blobs
+        .into_iter()
+        .flat_map(|(h, lens)| lens.into_iter().map(move |len| (h.clone(), len)))
+        .collect();
+    let check_refs: Vec<(&str, u64)> = check_list
+        .iter()
+        .map(|(h, len)| (h.as_str(), *len))
+        .collect();
+    let verified: std::collections::HashSet<(&str, u64)> = check_refs
+        .iter()
+        .copied()
+        .zip(store.check_blobs(&check_refs)?)
+        .filter_map(|(item, ok)| ok.then_some(item))
+        .collect();
+    let mut packages = BTreeMap::<_, BTreeMap<Version, BTreeSet<String>>>::new();
+    for (name, version, targets, blobs) in candidates {
+        let present: BTreeSet<String> = blobs
+            .into_iter()
+            .filter(|(h, len)| verified.contains(&(h.as_str(), *len)))
+            .map(|(h, _)| h)
+            .collect();
+        if present.is_empty() {
+            continue;
+        }
+        for arch in targets {
+            let retained = packages.entry((name.clone(), arch)).or_default();
+            retained
+                .entry(version.clone())
+                .or_default()
+                .extend(present.iter().cloned());
+            if retained.len() > versions {
+                retained.pop_first();
             }
         }
     }

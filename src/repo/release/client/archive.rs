@@ -5,19 +5,17 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tempfile::NamedTempFile;
 
 use crate::{
     image::Publisher,
     model::Node,
-    repo::{Batch, canonical_repo, catalog_objects, read_object, stage_blob},
+    repo::{Batch, canonical_repo, catalog_objects, read_object},
 };
 
 use super::{
     ARCHIVE, ATTESTATION_LIMIT, CATALOG_ROOT_LIMIT, Catalog, MANIFEST_LIMIT, Mirror, Published,
-    Root, cached_object, check_cache_origin, collect_rebuild_objects, fetch_repository_payloads,
-    lock_repo, open_state, path_present, prepare_objects, read_catalog, read_pointer, rebuild,
-    write_atomic,
+    Root, check_cache_origin, collect_rebuild_objects, fetch_repository_payloads, lock_repo,
+    open_state, path_present, prepare_objects, read_catalog, read_pointer, rebuild, write_atomic,
 };
 
 pub(crate) struct ArchiveCache {
@@ -104,12 +102,21 @@ impl ArchiveCache {
         blobs: BTreeMap<&str, &Node>,
     ) -> Result<()> {
         let mut missing = BTreeMap::new();
-        for (hash, node) in blobs {
-            let Node::File { size, .. } = node else {
-                unreachable!("payloads contain only files");
-            };
-            if !cached_object(&publisher.repo, &format!("blobs/{hash}"), hash, *size)? {
-                missing.insert(hash, (node, *size));
+        let dest_store = super::super::pack_cache::PayloadStore::open(&publisher.repo)?;
+        let requested: Vec<(&str, &Node, u64)> = blobs
+            .into_iter()
+            .map(|(hash, node)| {
+                let Node::File { size, .. } = node else {
+                    unreachable!("payloads contain only files");
+                };
+                (hash, node, *size)
+            })
+            .collect();
+        let check_items: Vec<(&str, u64)> = requested.iter().map(|&(h, _, sz)| (h, sz)).collect();
+        let already = dest_store.check_blobs(&check_items)?;
+        for ((hash, node, size), present) in requested.into_iter().zip(already) {
+            if !present {
+                missing.insert(hash, (node, size));
             }
         }
         if missing.is_empty() {
@@ -134,12 +141,23 @@ impl ArchiveCache {
         let destination = root.dir("blobs")?;
         let directory = Root::fd_path(&destination);
         let batch = Batch::new(&publisher.repo)?;
-        for (hash, (node, size)) in missing {
-            if !cached_object(&publisher.repo, &format!("blobs/{hash}"), hash, size)? {
-                let mut temp = NamedTempFile::new_in(&directory)?;
-                stage_blob(&self.repo, node, temp.as_file_mut())?;
+        let dest_store = super::super::pack_cache::PayloadStore::open(&publisher.repo)?;
+        let missing_vec: Vec<(&str, &Node, u64)> = missing
+            .into_iter()
+            .map(|(hash, (node, size))| (hash, node, size))
+            .collect();
+        let recheck: Vec<(&str, u64)> = missing_vec.iter().map(|&(h, _, sz)| (h, sz)).collect();
+        let still_missing: Vec<(&str, &Node)> = missing_vec
+            .into_iter()
+            .zip(dest_store.check_blobs(&recheck)?)
+            .filter_map(|((hash, node, _), present)| (!present).then_some((hash, node)))
+            .collect();
+        if !still_missing.is_empty() {
+            let source_store = super::super::pack_cache::PayloadStore::open(&self.repo)?;
+            source_store.stage_blobs(&still_missing, &directory, |temp, hash| {
                 temp.persist(directory.join(hash))?;
-            }
+                Ok(())
+            })?;
         }
         batch.sync()
     }

@@ -582,7 +582,7 @@ CONFIG
 fi
 if [[ $tuf_mirrors == 1 ]]; then
     "$cps" repo sync-profile --config image.kdl --index-only
-    test -z "$(find mirror-cache -path '*/blobs/*' -type f -print -quit)"
+    test -z "$(find mirror-cache \( -path '*/blobs/*' -o -path '*/packs/*' \) -type f -print -quit)"
 fi
 "$cps" image create --root base --config image.kdl
 state_dir=.cps
@@ -772,7 +772,7 @@ if $profiled; then
             echo 'The live mirror still served the withdrawn fallback kernel' >&2
             exit 1
         fi
-        grep -F "checking TUF target blobs/$old_kernel_hash" archive-repair.log || { cat archive-repair.log >&2; exit 1; }
+        grep -Eq "(checking TUF target blobs/$old_kernel_hash|missing object blobs/$old_kernel_hash in signed mirror index)" archive-repair.log || { cat archive-repair.log >&2; exit 1; }
         "$cps" fetch --root repair-probe --archive-cache "$fixture_publisher=fallback-archive" \
             fallback-repair.json
         "$cps" apply --root repair-probe fallback-repair.json
@@ -814,6 +814,7 @@ if $profiled; then
         publish_vm_mirror vm-profile profile-repo profile.trust.json 2 --retain-catalog "$(cat base-catalog)"
         trial_payload=$(sha256sum proto/etc/cps-vm-state | cut -d' ' -f1)
         cached_payload="mirror-cache/$fixture_publisher/blobs/$trial_payload"
+        cached_packed=0
         target="mirrors/$fixture_publisher/targets/$trial_payload.blobs-$trial_payload"
         if [[ ! -e $target ]]; then
             # Small payloads are packed; find the exact pack containing $trial_payload
@@ -823,10 +824,10 @@ if $profiled; then
                 meta_file="mirrors/$fixture_publisher/metadata/4.targets.json"
             fi
             index_hash=$(jq -er '.signed.targets["objects.index.zst"].hashes.sha256' "$meta_file")
-            target=$(python3 - "mirrors/$fixture_publisher/targets/$index_hash.objects.index.zst" \
-                "mirrors/$fixture_publisher/targets" "$trial_payload" <<'PY'
+            pack_sha=$(python3 - "mirrors/$fixture_publisher/targets/$index_hash.objects.index.zst" \
+                "$trial_payload" <<'PY'
 import struct, subprocess, sys
-index_path, targets_dir, wanted_hex = sys.argv[1:4]
+index_path, wanted_hex = sys.argv[1:3]
 wanted = bytes.fromhex(wanted_hex)
 try:
     from compression import zstd
@@ -845,11 +846,14 @@ for _ in range(pack_count):
         sha = raw[pos:pos + 32]; pos += 32
         pos += 8  # length
         if kind == 0 and sha == wanted:
-            print(f"{targets_dir}/{pack_sha}.pack-{pack_sha}.cpsp")
+            print(pack_sha)
             sys.exit(0)
 sys.exit(f"payload {wanted_hex} not found in {index_path}")
 PY
             )
+            target="mirrors/$fixture_publisher/targets/$pack_sha.pack-$pack_sha.cpsp"
+            cached_payload="mirror-cache/$fixture_publisher/packs/$pack_sha.cpsp"
+            cached_packed=1
         fi
         test ! -e "$cached_payload"
         prefetch=(repo sync-profile --config image.kdl --profile-payloads --root base)
@@ -872,7 +876,11 @@ PY
         mv -- unavailable-target "$target"
         "$cps" "${prefetch[@]}"
         cmp profile-repo/current "$primary_pointer"
-        cmp proto/etc/cps-vm-state "$cached_payload"
+        if [[ $cached_packed == 1 ]]; then
+            cmp "$target" "$cached_payload"
+        else
+            cmp proto/etc/cps-vm-state "$cached_payload"
+        fi
         echo 'Verified profile promotion waited for the selected payloads'
         timestamp=mirrors/vm-profile/metadata/timestamp.json
         mv -- "$timestamp" trial-tuf-timestamp.json

@@ -234,10 +234,13 @@ pub(super) fn run(command: ClientCommand) -> Result<()> {
             for (hash, length) in &report.blobs {
                 println!("{hash}\t{length}");
             }
+            for (pack, length) in &report.packs {
+                println!("{pack}\t{length}");
+            }
             let action = if apply { "Removed" } else { "Would remove" };
             println!(
                 "{action} {} payload file(s), {} bytes",
-                report.blobs.len(),
+                report.file_count(),
                 report.bytes
             );
         }

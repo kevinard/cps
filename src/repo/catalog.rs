@@ -1,4 +1,4 @@
-use super::{BuildEvidence, CatalogCheckpoint, CatalogEntry, stage_blob};
+use super::{BuildEvidence, CatalogCheckpoint, CatalogEntry};
 use crate::{
     kdl_format::publish_policy,
     model::{Node, validate_name, validate_publisher},
@@ -201,12 +201,20 @@ pub(crate) fn export_locked_repository(
             write_atomic(&destination.join(kind).join(digest), &content, true)?;
         }
     }
-    for (&digest, node) in blobs {
-        let mut file = File::create_new(destination.join("blobs").join(digest))?;
-        stage_blob(&publisher.repo, node, &mut file)?;
-        file.sync_all()?;
+    let blobs_dir = destination.join("blobs");
+    if !blobs.is_empty() {
+        let store = crate::repo::release::pack_cache::PayloadStore::open(&publisher.repo)?;
+        let items: Vec<(&str, &Node)> = blobs
+            .iter()
+            .map(|(&digest, &node)| (digest, node))
+            .collect();
+        store.stage_blobs(&items, &blobs_dir, |temp, digest| {
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(blobs_dir.join(digest))?;
+            Ok(())
+        })?;
     }
-    File::open(destination.join("blobs"))?.sync_all()?;
+    File::open(&blobs_dir)?.sync_all()?;
     let root = read_object(&publisher.repo, "catalogs", hash, CATALOG_ROOT_LIMIT)?;
     write_atomic(&destination.join("catalogs").join(hash), &root, true)?;
     Ok(())

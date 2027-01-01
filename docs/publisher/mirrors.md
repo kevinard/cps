@@ -186,6 +186,9 @@ kilobytes regardless of repository size, while enforcing client size limits:
 Client caches use format v2 (`cps mirror cache v2`) to match the single
 `objects` role layout; pre-release v1 caches (which trusted the older 16
 `objects-0..f` delegations) must be cleared before syncing from a v2 mirror.
+Downloaded payload packs are stored intact under `packs/<SHA256>.cpsp` with a
+compact local `packs/index` and streamed directly on apply instead of being
+unpacked into individual loose files under `blobs/`.
 
 To publish byte-level upgrade patches alongside full payloads, pass one or more
 `--delta-from` baseline catalogs during export:
