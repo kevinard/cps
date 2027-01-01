@@ -8,6 +8,10 @@ could check every file in a boot environment's `/usr` as it is read, against
 one digest that the boot chain authenticates. It can, without an object store
 and without giving up Btrfs snapshot sharing. CPS implements none of it yet.
 
+Two choices are settled: a verified `/usr` is opt-in because it
+[only takes staged updates](#live-updates), and [the host signs](#who-signs) the
+digest with its existing Secure Boot key.
+
 ## On this page
 
 - [The problem](#the-problem)
@@ -108,7 +112,7 @@ one. But CPS would have to hide the gap between the first file it replaces and
 the new mount, and a digest that is mounted live is on no signed command line.
 So everyday commands such as `cps install` would stage a trial and need a
 reboot, as kernel updates do today. That is the main cost for a desktop, and why
-this should be opt-in.
+this is opt-in.
 
 Changes that leave `/usr` alone, such as editing `/etc` or freezing a package,
 stay live.
