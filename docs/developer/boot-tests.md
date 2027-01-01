@@ -237,12 +237,15 @@ host. The guest:
    refuses it, and the system falls back.
 6. Stages that change again and boots it.
 
-The initramfs is systemd's with `mount.composefs`, built by `mkinitcpio`. An
+The initramfs is systemd's with `mount.composefs`, built by `mkinitcpio`. Set
+`CPS_VM_INITRD` to test a distribution's own, together with its kernel
+(`CPS_VM_KERNEL`, `CPS_VM_KERNEL_RELEASE` and `CPS_VM_KERNEL_MODULES_ROOT`). An
 emergency there reboots, which stands in for the user's reset. The guest's
 `/usr` is a CPS package with host tools. Besides the common settings and the
-OVMF variables above, it needs `ukify`, `sbctl`, `mkfs.erofs`, `mkinitcpio`, a
-kernel with fs-verity, and `mount.composefs` (`CPS_VM_MOUNT_COMPOSEFS`). With
-KVM it takes about 80 seconds.
+OVMF variables above, it needs `ukify`, `sbctl`, `mkfs.erofs`, `cpio` and a
+kernel with fs-verity, and without `CPS_VM_INITRD` also `mkinitcpio` and
+`mount.composefs` (`CPS_VM_MOUNT_COMPOSEFS`). With KVM it takes about 80
+seconds.
 
 ## File modes and boot unit tests
 

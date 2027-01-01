@@ -220,4 +220,5 @@ CPS needs, apart from where the contents are.
 - **Python bytecode.** Python run as root on an environment that is not verified
   yet writes `__pycache__` for modules packaged without it, and staging then
   refuses those files. CPS runs `ukify` with bytecode writing off.
-- **Not tested.** A TPM, a desktop, and Canopa's own initramfs.
+- **Not tested.** A TPM, a desktop, and a full Canopa system. The VM test also
+  passes with Canopa's kernel and initramfs, but on a root with host tools.

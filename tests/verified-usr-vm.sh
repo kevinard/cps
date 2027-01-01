@@ -15,17 +15,19 @@ release=${CPS_VM_KERNEL_RELEASE:-$(uname -r)}
 modules_root=${CPS_VM_KERNEL_MODULES_ROOT:-/}
 busybox=${CPS_VM_BUSYBOX:-/usr/lib/initcpio/busybox}
 formatter=${CPS_VM_MKFS_BTRFS:-mkfs.btrfs}
+prebuilt=${CPS_VM_INITRD:-}
 composefs=${CPS_VM_MOUNT_COMPOSEFS:-$(command -v mount.composefs || :)}
 systemd_boot=${CPS_VM_SYSTEMD_BOOT:-/usr/lib/systemd/boot/efi/systemd-bootx64.efi}
 stub=${CPS_VM_SYSTEMD_STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}
 code=${CPS_VM_OVMF_SECBOOT_CODE:-/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd}
 vars=${CPS_VM_OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
 accel=${CPS_VM_QEMU_ACCEL:-tcg}
-for command in "$qemu" "$formatter" ukify sbctl python3 openssl cpio mkinitcpio mkfs.erofs \
+for command in "$qemu" "$formatter" ukify sbctl python3 openssl cpio mkfs.erofs \
     mkfs.fat mcopy mmd sfdisk strip timeout modprobe; do
     command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
 done
-for file in "$cps" "$kernel" "$busybox" "$composefs" "$systemd_boot" "$stub" "$code" "$vars"; do
+for file in "$cps" "$kernel" "$busybox" "${prebuilt:-$composefs}" "$systemd_boot" "$stub" "$code" \
+    "$vars"; do
     test -r "$file" || { echo "Missing input: ${file:-mount.composefs}" >&2; exit 1; }
 done
 
@@ -38,33 +40,44 @@ cleanup() {
 trap cleanup EXIT
 cd -- "$work"
 
-# The initramfs is systemd's, with mount.composefs and no CPS code. An
-# emergency reboots, so that a boot that fails there uses up an attempt.
-mkdir -p hooks/install
-# CPS_VM_MOUNT_COMPOSEFS can use a library that is not installed.
-library=$(ldd "$composefs" | awk '$1 == "libcomposefs.so.1" { print $3 }')
-cat > hooks/install/verified-usr <<HOOK
+# The initramfs is systemd's, with mount.composefs and no CPS code: the one in
+# CPS_VM_INITRD, or one built here.
+if [[ -n $prebuilt ]]; then
+    cp -- "$prebuilt" initrd.img
+    chmod u+w initrd.img
+else
+    # CPS_VM_MOUNT_COMPOSEFS can use a library that is not installed.
+    library=$(ldd "$composefs" | awk '$1 == "libcomposefs.so.1" { print $3 }')
+    mkdir -p hooks/install
+    cat > hooks/install/verified-usr <<HOOK
 build() {
     add_binary "$composefs" /usr/bin/mount.composefs
     add_file "$(realpath -- "$library")" /usr/lib/libcomposefs.so.1
     add_module erofs
     add_module overlay
-    add_file "$work/emergency.conf" /etc/systemd/system/emergency.service.d/reboot.conf
 }
 HOOK
-cat > emergency.conf <<'UNIT'
+    cat > mkinitcpio.conf <<'CONF'
+MODULES=(virtio_pci virtio_blk btrfs)
+HOOKS=(base systemd verified-usr)
+COMPRESSION=zstd
+CONF
+    mkinitcpio -c mkinitcpio.conf -k "$release" -r "$modules_root" -D hooks \
+        -D /usr/lib/initcpio -g initrd.img > mkinitcpio.log 2>&1 ||
+        { cat mkinitcpio.log >&2; exit 1; }
+fi
+# An emergency reboots, so that a boot that fails there uses up an attempt. The
+# kernel unpacks this archive over the initramfs.
+dropin=emergency/etc/systemd/system/emergency.service.d
+mkdir -p "$dropin"
+cat > "$dropin/reboot.conf" <<'UNIT'
 [Service]
 ExecStartPre=
 ExecStart=
 ExecStart=/bin/sh -c 'journalctl --no-pager -o cat -u sysusr-usr.mount > /dev/console; echo "CPS_VM_INITRD: emergency" > /dev/console; systemctl reboot --force --force'
 UNIT
-cat > mkinitcpio.conf <<'CONF'
-MODULES=(virtio_pci virtio_blk btrfs)
-HOOKS=(base systemd verified-usr)
-COMPRESSION=zstd
-CONF
-mkinitcpio -c mkinitcpio.conf -k "$release" -r "$modules_root" -D hooks -D /usr/lib/initcpio \
-    -g initrd.img > mkinitcpio.log 2>&1 || { cat mkinitcpio.log >&2; exit 1; }
+truncate -s %4 initrd.img
+(cd emergency && find . -mindepth 1 | cpio --quiet -o -H newc) >> initrd.img
 
 # The guest's /usr is a package, because an index covers only files that a
 # package or trigger accounts for.
@@ -151,16 +164,16 @@ cat > "$root/etc/cps-vm.env" <<ENV
 options='$options'
 root_uuid=$root_uuid
 ENV
-truncate -s 2048M disk.raw
+truncate -s 2304M disk.raw
 sfdisk --quiet disk.raw <<PARTITIONS
 label: gpt
-start=2048,size=524288,type=uefi
+start=2048,size=1048576,type=uefi
 size=3407872,type=linux,uuid=$root_uuid
 PARTITIONS
 truncate -s 1664M seed.btrfs
 "$formatter" -q -f --rootdir files --subvol default:@ --subvol rw:@var \
     --subvol rw:@environments seed.btrfs
-dd if=seed.btrfs of=disk.raw bs=1M seek=257 conv=notrunc,sparse status=none
+dd if=seed.btrfs of=disk.raw bs=1M seek=513 conv=notrunc,sparse status=none
 # Setup mode boots an unsigned UKI, which enrolls the keys and registers the
 # first environment.
 mkdir -p esp/EFI/{BOOT,Linux}
@@ -168,7 +181,7 @@ cp "$systemd_boot" esp/EFI/BOOT/BOOTX64.EFI
 ukify build --config=/dev/null --linux="$kernel" --initrd=initrd.img \
     --cmdline="root=PARTUUID=$root_uuid rootflags=subvol=@ $options" \
     --os-release=$'ID=canopa\nNAME=Canopa setup\n' --output=esp/EFI/Linux/setup.efi >/dev/null 2>&1
-truncate -s 256M esp.fat
+truncate -s 512M esp.fat
 mkfs.fat -F 32 esp.fat >/dev/null
 mcopy -s -i esp.fat esp/EFI ::/
 dd if=esp.fat of=disk.raw bs=1M seek=1 conv=notrunc,sparse status=none
