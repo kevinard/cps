@@ -244,6 +244,7 @@ removing or renaming one is a breaking change.
 | `capabilities` | yes | A file's capabilities differ |
 | `hardlink` | yes | A path is not the hard link its manifest declares |
 | `unreadable` | yes | CPS could not inspect a managed path |
+| `unsealed` | yes | Not with `--quick`: a file in a [verified `/usr`](../setups/btrfs.md#verified-usr) has the right contents but lost its fs-verity seal, so the kernel refuses to read it. The next staged change seals it again |
 | `config-modified` | no | A preserved configuration file was edited locally |
 | `config-removed` | no | A preserved configuration file was removed locally |
 | `unmanaged` | yes | `--pristine` only: a path that no package, trigger, or systemd action owns |

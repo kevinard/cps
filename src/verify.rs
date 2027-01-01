@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use rustix::{fs::FileType, io::Errno};
 
 use crate::{
+    boot::usr_index,
     image::{
         FileRecords, Image, Installed, Managed, State,
         root::{Observation, Root},
@@ -15,6 +16,7 @@ use crate::{
     model::{Node, PackageSpec, validate_path},
     plan::{check_dependencies, effective_paths, hardlink_groups},
     repo::profiles::runtime::{self, DEFAULT_LIBRARY_DIRS},
+    verity,
 };
 
 /// One result of a verification. `cps verify --json` prints these as is, so
@@ -59,6 +61,9 @@ pub(crate) enum Code {
     Hardlink,
     /// CPS could not inspect a managed path.
     Unreadable,
+    /// A file in a verified `/usr` lost its fs-verity seal, so the kernel
+    /// refuses to read it although its contents are right.
+    Unsealed,
     /// A preserved configuration file was edited locally.
     ConfigModified,
     /// A preserved configuration file was removed locally.
@@ -389,6 +394,9 @@ fn check_state(
             "path ownership index differs from installed manifests".into(),
         ));
     }
+    // Quick verification guards changes that seal every file again, so a lost
+    // seal must not stop it.
+    let sealed_usr = matches!(contents, Contents::Hash) && root.exists(usr_index::INDEX)?;
     for (path, managed) in &expected {
         if !include(path) {
             continue;
@@ -427,6 +435,27 @@ fn check_state(
                 continue;
             }
         };
+        if sealed_usr
+            && path.starts_with("usr/")
+            && observed.as_ref() == Some(&managed.node)
+            // Empty files are not sealed.
+            && matches!(managed.node, Node::File { size: 1.., .. })
+        {
+            match root.file(path).and_then(|file| verity::measure(&file)) {
+                Ok(Some(_)) => {}
+                Ok(None) => findings.push(finding(
+                    Code::Unsealed,
+                    format!(
+                        "{path}: lost its fs-verity seal, so the kernel refuses to read it; the \
+                         next staged change seals it again"
+                    ),
+                )),
+                Err(error) => {
+                    findings.push(finding(Code::Unreadable, format!("{path}: {error:#}")));
+                }
+            }
+            continue;
+        }
         if observed.as_ref() == Some(&managed.node)
             || (!pristine && managed.implicit && observed.as_ref().is_some_and(Node::is_dir))
         {

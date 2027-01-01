@@ -151,6 +151,19 @@ case $step in
         test "$(tool) $(config)" = '2 2'
         report 'fell back from the trial with a replaced index'
         cps boot discard-trial
+
+        # The contents are right, but the kernel refuses a copy without a seal.
+        # The next staged change seals it, which the final step checks.
+        file=usr/share/cps-vm-kept
+        $bb cp -p "$beneath/$file" "$beneath/copy"
+        $bb mv "$beneath/copy" "$beneath/$file"
+        echo 3 > /proc/sys/vm/drop_caches
+        refused $bb cat /$file
+        cps verify --root / > /tmp/verify 2>&1 && exit 1
+        $bb grep "$file: lost its fs-verity seal" /tmp/verify
+        cps verify --quick --root /
+        report 'a lost seal is reported'
+
         cps upgrade --yes
         cps boot finalize-trial
         report 'staged from a verified environment'
@@ -159,6 +172,7 @@ case $step in
     final)
         verified
         test "$(tool) $(config)" = '3 2'
+        test "$($bb cat /usr/share/cps-vm-kept)" = kept
         bless
         cps boot list
         report 'done'

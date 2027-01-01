@@ -127,6 +127,7 @@ publish() {
     "$cps" publish manifests --repo repo --proto "$1" --key private.der manifest.kdl >/dev/null
 }
 mkdir -p proto-tool/usr/share proto-config/etc
+echo kept > proto-tool/usr/share/cps-vm-kept # the same in every version
 release_tool() { echo "$1" > proto-tool/usr/share/cps-vm-tool; publish proto-tool "$1.0.0-0" test/tool; }
 release_config() { echo "$1" > proto-config/etc/cps-vm-config; publish proto-config "$1.0.0-0" test/config; }
 publish "$base" 1.0.0-0 test/base
