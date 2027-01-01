@@ -130,23 +130,31 @@ pub(crate) fn export_debuginfod(
         Ok(())
     } else {
         let items: Vec<(&str, u64)> = unindexed.into_iter().collect();
-        blobs
-            .visit_blobs(&items, |_hash, content| match content {
+        // Record each build ID as soon as it is read so a later failure still
+        // persists already-scanned payloads in `cps-debuginfod.json`.
+        let scanned = std::sync::Mutex::new(BTreeMap::new());
+        let res = blobs.visit_blobs(&items, |hash, content| {
+            let id = match content {
                 crate::repo::release::pack_cache::BlobContent::Bytes(bytes) => {
-                    Ok(build_id_bytes(bytes))
+                    build_id_bytes(bytes)
                 }
-                crate::repo::release::pack_cache::BlobContent::File(file) => Ok(build_id(&file)),
-            })
-            .map(|scanned| {
-                for (hash, id) in scanned {
-                    index.payloads.insert(hash, id);
-                }
-            })
+                crate::repo::release::pack_cache::BlobContent::File(file) => build_id(&file),
+            };
+            if let Ok(mut guard) = scanned.lock() {
+                guard.insert(hash.to_owned(), id);
+            }
+            Ok(())
+        });
+        if let Ok(mut guard) = scanned.into_inner() {
+            index.payloads.append(&mut guard);
+        }
+        res.map(|_| ())
     };
 
     let walked = scan_result.and_then(|()| {
         type EndpointTargets = (u64, Vec<(String, PathBuf)>);
         let mut to_write: BTreeMap<&str, EndpointTargets> = BTreeMap::new();
+        let mut queued: BTreeMap<String, String> = BTreeMap::new();
         for package in &packages {
             for action in &package.manifest.action {
                 let Action::File {
@@ -168,9 +176,13 @@ pub(crate) fn export_debuginfod(
                 };
                 let endpoint = format!("{build_id}/{kind}");
                 let destination = output.join("buildid").join(&endpoint);
-                if let Some(kept) = index.endpoints.get(&endpoint)
-                    && destination.try_exists()?
-                {
+                let existing = queued.get(&endpoint).or_else(|| {
+                    index
+                        .endpoints
+                        .get(&endpoint)
+                        .filter(|_| destination.try_exists().unwrap_or(false))
+                });
+                if let Some(kept) = existing {
                     if kept != sha256 {
                         export.conflicts.push(Conflict {
                             endpoint,
@@ -181,12 +193,12 @@ pub(crate) fn export_debuginfod(
                     }
                     continue;
                 }
+                queued.insert(endpoint.clone(), sha256.clone());
                 to_write
                     .entry(sha256.as_str())
                     .or_insert_with(|| (*size, Vec::new()))
                     .1
-                    .push((endpoint.clone(), destination));
-                index.endpoints.insert(endpoint, sha256.clone());
+                    .push((endpoint, destination));
                 export.written += 1;
             }
         }
@@ -212,12 +224,13 @@ pub(crate) fn export_debuginfod(
                 .map(|(hash, node)| (hash.as_str(), node))
                 .collect();
             let stage_root = output.join("buildid");
-            blobs.stage_blobs(&items, &stage_root, |mut temp, hash| {
+            let persisted = std::sync::Mutex::new(Vec::<(String, String)>::new());
+            let stage_res = blobs.stage_blobs(&items, &stage_root, |mut temp, hash| {
                 let destinations = &to_write[hash].1;
                 let (last, rest) = destinations
                     .split_last()
                     .context("debuginfod payload has no destination")?;
-                for (_, dest) in rest {
+                for (endpoint, dest) in rest {
                     let dir = dest.parent().context("endpoint has no directory")?;
                     fs::create_dir_all(dir)?;
                     temp.rewind()?;
@@ -227,6 +240,9 @@ pub(crate) fn export_debuginfod(
                         .set_permissions(Permissions::from_mode(0o644))?;
                     copy.as_file().sync_all()?;
                     copy.persist(dest)?;
+                    if let Ok(mut guard) = persisted.lock() {
+                        guard.push((endpoint.clone(), hash.to_owned()));
+                    }
                 }
                 let dir = last.1.parent().context("endpoint has no directory")?;
                 fs::create_dir_all(dir)?;
@@ -234,8 +250,17 @@ pub(crate) fn export_debuginfod(
                     .set_permissions(Permissions::from_mode(0o644))?;
                 temp.as_file().sync_all()?;
                 temp.persist(&last.1)?;
+                if let Ok(mut guard) = persisted.lock() {
+                    guard.push((last.0.clone(), hash.to_owned()));
+                }
                 Ok(())
-            })?;
+            });
+            if let Ok(done) = persisted.into_inner() {
+                for (endpoint, hash) in done {
+                    index.endpoints.insert(endpoint, hash);
+                }
+            }
+            stage_res?;
         }
         anyhow::Ok(())
     });
@@ -432,6 +457,28 @@ mod tests {
                 (format!("{}/executable", hex::encode(ID)), first),
                 (format!("{}/executable", hex::encode(OTHER)), next),
             ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_export_conflicts_keep_first_payload_and_report_conflict() -> Result<()> {
+        let f = Fixture::new()?;
+        let first = elf(Some(&ID), b"first build in same export");
+        let second = elf(Some(&ID), b"conflicting build in same export");
+        publish(&f, "apps/tool", "1.0.0-1", &[("usr/bin/tool", &first)])?;
+        publish(&f, "apps/tool", "1.0.0-2", &[("usr/bin/tool", &second)])?;
+        let output = f.dir.path().join("debuginfod");
+        let report = export(&f, &output)?;
+        assert_eq!((report.written, report.endpoints), (1, 1));
+        let [conflict] = &report.conflicts[..] else {
+            panic!("expected one conflict, got {:?}", report.conflicts);
+        };
+        assert_eq!(conflict.kept, crate::model::digest(&first));
+        assert_eq!(conflict.package, "cps://canopa/apps/tool@1.0.0-2");
+        assert_eq!(
+            tree(&output)?,
+            BTreeMap::from([(format!("{}/executable", hex::encode(ID)), first)])
         );
         Ok(())
     }

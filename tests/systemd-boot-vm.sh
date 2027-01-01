@@ -772,7 +772,7 @@ if $profiled; then
             echo 'The live mirror still served the withdrawn fallback kernel' >&2
             exit 1
         fi
-        grep -F "checking TUF target blobs/$old_kernel_hash" archive-repair.log || { cat archive-repair.log >&2; exit 1; }
+        grep -Eq "(checking TUF target blobs/$old_kernel_hash|missing object blobs/$old_kernel_hash in signed mirror index)" archive-repair.log || { cat archive-repair.log >&2; exit 1; }
         "$cps" fetch --root repair-probe --archive-cache "$fixture_publisher=fallback-archive" \
             fallback-repair.json
         "$cps" apply --root repair-probe fallback-repair.json

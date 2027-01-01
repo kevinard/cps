@@ -124,6 +124,7 @@ impl PackCacheIndex {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, pack: CachedPack) {
         let pack_sha = pack.sha256;
         if self.packs.insert(pack_sha, pack).is_some() {
@@ -138,6 +139,14 @@ impl PackCacheIndex {
                     .push((pack_sha, blob_len));
             }
         }
+    }
+
+    /// Insert a batch of packs and rebuild the reverse lookup table once in O(N).
+    pub(crate) fn insert_batch(&mut self, packs: impl IntoIterator<Item = CachedPack>) {
+        for pack in packs {
+            self.packs.insert(pack.sha256, pack);
+        }
+        self.rebuild_lookup();
     }
 
     pub(crate) fn retain_packs(&mut self, keep: impl Fn(&[u8; 32], &CachedPack) -> bool) {
@@ -335,10 +344,21 @@ struct ReconciledPacks {
     verified_shas: HashSet<[u8; 32]>,
 }
 
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 fn reconcile_packs_on_disk(
     repo: &Path,
     existing: Option<&PackCacheIndex>,
     verify_existing: bool,
+    skip_shas: &HashSet<[u8; 32]>,
+    abort_on_local_io: bool,
 ) -> Result<ReconciledPacks> {
     let Ok(root) = Root::open(repo) else {
         return Ok(ReconciledPacks {
@@ -371,20 +391,34 @@ fn reconcile_packs_on_disk(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !entry.file_type()?.is_file() {
+        // Unlocked readers can race a concurrent fetch renaming `.tmp*` files.
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !file_type.is_file() {
             continue;
         }
-        let disk_len = entry.metadata()?.len();
+        let disk_len = match entry.metadata() {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
         if let Some(hex_sha) = name.strip_suffix(".cpsp")
             && validate_digest(hex_sha).is_ok()
         {
-            disk_packs.push((parse_hash_bytes(hex_sha)?, name, disk_len));
+            let pack_sha = parse_hash_bytes(hex_sha)?;
+            if skip_shas.contains(&pack_sha) {
+                continue;
+            }
+            disk_packs.push((pack_sha, name, disk_len));
         } else if name.starts_with(".tmp") {
             temp_orphans.push((name, disk_len));
         }
     }
 
-    let mut index = PackCacheIndex::default();
+    let mut kept_packs: Vec<CachedPack> = Vec::with_capacity(disk_packs.len());
     let mut indexed_on_disk = HashSet::new();
     let mut to_check: Vec<([u8; 32], String, u64, Option<CachedPack>)> = Vec::new();
 
@@ -396,7 +430,7 @@ fn reconcile_packs_on_disk(
                 to_check.push((pack_sha, name, disk_len, Some(pack.clone())));
             } else {
                 indexed_on_disk.insert(name);
-                index.insert(pack.clone());
+                kept_packs.push(pack.clone());
             }
         } else {
             to_check.push((pack_sha, name, disk_len, None));
@@ -408,50 +442,115 @@ fn reconcile_packs_on_disk(
     let mut verified_shas = HashSet::new();
 
     if !to_check.is_empty() {
+        enum CheckResult {
+            Keep {
+                pack_sha: [u8; 32],
+                name: String,
+                pack: CachedPack,
+                recovered: bool,
+            },
+            Corrupt {
+                name: String,
+                disk_len: u64,
+            },
+            Vanished,
+        }
+
         let checked = parallel::map_on(6, &to_check, |(pack_sha, name, disk_len, known)| {
             if let Some(pack) = known {
-                let ok = packs_root
-                    .file(name)
-                    .and_then(|file| pack::verify_pack_file(file, &pack.to_record()))
-                    .is_ok();
-                if ok {
-                    return Ok((
-                        *pack_sha,
-                        name.clone(),
-                        *disk_len,
-                        Ok((pack.clone(), false)),
-                    ));
+                match packs_root.file(name) {
+                    Ok(file) => match pack::verify_pack_file_classified(file, &pack.to_record()) {
+                        Ok(()) => {
+                            return Ok(CheckResult::Keep {
+                                pack_sha: *pack_sha,
+                                name: name.clone(),
+                                pack: pack.clone(),
+                                recovered: false,
+                            });
+                        }
+                        Err(pack::ExtractError::Local(err)) => {
+                            if abort_on_local_io {
+                                return Err(err.context(format!("verifying cached pack {name}")));
+                            }
+                            return Ok(CheckResult::Vanished);
+                        }
+                        Err(pack::ExtractError::Mirror(_)) => {}
+                    },
+                    Err(err) if is_not_found(&err) => return Ok(CheckResult::Vanished),
+                    Err(err) => {
+                        if abort_on_local_io {
+                            return Err(err.context(format!("opening cached pack {name}")));
+                        }
+                        return Ok(CheckResult::Vanished);
+                    }
                 }
             }
             // Either unindexed (damaged index / killed fetch) or the existing
             // record did not match the file (corrupt file or tampered index).
-            let result = packs_root
-                .file(name)
-                .and_then(|file| pack::inspect_pack_file(file, *pack_sha))
-                .and_then(|record| CachedPack::from_record(&record))
-                .map(|cached| (cached, true));
-            Ok((*pack_sha, name.clone(), *disk_len, result))
-        })?;
-        for (pack_sha, name, disk_len, result) in checked {
-            match result {
-                Ok((cached, was_recovered)) => {
-                    indexed_on_disk.insert(name);
-                    index.insert(cached);
-                    verified_shas.insert(pack_sha);
-                    recovered_any |= was_recovered;
+            let file = match packs_root.file(name) {
+                Ok(file) => file,
+                Err(err) if is_not_found(&err) => return Ok(CheckResult::Vanished),
+                Err(err) => {
+                    if abort_on_local_io {
+                        return Err(err.context(format!("opening cached pack {name}")));
+                    }
+                    return Ok(CheckResult::Vanished);
                 }
-                Err(_) => {
+            };
+            match pack::inspect_pack_file(file, *pack_sha) {
+                Ok(record) => match CachedPack::from_record(&record) {
+                    Ok(cached) => Ok(CheckResult::Keep {
+                        pack_sha: *pack_sha,
+                        name: name.clone(),
+                        pack: cached,
+                        recovered: true,
+                    }),
+                    Err(_) => Ok(CheckResult::Corrupt {
+                        name: name.clone(),
+                        disk_len: *disk_len,
+                    }),
+                },
+                Err(pack::ExtractError::Local(err)) => {
+                    if abort_on_local_io {
+                        return Err(err.context(format!("inspecting cached pack {name}")));
+                    }
+                    Ok(CheckResult::Vanished)
+                }
+                Err(pack::ExtractError::Mirror(_)) => Ok(CheckResult::Corrupt {
+                    name: name.clone(),
+                    disk_len: *disk_len,
+                }),
+            }
+        })?;
+        for outcome in checked {
+            match outcome {
+                CheckResult::Keep {
+                    pack_sha,
+                    name,
+                    pack,
+                    recovered,
+                } => {
+                    indexed_on_disk.insert(name);
+                    kept_packs.push(pack);
+                    verified_shas.insert(pack_sha);
+                    recovered_any |= recovered;
+                }
+                CheckResult::Corrupt { name, disk_len } => {
                     orphans.push((name, disk_len));
                 }
+                CheckResult::Vanished => {}
             }
         }
     }
+
+    let mut index = PackCacheIndex::default();
+    index.insert_batch(kept_packs);
 
     let stale_pack_shas = existing
         .map(|idx| {
             idx.packs
                 .keys()
-                .filter(|sha| !index.packs.contains_key(*sha))
+                .filter(|sha| !index.packs.contains_key(*sha) && !skip_shas.contains(*sha))
                 .copied()
                 .collect()
         })
@@ -468,22 +567,22 @@ fn reconcile_packs_on_disk(
 }
 
 /// Merge newly persisted payload packs into `repo/packs/index` atomically.
-/// If the existing index is missing or damaged, recovers any valid packs
-/// already on disk before merging so prior packs are never lost.
+/// Recovers any intact unindexed packs already on disk (from a damaged index
+/// or interrupted fetch) while skipping redundant re-verification of `new_packs`.
 pub(crate) fn record_packs(repo: &Path, new_packs: &[PackRecord]) -> Result<()> {
     if new_packs.is_empty() {
         return Ok(());
     }
     let repo_dir = RepoDir::open(repo)?;
     let loaded = PackCacheIndex::load_from_checked(&repo_dir)?;
-    let mut index = if loaded.damaged || loaded.missing {
-        reconcile_packs_on_disk(repo, None, false)?.index
-    } else {
-        loaded.index
-    };
-    for record in new_packs {
-        index.insert(CachedPack::from_record(record)?);
-    }
+    let existing = (!loaded.damaged && !loaded.missing).then_some(&loaded.index);
+    let new_shas: HashSet<[u8; 32]> = new_packs.iter().map(|p| p.sha256).collect();
+    let mut index = reconcile_packs_on_disk(repo, existing, false, &new_shas, false)?.index;
+    let new_cached: Vec<CachedPack> = new_packs
+        .iter()
+        .map(CachedPack::from_record)
+        .collect::<Result<_>>()?;
+    index.insert_batch(new_cached);
     index.save_to(repo, false)
 }
 
@@ -507,19 +606,16 @@ impl PayloadStore {
     pub(crate) fn open(repo: &Path) -> Result<Self> {
         let repo_dir = RepoDir::open(repo)?;
         let loaded = PackCacheIndex::load_from_checked(&repo_dir)?;
-        let (index, pre_verified) = if loaded.damaged || loaded.missing {
-            let reconciled = reconcile_packs_on_disk(repo, None, false)?;
-            (reconciled.index, reconciled.verified_shas)
-        } else {
-            (loaded.index, HashSet::new())
-        };
-        let mut verified = HashMap::with_capacity(pre_verified.len());
-        for sha in pre_verified {
+        let existing = (!loaded.damaged && !loaded.missing).then_some(&loaded.index);
+        let empty = HashSet::new();
+        let reconciled = reconcile_packs_on_disk(repo, existing, false, &empty, false)?;
+        let mut verified = HashMap::with_capacity(reconciled.verified_shas.len());
+        for sha in reconciled.verified_shas {
             verified.insert(sha, true);
         }
         Ok(Self {
             repo_dir,
-            index,
+            index: reconciled.index,
             verified_packs: Mutex::new(verified),
         })
     }
@@ -726,8 +822,8 @@ impl PayloadStore {
                     Ok(())
                 }) {
                     Ok(()) => Ok(PackJobOutcome::Ok(staged)),
-                    Err(PackStreamError::Local(err)) => Err(err),
-                    Err(PackStreamError::Corrupt(err)) => Ok(PackJobOutcome::Corrupt {
+                    Err(PackStreamError::Callback(err)) => Err(err),
+                    Err(PackStreamError::Pack(err)) => Ok(PackJobOutcome::Corrupt {
                         pack_sha: *pack_sha,
                         staged,
                         staged_hashes,
@@ -879,8 +975,8 @@ impl PayloadStore {
                     Ok(())
                 }) {
                     Ok(()) => Ok(VisitOutcome::Ok(done)),
-                    Err(PackStreamError::Local(err)) => Err(err),
-                    Err(PackStreamError::Corrupt(err)) => Ok(VisitOutcome::Corrupt {
+                    Err(PackStreamError::Callback(err)) => Err(err),
+                    Err(PackStreamError::Pack(err)) => Ok(VisitOutcome::Corrupt {
                         pack_sha: *pack_sha,
                         done,
                         done_hashes,
@@ -965,8 +1061,8 @@ impl PayloadStore {
                         destination.rewind()?;
                         last_err = Some(anyhow::anyhow!("opening repository payload {sha256}"));
                     }
-                    Err(PackStreamError::Local(err)) => return Err(err),
-                    Err(PackStreamError::Corrupt(err)) => {
+                    Err(PackStreamError::Callback(err)) => return Err(err),
+                    Err(PackStreamError::Pack(err)) => {
                         destination.set_len(0)?;
                         destination.rewind()?;
                         last_err = Some(err);
@@ -1032,8 +1128,8 @@ impl PayloadStore {
                     Ok(()) => {
                         last_err = Some(anyhow::anyhow!("opening repository payload {hash}"));
                     }
-                    Err(PackStreamError::Local(err)) => return Err(err),
-                    Err(PackStreamError::Corrupt(err)) => {
+                    Err(PackStreamError::Callback(err)) => return Err(err),
+                    Err(PackStreamError::Pack(err)) => {
                         last_err = Some(err);
                     }
                 }
@@ -1161,7 +1257,8 @@ pub(crate) fn scan_cached_packs(repo: &Path) -> Result<ScannedPacks> {
     let repo_dir = RepoDir::open(repo)?;
     let loaded = PackCacheIndex::load_from_checked(&repo_dir)?;
     let existing = (!loaded.damaged && !loaded.missing).then_some(&loaded.index);
-    let reconciled = reconcile_packs_on_disk(repo, existing, true)?;
+    let empty = HashSet::new();
+    let reconciled = reconcile_packs_on_disk(repo, existing, true, &empty, true)?;
     let index_needs_save =
         loaded.damaged || reconciled.recovered_any || !reconciled.stale_pack_shas.is_empty();
     Ok(ScannedPacks {
@@ -1386,12 +1483,15 @@ mod tests {
             vec![true, true, true]
         );
 
+        // Open a FRESH store (empty verified_packs) so stage_blobs genuinely hits
+        // corrupt pack 1 mid-stream and exercises its fallback retry loop.
+        let fresh_store = PayloadStore::open(&cache)?;
         let stage = dir.path().join("stage-out");
         fs::create_dir(&stage)?;
         let node_a = file_node(&hash_a, &data_a);
         let node_b = file_node(&hash_b, &data_b);
         let node_c = file_node(&hash_c, &data_c);
-        let staged = store.stage_blobs(
+        let staged = fresh_store.stage_blobs(
             &[
                 (hash_a.as_str(), &node_a),
                 (hash_b.as_str(), &node_b),
@@ -1408,6 +1508,64 @@ mod tests {
         assert_eq!(fs::read(stage.join(&hash_b))?, data_b);
         assert_eq!(fs::read(stage.join(&hash_c))?, data_c);
 
+        // Partial-persistence fallback: build a pack whose first entry is valid
+        // and whose second entry fails its digest, so entry 1 is persisted via
+        // persist_noclobber before entry 2 triggers fallback to loose B.
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(b"CPSP0001");
+        raw_stream.push(ObjectKind::Blobs as u8);
+        raw_stream.extend_from_slice(&parse_hash_bytes(&hash_a)?);
+        raw_stream.extend_from_slice(&(data_a.len() as u64).to_le_bytes());
+        raw_stream.extend_from_slice(&data_a);
+        raw_stream.push(ObjectKind::Blobs as u8);
+        raw_stream.extend_from_slice(&parse_hash_bytes(&hash_b)?);
+        raw_stream.extend_from_slice(&(data_b.len() as u64).to_le_bytes());
+        let mut corrupt_b = data_b.clone();
+        corrupt_b[0] ^= 0xff;
+        raw_stream.extend_from_slice(&corrupt_b);
+        let partial_compressed = compress_bytes(&raw_stream, 1)?;
+        let partial_sha = parse_hash_bytes(&crate::model::digest(&partial_compressed))?;
+        let partial_rec = PackRecord {
+            sha256: partial_sha,
+            length: partial_compressed.len() as u64,
+            uncompressed_length: raw_stream.len() as u64,
+            entries: vec![
+                PackEntry {
+                    kind: ObjectKind::Blobs,
+                    sha256: parse_hash_bytes(&hash_a)?,
+                    length: data_a.len() as u64,
+                },
+                PackEntry {
+                    kind: ObjectKind::Blobs,
+                    sha256: parse_hash_bytes(&hash_b)?,
+                    length: data_b.len() as u64,
+                },
+            ],
+        };
+        let partial_cache = dir.path().join("partial-cache");
+        fs::create_dir_all(partial_cache.join("blobs"))?;
+        let partial_root = ensure_packs_dir(&partial_cache)?;
+        fs::write(
+            Root::fd_path(partial_root.as_file()).join(pack_file_name(&partial_sha)),
+            &partial_compressed,
+        )?;
+        fs::write(partial_cache.join("blobs").join(&hash_b), &data_b)?;
+        record_packs(&partial_cache, &[partial_rec])?;
+        let partial_stage = dir.path().join("partial-stage");
+        fs::create_dir(&partial_stage)?;
+        let partial_store = PayloadStore::open(&partial_cache)?;
+        let partial_staged = partial_store.stage_blobs(
+            &[(hash_a.as_str(), &node_a), (hash_b.as_str(), &node_b)],
+            &partial_stage,
+            |temp, hash| {
+                temp.persist_noclobber(partial_stage.join(hash))?;
+                Ok(hash.to_owned())
+            },
+        )?;
+        assert_eq!(partial_staged.len(), 2);
+        assert_eq!(fs::read(partial_stage.join(&hash_a))?, data_a);
+        assert_eq!(fs::read(partial_stage.join(&hash_b))?, data_b);
+
         // Single-file stage_one and open_blob_file also fall back cleanly in both directions.
         for (node, hash, expected) in [
             (&node_a, &hash_a, &data_a),
@@ -1415,16 +1573,59 @@ mod tests {
             (&node_c, &hash_c, &data_c),
         ] {
             let mut dst = tempfile::tempfile()?;
-            store.stage_one(node, &mut dst)?;
+            fresh_store.stage_one(node, &mut dst)?;
             dst.rewind()?;
             let mut got = Vec::new();
             dst.read_to_end(&mut got)?;
             assert_eq!(&got, expected);
 
-            let mut opened = store.open_blob_file(hash, expected.len() as u64)?;
+            let mut opened = fresh_store.open_blob_file(hash, expected.len() as u64)?;
             let mut got_open = Vec::new();
             opened.read_to_end(&mut got_open)?;
             assert_eq!(&got_open, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_incremental_fetch_and_unreadable_pack_prune_abort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data_a = b"pack-one-alpha\n".repeat(30);
+        let data_b = b"pack-one-beta\n".repeat(30);
+        let data_c = b"pack-two-gamma\n".repeat(30);
+        let data_d = b"pack-two-delta\n".repeat(30);
+        let hash_a = crate::model::digest(&data_a);
+        let hash_b = crate::model::digest(&data_b);
+        let hash_c = crate::model::digest(&data_c);
+        let hash_d = crate::model::digest(&data_d);
+
+        let (rec1, path1) = make_pack(dir.path(), "i1", &[(&hash_a, &data_a), (&hash_b, &data_b)])?;
+        let (rec2, path2) = make_pack(dir.path(), "i2", &[(&hash_c, &data_c), (&hash_d, &data_d)])?;
+
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(cache.join("blobs"))?;
+        let packs_root = ensure_packs_dir(&cache)?;
+        let p1_dest = Root::fd_path(packs_root.as_file()).join(pack_file_name(&rec1.sha256));
+        let p2_dest = Root::fd_path(packs_root.as_file()).join(pack_file_name(&rec2.sha256));
+        fs::copy(&path1, &p1_dest)?;
+        record_packs(&cache, &[rec1])?;
+
+        // Simulate a killed incremental fetch: valid packs/index for pack 1, plus
+        // intact pack 2 persisted on disk without being indexed.
+        fs::copy(&path2, &p2_dest)?;
+        let store = PayloadStore::open(&cache)?;
+        assert!(store.contains_blob(&hash_a, data_a.len() as u64)?);
+        assert!(store.contains_blob(&hash_c, data_c.len() as u64)?);
+        assert!(store.contains_blob(&hash_d, data_d.len() as u64)?);
+
+        // An unreadable pack (EACCES) must abort pruning rather than classifying
+        // it as a corrupt orphan to delete (skip when running as root).
+        if rustix::process::geteuid().as_raw() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p1_dest, fs::Permissions::from_mode(0o000))?;
+            let res = scan_cached_packs(&cache);
+            fs::set_permissions(&p1_dest, fs::Permissions::from_mode(0o600))?;
+            assert!(res.is_err(), "prune scan must abort on unreadable pack");
         }
         Ok(())
     }

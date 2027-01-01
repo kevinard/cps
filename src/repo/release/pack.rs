@@ -1041,26 +1041,45 @@ pub(crate) fn verify_pack_file(file: File, pack: &PackRecord) -> Result<()> {
     extract_pack(file, pack, &empty, Path::new("/nonexistent"))
 }
 
+/// Like [`verify_pack_file`], preserving the distinction between local I/O
+/// failures (`ExtractError::Local`) and pack corruption (`ExtractError::Mirror`).
+pub(crate) fn verify_pack_file_classified(
+    file: File,
+    pack: &PackRecord,
+) -> std::result::Result<(), ExtractError> {
+    let empty = HashSet::new();
+    extract_pack_inner(file, pack, &empty, Path::new("/nonexistent"), true)
+}
+
 /// Error returned while streaming blobs out of a cached pack file.
 pub(crate) enum PackStreamError {
-    /// Local filesystem / callback failure (e.g. `ENOSPC`, `EIO`) that should
-    /// abort immediately rather than falling back to another copy.
-    Local(anyhow::Error),
-    /// Pack corruption, truncation, or digest/header mismatch where an
-    /// alternate cached pack or loose blob may still satisfy the request.
-    Corrupt(anyhow::Error),
+    /// Error from the caller's callback (e.g. destination `ENOSPC` / `EIO`)
+    /// that must abort immediately rather than falling back to another copy.
+    Callback(anyhow::Error),
+    /// Error reading, decompressing, or verifying the source `.cpsp` pack
+    /// (including filesystem data checksum `EIO`, truncation, or digest
+    /// mismatch) where an alternate cached pack or loose blob may still satisfy
+    /// the request.
+    Pack(anyhow::Error),
 }
 
 /// Inspect and fully verify a payload-only `.cpsp` file on disk against its
 /// expected outer SHA-256, reconstructing its [`PackRecord`] directly from the
-/// verified stream. Used to self-heal a missing or damaged local `packs/index`
-/// and to recover completed packs left behind by an interrupted fetch.
-pub(crate) fn inspect_pack_file(compressed: File, expected_sha256: [u8; 32]) -> Result<PackRecord> {
-    let file_len = compressed.metadata()?.len();
-    ensure!(
-        file_len > 0 && file_len <= PACK_MAX_COMPRESSED,
-        "cached pack length {file_len} outside bounds"
-    );
+/// verified stream. Distinguishes local read/stat I/O errors
+/// ([`ExtractError::Local`]) from proven corruption ([`ExtractError::Mirror`]).
+pub(crate) fn inspect_pack_file(
+    compressed: File,
+    expected_sha256: [u8; 32],
+) -> std::result::Result<PackRecord, ExtractError> {
+    let file_len = compressed
+        .metadata()
+        .map_err(|err| ExtractError::Local(anyhow::Error::new(err)))?
+        .len();
+    if file_len == 0 || file_len > PACK_MAX_COMPRESSED {
+        return Err(ExtractError::Mirror(anyhow::anyhow!(
+            "cached pack length {file_len} outside bounds"
+        )));
+    }
 
     struct InspectWriter {
         state: InspectState,
@@ -1184,35 +1203,54 @@ pub(crate) fn inspect_pack_file(compressed: File, expected_sha256: [u8; 32]) -> 
         }
     }
 
+    let mut source = TrackedSource {
+        inner: compressed,
+        local_error: None,
+    };
     let mut writer = InspectWriter {
         state: InspectState::Magic([0; 8], 0),
         entries: Vec::new(),
         seen: HashSet::new(),
         uncompressed_length: 0,
     };
-    let mut hashing = Hashing::new(compressed.take(PACK_MAX_COMPRESSED.saturating_add(1)));
-    crate::io_util::decompress_stream(
+    let mut hashing = Hashing::new((&mut source).take(PACK_MAX_COMPRESSED.saturating_add(1)));
+    let res = crate::io_util::decompress_stream(
         &mut hashing,
         &mut writer,
         Some(PAYLOAD_ZSTD_WINDOW_LOG),
         PACK_MAX_UNCOMPRESSED,
         false,
     )
-    .with_context(|| format!("inspecting cached pack {}", hex::encode(expected_sha256)))?;
-    with_io_buf(|buf| -> io::Result<()> {
+    .with_context(|| format!("inspecting cached pack {}", hex::encode(expected_sha256)));
+    if let Err(err) = res {
+        if let Some(local) = source.local_error.take() {
+            return Err(ExtractError::Local(anyhow::Error::new(local).context(
+                format!("reading cached pack {}", hex::encode(expected_sha256)),
+            )));
+        }
+        return Err(ExtractError::Mirror(err));
+    }
+    if let Err(err) = with_io_buf(|buf| -> io::Result<()> {
         while hashing.read(buf)? != 0 {}
         Ok(())
-    })?;
+    }) {
+        let local = source.local_error.take().unwrap_or(err);
+        return Err(ExtractError::Local(anyhow::Error::new(local).context(
+            format!("reading cached pack {}", hex::encode(expected_sha256)),
+        )));
+    }
     let outer = hashing.finish();
-    ensure!(
-        outer.length == file_len && outer.sha256 == hex::encode(expected_sha256),
-        "cached pack {} length or digest mismatch",
-        hex::encode(expected_sha256)
-    );
-    ensure!(
-        matches!(writer.state, InspectState::Header(_, 0)) && !writer.entries.is_empty(),
-        "cached pack stream truncated or empty"
-    );
+    if outer.length != file_len || outer.sha256 != hex::encode(expected_sha256) {
+        return Err(ExtractError::Mirror(anyhow::anyhow!(
+            "cached pack {} length or digest mismatch",
+            hex::encode(expected_sha256)
+        )));
+    }
+    if !matches!(writer.state, InspectState::Header(_, 0)) || writer.entries.is_empty() {
+        return Err(ExtractError::Mirror(anyhow::anyhow!(
+            "cached pack stream truncated or empty"
+        )));
+    }
     Ok(PackRecord {
         sha256: expected_sha256,
         length: outer.length,
@@ -1406,40 +1444,40 @@ pub(crate) fn stream_pack_blobs(
     .with_context(|| format!("decompressing cached pack {}", pack.target_name()));
     if let Err(err) = res {
         if let Some(cb_err) = writer.callback_err.take() {
-            return Err(PackStreamError::Local(cb_err));
+            return Err(PackStreamError::Callback(cb_err));
         }
         if let Some(local) = source.local_error.take() {
-            return Err(PackStreamError::Local(
+            return Err(PackStreamError::Pack(
                 anyhow::Error::new(local)
                     .context(format!("reading cached pack {}", pack.target_name())),
             ));
         }
-        return Err(PackStreamError::Corrupt(err));
+        return Err(PackStreamError::Pack(err));
     }
     if let Err(err) = with_io_buf(|buf| -> io::Result<()> {
         while hashing.read(buf)? != 0 {}
         Ok(())
     }) {
         let local = source.local_error.take().unwrap_or(err);
-        return Err(PackStreamError::Local(
+        return Err(PackStreamError::Pack(
             anyhow::Error::new(local)
                 .context(format!("reading cached pack {}", pack.target_name())),
         ));
     }
     let outer = hashing.finish();
     if outer.length != pack.length || outer.sha256 != hex::encode(pack.sha256) {
-        return Err(PackStreamError::Corrupt(anyhow::anyhow!(
+        return Err(PackStreamError::Pack(anyhow::anyhow!(
             "cached pack {} length or digest mismatch",
             pack.target_name()
         )));
     }
     if !matches!(writer.state, CallbackState::Done) || writer.entry_idx != pack.entries.len() {
-        return Err(PackStreamError::Corrupt(anyhow::anyhow!(
+        return Err(PackStreamError::Pack(anyhow::anyhow!(
             "cached pack stream ended early"
         )));
     }
     if writer.delivered != wanted.len() {
-        return Err(PackStreamError::Corrupt(anyhow::anyhow!(
+        return Err(PackStreamError::Pack(anyhow::anyhow!(
             "cached pack {} missing requested blob(s)",
             pack.target_name()
         )));

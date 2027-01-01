@@ -1338,16 +1338,6 @@ fn abort_payloads<'a>(
     };
     let mut stores: BTreeMap<&str, Option<crate::repo::release::pack_cache::PayloadStore>> =
         BTreeMap::new();
-    for publisher in base.publishers.as_slice() {
-        let store = if publisher.repo.try_exists()? {
-            Some(crate::repo::release::pack_cache::PayloadStore::open(
-                &publisher.repo,
-            )?)
-        } else {
-            None
-        };
-        stores.insert(publisher.name.as_str(), store);
-    }
     'payloads: for (hash, (node, paths)) in needed {
         let Node::File { size, .. } = node else {
             unreachable!("payloads contain only files");
@@ -1381,7 +1371,20 @@ fn abort_payloads<'a>(
             .map(|(publisher, _)| *publisher)
             .chain(base.publishers.as_slice());
         for publisher in candidates {
-            if let Some(Some(store)) = stores.get(publisher.name.as_str())
+            let store = match stores.entry(publisher.name.as_str()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let opened = if publisher.repo.try_exists()? {
+                        Some(crate::repo::release::pack_cache::PayloadStore::open(
+                            &publisher.repo,
+                        )?)
+                    } else {
+                        None
+                    };
+                    entry.insert(opened)
+                }
+            };
+            if let Some(store) = store
                 && store.contains_blob(hash, *size)?
             {
                 payloads

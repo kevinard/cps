@@ -1752,14 +1752,31 @@ impl LoadedMirror {
                 .await?;
         }
         if !blobs.is_empty() {
-            self.mark_dirty(repo)?;
-            stream::iter(blobs)
-                .map(|(hash, len)| async move {
-                    fetch_verified_payload(&self.verified, repo, &hash, len).await
-                })
-                .buffer_unordered(DOWNLOADS)
-                .try_for_each(|()| async { Ok(()) })
-                .await?;
+            let repo_owned = repo.to_owned();
+            let missing_blobs = blocking(move || {
+                let store = super::pack_cache::PayloadStore::open(&repo_owned)?;
+                let refs: Vec<(&str, u64)> = blobs
+                    .iter()
+                    .map(|(hash, len)| (hash.as_str(), *len))
+                    .collect();
+                let cached = store.check_blobs(&refs)?;
+                Ok(blobs
+                    .into_iter()
+                    .zip(cached)
+                    .filter_map(|(item, ok)| (!ok).then_some(item))
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+            if !missing_blobs.is_empty() {
+                self.mark_dirty(repo)?;
+                stream::iter(missing_blobs)
+                    .map(|(hash, len)| async move {
+                        fetch_verified_payload(&self.verified, repo, &hash, len, true).await
+                    })
+                    .buffer_unordered(DOWNLOADS)
+                    .try_for_each(|()| async { Ok(()) })
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -2519,13 +2536,18 @@ async fn fetch_verified_payload(
     repo: &Path,
     hash: &str,
     length: u64,
+    prechecked: bool,
 ) -> Result<()> {
     let target = checked_payload_target(verified, hash, length)?;
     let parent = repo.join("blobs");
     let destination = parent.join(hash);
-    let (cache, digest) = (repo.to_owned(), hash.to_owned());
-    if blocking(move || cached_object(&cache, &format!("blobs/{digest}"), &digest, length)).await? {
-        return Ok(());
+    if !prechecked {
+        let (cache, digest) = (repo.to_owned(), hash.to_owned());
+        if blocking(move || cached_object(&cache, &format!("blobs/{digest}"), &digest, length))
+            .await?
+        {
+            return Ok(());
+        }
     }
     let mut result = NamedTempFile::new_in(&parent)?;
     if target.compressed {

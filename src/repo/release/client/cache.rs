@@ -586,7 +586,8 @@ fn keep_cached_versions(
     let root = Root::open(repo)?;
     let catalogs = root.dir("catalogs")?;
     let mut seen = BTreeSet::new();
-    let mut packages = BTreeMap::<_, BTreeMap<Version, BTreeSet<String>>>::new();
+    let mut candidates = Vec::new();
+    let mut unique_blobs: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for catalog in fs::read_dir(Root::fd_path(&catalogs))? {
         let catalog = catalog?;
         let Ok(hash) = catalog.file_name().into_string() else {
@@ -598,37 +599,66 @@ fn keep_cached_versions(
         let catalog = read_catalog(repo, &hash, publisher, key)
             .with_context(|| format!("reading cached catalog {hash}"))?;
         for (id, entry) in catalog.entries {
-            let targets = architectures
+            let targets: Vec<&String> = architectures
                 .iter()
-                .filter(|arch| entry.supports_architecture(arch));
+                .filter(|arch| entry.supports_architecture(arch))
+                .collect();
             let digest = entry.manifest_digest();
             // A cached predecessor can supply lineage without its manifests.
-            if targets.clone().next().is_none()
+            if targets.is_empty()
                 || !seen.insert(digest.to_owned())
                 || !path_present(&repo.join("manifests").join(digest))?
             {
                 continue;
             }
             let package = read_package(repo, publisher, &id, &entry)?;
-            let mut present = BTreeSet::new();
-            for (hash, length) in release_blobs([&package])? {
-                if store.contains_blob(hash, length)? {
-                    present.insert(hash.to_owned());
-                }
+            let blobs: Vec<(String, u64)> = release_blobs([&package])?
+                .into_iter()
+                .map(|(h, len)| (h.to_owned(), len))
+                .collect();
+            for (h, len) in &blobs {
+                unique_blobs.entry(h.clone()).or_default().insert(*len);
             }
-            if present.is_empty() {
-                continue;
-            }
-            let manifest = package.manifest;
-            for arch in targets {
-                let retained = packages.entry((manifest.name.clone(), arch)).or_default();
-                retained
-                    .entry(manifest.version.clone())
-                    .or_default()
-                    .extend(present.iter().cloned());
-                if retained.len() > versions {
-                    retained.pop_first();
-                }
+            candidates.push((
+                package.manifest.name,
+                package.manifest.version,
+                targets,
+                blobs,
+            ));
+        }
+    }
+    let check_list: Vec<(String, u64)> = unique_blobs
+        .into_iter()
+        .flat_map(|(h, lens)| lens.into_iter().map(move |len| (h.clone(), len)))
+        .collect();
+    let check_refs: Vec<(&str, u64)> = check_list
+        .iter()
+        .map(|(h, len)| (h.as_str(), *len))
+        .collect();
+    let verified: std::collections::HashSet<(&str, u64)> = check_refs
+        .iter()
+        .copied()
+        .zip(store.check_blobs(&check_refs)?)
+        .filter_map(|(item, ok)| ok.then_some(item))
+        .collect();
+    let mut packages = BTreeMap::<_, BTreeMap<Version, BTreeSet<String>>>::new();
+    for (name, version, targets, blobs) in candidates {
+        let present: BTreeSet<String> = blobs
+            .into_iter()
+            .filter(|(h, len)| verified.contains(&(h.as_str(), *len)))
+            .map(|(h, _)| h)
+            .collect();
+        if present.is_empty() {
+            continue;
+        }
+        for arch in targets {
+            let retained = packages.entry((name.clone(), arch)).or_default();
+            retained
+                .entry(version.clone())
+                .or_default()
+                .extend(present.iter().cloned());
+            if retained.len() > versions {
+                retained.pop_first();
             }
         }
     }

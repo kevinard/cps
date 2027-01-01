@@ -2749,12 +2749,18 @@ fn packed_payload_cache_installs_repairs_and_prunes_without_loose_blobs() -> Res
     assert!(packs_v2[0].exists());
 
     // Killed-fetch recovery: removing packs/index while leaving the intact .cpsp
-    // file on disk lets fetch reuse it without contacting the mirror.
+    // file on disk lets offline repair reuse it without contacting the mirror.
     fs::remove_file(cache.join("packs/index"))?;
     let m2_offline = work.join("mirror-2-offline");
     fs::rename(&m2, &m2_offline)?;
+    fs::write(f.root.join("usr/share/demo/one"), "damaged-v2")?;
     let repair_v2 = plan(&f.root, Request::Repair { packages: vec![] })?;
-    assert_eq!(fetch_plan(&f.root, &repair_v2)?, 0);
+    assert_eq!(fetch_plan(&f.root, &repair_v2)?, 1);
+    apply(&f.root, &repair_v2)?;
+    assert_eq!(
+        fs::read_to_string(f.root.join("usr/share/demo/one"))?,
+        "alpha-v2"
+    );
     fs::rename(&m2_offline, &m2)?;
 
     // Truncated live pack: even when a loose copy keeps the blob live, pruning
@@ -2781,7 +2787,7 @@ fn packed_payload_cache_installs_repairs_and_prunes_without_loose_blobs() -> Res
 }
 
 #[test]
-fn packed_payload_prune_keeps_partly_live_pack_and_reused_pack_affinity() -> Result<()> {
+fn packed_payload_prune_keeps_partly_live_pack() -> Result<()> {
     let f = Fixture::new()?;
     let work = f.dir.path();
     let anchor = work.join("root.json");
