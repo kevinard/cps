@@ -1041,15 +1041,198 @@ pub(crate) fn verify_pack_file(file: File, pack: &PackRecord) -> Result<()> {
     extract_pack(file, pack, &empty, Path::new("/nonexistent"))
 }
 
+/// Error returned while streaming blobs out of a cached pack file.
+pub(crate) enum PackStreamError {
+    /// Local filesystem / callback failure (e.g. `ENOSPC`, `EIO`) that should
+    /// abort immediately rather than falling back to another copy.
+    Local(anyhow::Error),
+    /// Pack corruption, truncation, or digest/header mismatch where an
+    /// alternate cached pack or loose blob may still satisfy the request.
+    Corrupt(anyhow::Error),
+}
+
+/// Inspect and fully verify a payload-only `.cpsp` file on disk against its
+/// expected outer SHA-256, reconstructing its [`PackRecord`] directly from the
+/// verified stream. Used to self-heal a missing or damaged local `packs/index`
+/// and to recover completed packs left behind by an interrupted fetch.
+pub(crate) fn inspect_pack_file(compressed: File, expected_sha256: [u8; 32]) -> Result<PackRecord> {
+    let file_len = compressed.metadata()?.len();
+    ensure!(
+        file_len > 0 && file_len <= PACK_MAX_COMPRESSED,
+        "cached pack length {file_len} outside bounds"
+    );
+
+    struct InspectWriter {
+        state: InspectState,
+        entries: Vec<PackEntry>,
+        seen: HashSet<[u8; 32]>,
+        uncompressed_length: u64,
+    }
+
+    enum InspectState {
+        Magic([u8; 8], usize),
+        Header([u8; 41], usize),
+        Body {
+            sha256: [u8; 32],
+            length: u64,
+            remaining: u64,
+            hasher: Sha256,
+        },
+    }
+
+    impl Write for InspectWriter {
+        fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+            let initial = buf.len();
+            self.uncompressed_length = self
+                .uncompressed_length
+                .checked_add(initial as u64)
+                .ok_or_else(|| io::Error::other("pack uncompressed length overflow"))?;
+            while !buf.is_empty() {
+                match &mut self.state {
+                    InspectState::Magic(magic, pos) => {
+                        let take = (8 - *pos).min(buf.len());
+                        magic[*pos..*pos + take].copy_from_slice(&buf[..take]);
+                        *pos += take;
+                        buf = &buf[take..];
+                        if *pos == 8 {
+                            if magic != PACK_MAGIC {
+                                return Err(io::Error::other("invalid pack magic header"));
+                            }
+                            self.state = InspectState::Header([0; 41], 0);
+                        }
+                    }
+                    InspectState::Header(hdr, pos) => {
+                        let take = (41 - *pos).min(buf.len());
+                        hdr[*pos..*pos + take].copy_from_slice(&buf[..take]);
+                        *pos += take;
+                        buf = &buf[take..];
+                        if *pos == 41 {
+                            let kind = ObjectKind::from_u8(hdr[0])
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            if kind != ObjectKind::Blobs {
+                                return Err(io::Error::other(
+                                    "non-payload entry in cached payload pack",
+                                ));
+                            }
+                            let sha256: [u8; 32] = hdr[1..33].try_into().unwrap();
+                            let length = u64::from_le_bytes(hdr[33..41].try_into().unwrap());
+                            if length > PACK_MAX_PAYLOAD {
+                                return Err(io::Error::other("pack entry exceeds payload cap"));
+                            }
+                            if self.entries.len() >= PACK_MAX_ENTRIES {
+                                return Err(io::Error::other("pack exceeds entry count cap"));
+                            }
+                            if !self.seen.insert(sha256) {
+                                return Err(io::Error::other("duplicate entry in payload pack"));
+                            }
+                            if length == 0 {
+                                let actual: [u8; 32] = Sha256::new().finalize().into();
+                                if actual != sha256 {
+                                    return Err(io::Error::other(
+                                        "empty pack entry digest mismatch",
+                                    ));
+                                }
+                                self.entries.push(PackEntry {
+                                    kind: ObjectKind::Blobs,
+                                    sha256,
+                                    length: 0,
+                                });
+                                self.state = InspectState::Header([0; 41], 0);
+                            } else {
+                                self.state = InspectState::Body {
+                                    sha256,
+                                    length,
+                                    remaining: length,
+                                    hasher: Sha256::new(),
+                                };
+                            }
+                        }
+                    }
+                    InspectState::Body {
+                        sha256,
+                        length,
+                        remaining,
+                        hasher,
+                    } => {
+                        let take = (*remaining as usize).min(buf.len());
+                        hasher.update(&buf[..take]);
+                        *remaining -= take as u64;
+                        buf = &buf[take..];
+                        if *remaining == 0 {
+                            let actual: [u8; 32] = hasher.clone().finalize().into();
+                            if actual != *sha256 {
+                                return Err(io::Error::other(format!(
+                                    "pack entry digest mismatch for {}",
+                                    hex::encode(*sha256)
+                                )));
+                            }
+                            self.entries.push(PackEntry {
+                                kind: ObjectKind::Blobs,
+                                sha256: *sha256,
+                                length: *length,
+                            });
+                            self.state = InspectState::Header([0; 41], 0);
+                        }
+                    }
+                }
+            }
+            Ok(initial)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = InspectWriter {
+        state: InspectState::Magic([0; 8], 0),
+        entries: Vec::new(),
+        seen: HashSet::new(),
+        uncompressed_length: 0,
+    };
+    let mut hashing = Hashing::new(compressed.take(PACK_MAX_COMPRESSED.saturating_add(1)));
+    crate::io_util::decompress_stream(
+        &mut hashing,
+        &mut writer,
+        Some(PAYLOAD_ZSTD_WINDOW_LOG),
+        PACK_MAX_UNCOMPRESSED,
+        false,
+    )
+    .with_context(|| format!("inspecting cached pack {}", hex::encode(expected_sha256)))?;
+    with_io_buf(|buf| -> io::Result<()> {
+        while hashing.read(buf)? != 0 {}
+        Ok(())
+    })?;
+    let outer = hashing.finish();
+    ensure!(
+        outer.length == file_len && outer.sha256 == hex::encode(expected_sha256),
+        "cached pack {} length or digest mismatch",
+        hex::encode(expected_sha256)
+    );
+    ensure!(
+        matches!(writer.state, InspectState::Header(_, 0)) && !writer.entries.is_empty(),
+        "cached pack stream truncated or empty"
+    );
+    Ok(PackRecord {
+        sha256: expected_sha256,
+        length: outer.length,
+        uncompressed_length: writer.uncompressed_length,
+        entries: writer.entries,
+    })
+}
+
 /// Verify a compressed pack's outer SHA-256 and length, decompress it in one
 /// streaming pass, verify every entry's header and SHA-256, and invoke
 /// `on_blob(sha256, bytes)` for each entry whose hash is in `wanted`.
+///
+/// Distinguishes local filesystem/callback errors ([`PackStreamError::Local`])
+/// from pack corruption ([`PackStreamError::Corrupt`]).
 pub(crate) fn stream_pack_blobs(
     compressed: impl Read,
     pack: &PackRecord,
     wanted: &HashSet<[u8; 32]>,
     mut on_blob: impl FnMut([u8; 32], &[u8]) -> Result<()>,
-) -> Result<()> {
+) -> std::result::Result<(), PackStreamError> {
     struct CallbackWriter<'a, F> {
         pack: &'a PackRecord,
         wanted: &'a HashSet<[u8; 32]>,
@@ -1198,6 +1381,10 @@ pub(crate) fn stream_pack_blobs(
         }
     }
 
+    let mut source = TrackedSource {
+        inner: compressed,
+        local_error: None,
+    };
     let mut writer = CallbackWriter {
         pack,
         wanted,
@@ -1208,7 +1395,7 @@ pub(crate) fn stream_pack_blobs(
         delivered: 0,
         callback_err: None,
     };
-    let mut hashing = Hashing::new(compressed.take(pack.length.saturating_add(1)));
+    let mut hashing = Hashing::new((&mut source).take(pack.length.saturating_add(1)));
     let res = crate::io_util::decompress_stream(
         &mut hashing,
         &mut writer,
@@ -1219,29 +1406,44 @@ pub(crate) fn stream_pack_blobs(
     .with_context(|| format!("decompressing cached pack {}", pack.target_name()));
     if let Err(err) = res {
         if let Some(cb_err) = writer.callback_err.take() {
-            return Err(cb_err);
+            return Err(PackStreamError::Local(cb_err));
         }
-        return Err(err);
+        if let Some(local) = source.local_error.take() {
+            return Err(PackStreamError::Local(
+                anyhow::Error::new(local)
+                    .context(format!("reading cached pack {}", pack.target_name())),
+            ));
+        }
+        return Err(PackStreamError::Corrupt(err));
     }
-    with_io_buf(|buf| -> io::Result<()> {
+    if let Err(err) = with_io_buf(|buf| -> io::Result<()> {
         while hashing.read(buf)? != 0 {}
         Ok(())
-    })?;
+    }) {
+        let local = source.local_error.take().unwrap_or(err);
+        return Err(PackStreamError::Local(
+            anyhow::Error::new(local)
+                .context(format!("reading cached pack {}", pack.target_name())),
+        ));
+    }
     let outer = hashing.finish();
-    ensure!(
-        outer.length == pack.length && outer.sha256 == hex::encode(pack.sha256),
-        "cached pack {} length or digest mismatch",
-        pack.target_name()
-    );
-    ensure!(
-        matches!(writer.state, CallbackState::Done) && writer.entry_idx == pack.entries.len(),
-        "cached pack stream ended early"
-    );
-    ensure!(
-        writer.delivered == wanted.len(),
-        "cached pack {} missing requested blob(s)",
-        pack.target_name()
-    );
+    if outer.length != pack.length || outer.sha256 != hex::encode(pack.sha256) {
+        return Err(PackStreamError::Corrupt(anyhow::anyhow!(
+            "cached pack {} length or digest mismatch",
+            pack.target_name()
+        )));
+    }
+    if !matches!(writer.state, CallbackState::Done) || writer.entry_idx != pack.entries.len() {
+        return Err(PackStreamError::Corrupt(anyhow::anyhow!(
+            "cached pack stream ended early"
+        )));
+    }
+    if writer.delivered != wanted.len() {
+        return Err(PackStreamError::Corrupt(anyhow::anyhow!(
+            "cached pack {} missing requested blob(s)",
+            pack.target_name()
+        )));
+    }
     Ok(())
 }
 

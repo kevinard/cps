@@ -22,18 +22,18 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, Permissions},
-    io::{self, Read, Seek, Write},
+    io::{self, Seek, Write},
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use object::{Object, ReadCache, ReadRef};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    model::{Action, digest_reader},
+    model::Action,
     repo::{load_catalog_packages, read_trust_root, read_verified_catalog},
 };
 
@@ -112,48 +112,130 @@ pub(crate) fn export_debuginfod(
         endpoints: 0,
         conflicts: Vec::new(),
     };
-    let walked = packages.iter().try_for_each(|package| {
+    let mut unindexed: BTreeMap<&str, u64> = BTreeMap::new();
+    for package in &packages {
         for action in &package.manifest.action {
-            let Action::File {
-                path,
+            if let Action::File {
                 sha256: Some(sha256),
                 size: Some(size),
                 ..
             } = action
-            else {
-                continue;
-            };
-            if !index.payloads.contains_key(sha256) {
-                let file = open_payload(&blobs, sha256, *size)?;
-                index.payloads.insert(sha256.clone(), build_id(&file));
-            }
-            let Some(build_id) = &index.payloads[sha256] else {
-                continue;
-            };
-            let kind = if path.starts_with(DEBUG_DIR) {
-                "debuginfo"
-            } else {
-                "executable"
-            };
-            let endpoint = format!("{build_id}/{kind}");
-            let destination = output.join("buildid").join(&endpoint);
-            if let Some(kept) = index.endpoints.get(&endpoint)
-                && destination.try_exists()?
+                && !index.payloads.contains_key(sha256)
             {
-                if kept != sha256 {
-                    export.conflicts.push(Conflict {
-                        endpoint,
-                        kept: kept.clone(),
-                        package: package.manifest.id(),
-                        path: path.clone(),
-                    });
-                }
-                continue;
+                unindexed.entry(sha256.as_str()).or_insert(*size);
             }
-            write_endpoint(&blobs, sha256, *size, &destination)
-                .with_context(|| format!("exporting {path} of {}", package.manifest.id()))?;
-            index.endpoints.insert(endpoint, sha256.clone());
-            export.written += 1;
+        }
+    }
+    let scan_result = if unindexed.is_empty() {
+        Ok(())
+    } else {
+        let items: Vec<(&str, u64)> = unindexed.into_iter().collect();
+        blobs
+            .visit_blobs(&items, |_hash, content| match content {
+                crate::repo::release::pack_cache::BlobContent::Bytes(bytes) => {
+                    Ok(build_id_bytes(bytes))
+                }
+                crate::repo::release::pack_cache::BlobContent::File(file) => Ok(build_id(&file)),
+            })
+            .map(|scanned| {
+                for (hash, id) in scanned {
+                    index.payloads.insert(hash, id);
+                }
+            })
+    };
+
+    let walked = scan_result.and_then(|()| {
+        type EndpointTargets = (u64, Vec<(String, PathBuf)>);
+        let mut to_write: BTreeMap<&str, EndpointTargets> = BTreeMap::new();
+        for package in &packages {
+            for action in &package.manifest.action {
+                let Action::File {
+                    path,
+                    sha256: Some(sha256),
+                    size: Some(size),
+                    ..
+                } = action
+                else {
+                    continue;
+                };
+                let Some(build_id) = &index.payloads[sha256] else {
+                    continue;
+                };
+                let kind = if path.starts_with(DEBUG_DIR) {
+                    "debuginfo"
+                } else {
+                    "executable"
+                };
+                let endpoint = format!("{build_id}/{kind}");
+                let destination = output.join("buildid").join(&endpoint);
+                if let Some(kept) = index.endpoints.get(&endpoint)
+                    && destination.try_exists()?
+                {
+                    if kept != sha256 {
+                        export.conflicts.push(Conflict {
+                            endpoint,
+                            kept: kept.clone(),
+                            package: package.manifest.id(),
+                            path: path.clone(),
+                        });
+                    }
+                    continue;
+                }
+                to_write
+                    .entry(sha256.as_str())
+                    .or_insert_with(|| (*size, Vec::new()))
+                    .1
+                    .push((endpoint.clone(), destination));
+                index.endpoints.insert(endpoint, sha256.clone());
+                export.written += 1;
+            }
+        }
+        if !to_write.is_empty() {
+            let nodes: Vec<(String, crate::model::Node)> = to_write
+                .iter()
+                .map(|(&hash, &(size, _))| {
+                    (
+                        hash.to_owned(),
+                        crate::model::Node::File {
+                            sha256: hash.to_owned(),
+                            size,
+                            mode: 0o644,
+                            owner: "root".into(),
+                            group: "root".into(),
+                            capabilities: None,
+                        },
+                    )
+                })
+                .collect();
+            let items: Vec<(&str, &crate::model::Node)> = nodes
+                .iter()
+                .map(|(hash, node)| (hash.as_str(), node))
+                .collect();
+            let stage_root = output.join("buildid");
+            blobs.stage_blobs(&items, &stage_root, |mut temp, hash| {
+                let destinations = &to_write[hash].1;
+                let (last, rest) = destinations
+                    .split_last()
+                    .context("debuginfod payload has no destination")?;
+                for (_, dest) in rest {
+                    let dir = dest.parent().context("endpoint has no directory")?;
+                    fs::create_dir_all(dir)?;
+                    temp.rewind()?;
+                    let mut copy = NamedTempFile::new_in(dir)?;
+                    io::copy(temp.as_file_mut(), &mut copy)?;
+                    copy.as_file()
+                        .set_permissions(Permissions::from_mode(0o644))?;
+                    copy.as_file().sync_all()?;
+                    copy.persist(dest)?;
+                }
+                let dir = last.1.parent().context("endpoint has no directory")?;
+                fs::create_dir_all(dir)?;
+                temp.as_file()
+                    .set_permissions(Permissions::from_mode(0o644))?;
+                temp.as_file().sync_all()?;
+                temp.persist(&last.1)?;
+                Ok(())
+            })?;
         }
         anyhow::Ok(())
     });
@@ -163,14 +245,6 @@ pub(crate) fn export_debuginfod(
     walked?;
     export.endpoints = index.endpoints.len();
     Ok(export)
-}
-
-fn open_payload(
-    blobs: &crate::repo::release::pack_cache::PayloadStore,
-    sha256: &str,
-    size: u64,
-) -> Result<File> {
-    blobs.open_blob_file(sha256, size)
 }
 
 /// The hex GNU build ID of an ELF file. Only the headers and notes are read.
@@ -185,31 +259,15 @@ fn build_id(file: &File) -> Option<String> {
         .then(|| hex::encode(id))
 }
 
-/// Copy a payload to `destination`, replacing it atomically, after checking
-/// its length and digest.
-fn write_endpoint(
-    blobs: &crate::repo::release::pack_cache::PayloadStore,
-    sha256: &str,
-    size: u64,
-    destination: &Path,
-) -> Result<()> {
-    let directory = destination.parent().context("endpoint has no directory")?;
-    fs::create_dir_all(directory)?;
-    let source = open_payload(blobs, sha256, size)?;
-    let mut temp = NamedTempFile::new_in(directory)?;
-    let copied = io::copy(&mut source.take(size.saturating_add(1)), &mut temp)?;
-    ensure!(copied == size, "payload length mismatch for {sha256}");
-    temp.rewind()?;
-    ensure!(
-        digest_reader(temp.as_file())? == sha256,
-        "payload digest mismatch for {sha256}"
-    );
-    // Web servers usually run as another user.
-    temp.as_file()
-        .set_permissions(Permissions::from_mode(0o644))?;
-    temp.as_file().sync_all()?;
-    temp.persist(destination)?;
-    Ok(())
+/// The hex GNU build ID of an in-memory ELF payload.
+fn build_id_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+        return None;
+    }
+    let id = object::File::parse(bytes).ok()?.build_id().ok()??;
+    (1..=MAX_BUILD_ID)
+        .contains(&id.len())
+        .then(|| hex::encode(id))
 }
 
 fn write_index(path: &Path, index: &Index) -> Result<()> {

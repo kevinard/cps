@@ -42,7 +42,7 @@ use crate::{
     repo::{
         MANIFEST_LIMIT, SigningKey, read_limited, read_trust_root,
         release::{compressed_payload_name, copy_compressed_payload, fetch_repository_payloads},
-        snapshot, stage_blob,
+        snapshot,
     },
 };
 
@@ -703,12 +703,24 @@ fn prepare_toolchain(
     recipe: &BuildRecipe,
 ) -> Result<Toolchain> {
     let selection = resolve_toolchain(location, recipe)?;
-    let paths_by_publisher: BTreeMap<_, _> = selection
+    let roots_by_publisher: BTreeMap<_, _> = selection
         .repositories
         .iter()
-        .map(|source| (source.pin.name.as_str(), source.repository.as_path()))
-        .collect();
+        .map(|source| Ok((source.pin.name.as_str(), Root::open(&source.repository)?)))
+        .collect::<Result<_>>()?;
+    let stores_by_publisher: BTreeMap<_, _> = selection
+        .repositories
+        .iter()
+        .map(|source| {
+            Ok((
+                source.pin.name.as_str(),
+                crate::repo::release::pack_cache::PayloadStore::open(&source.repository)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
     let paths = &selection.paths;
+    type RepoFileTargets<'a> = BTreeMap<&'a str, (&'a Node, Vec<(PathBuf, u32)>)>;
+    let mut repo_files: BTreeMap<&str, RepoFileTargets<'_>> = BTreeMap::new();
     for (name, managed) in paths {
         let (top, _) = name.split_once('/').unwrap_or((name, ""));
         if MOUNTS.contains(&top) {
@@ -726,25 +738,55 @@ fn prepare_toolchain(
                 mode, sha256, size, ..
             } => {
                 let publisher = selection.file_publisher(managed)?;
-                let mut destination = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&file)?;
-                let repository = paths_by_publisher[publisher];
-                (|| {
-                    if let Some(compressed) = packaged_payload(&Root::open(repository)?, sha256)? {
-                        copy_compressed_payload(compressed, &mut destination, sha256, *size)
-                    } else {
-                        stage_blob(repository, &managed.node, &mut destination)
-                    }
-                })()
-                .with_context(|| format!("materializing toolchain file {name}"))?;
                 let mode = if mode & 0o111 == 0 { 0o444 } else { 0o555 };
-                destination.set_permissions(fs::Permissions::from_mode(mode))?;
+                if let Some(compressed) = packaged_payload(&roots_by_publisher[publisher], sha256)?
+                {
+                    let mut destination = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&file)?;
+                    copy_compressed_payload(compressed, &mut destination, sha256, *size)
+                        .with_context(|| format!("materializing toolchain file {name}"))?;
+                    destination.set_permissions(fs::Permissions::from_mode(mode))?;
+                } else {
+                    repo_files
+                        .entry(publisher)
+                        .or_default()
+                        .entry(sha256.as_str())
+                        .or_insert_with(|| (&managed.node, Vec::new()))
+                        .1
+                        .push((file, mode));
+                }
             }
             Node::Special => bail!("unexpected special file in toolchain"),
         }
+    }
+    for (publisher, by_hash) in repo_files {
+        let store = &stores_by_publisher[publisher];
+        let items: Vec<(&str, &Node)> = by_hash.iter().map(|(&h, &(node, _))| (h, node)).collect();
+        store.stage_blobs(&items, path, |mut temp, hash| {
+            let targets = &by_hash[hash].1;
+            let (last, rest) = targets
+                .split_last()
+                .context("toolchain blob has no target path")?;
+            for (dest_path, mode) in rest {
+                temp.rewind()?;
+                let mut copy = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest_path)
+                    .with_context(|| format!("creating {}", dest_path.display()))?;
+                io::copy(temp.as_file_mut(), &mut copy)
+                    .with_context(|| format!("materializing {}", dest_path.display()))?;
+                copy.set_permissions(fs::Permissions::from_mode(*mode))?;
+            }
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(last.1))?;
+            temp.persist_noclobber(&last.0)
+                .with_context(|| format!("materializing {}", last.0.display()))?;
+            Ok(())
+        })?;
     }
     for (name, managed) in paths {
         if let Node::Hardlink { target } = &managed.node {

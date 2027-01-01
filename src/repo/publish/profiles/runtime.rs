@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    collections::{BTreeMap, VecDeque},
     path::Path,
 };
 
@@ -28,15 +28,18 @@ pub(super) fn check(
         return Ok(());
     }
     let machine = machine(&profile.arch)?;
-    let mut repositories = BTreeMap::from([(publisher, Root::open(repo)?)]);
+    let mut stores = BTreeMap::from([(
+        publisher,
+        crate::repo::release::pack_cache::PayloadStore::open(repo)?,
+    )]);
     for companion in &profile.companions {
-        repositories.insert(
+        stores.insert(
             &companion.config.name,
-            Root::open(&companion.config.repository)?,
+            crate::repo::release::pack_cache::PayloadStore::open(&companion.config.repository)?,
         );
     }
-    let mut payloads = BTreeMap::new();
     let mut files = BTreeMap::new();
+    let mut per_publisher: BTreeMap<&str, BTreeMap<&str, (u64, &str)>> = BTreeMap::new();
     for (path, managed) in paths {
         let Node::File { sha256, size, .. } = &managed.node else {
             continue;
@@ -45,19 +48,41 @@ pub(super) fn check(
             .owners
             .first()
             .context("ELF check found an unowned file")?;
-        let publisher = installed[owner].published.manifest.publisher.as_str();
-        let key = (publisher, sha256.as_str());
-        if let Entry::Vacant(entry) = payloads.entry(key) {
-            let inspected = (|| {
-                let file = repositories[publisher].file(&format!("blobs/{sha256}"))?;
-                elf::inspect(file, *size, sha256)
-            })()
-            .with_context(|| format!("inspecting {path} from {publisher}"))?;
-            entry.insert(inspected);
-        }
+        let pub_name = installed[owner].published.manifest.publisher.as_str();
+        let key = (pub_name, sha256.as_str());
+        per_publisher
+            .entry(pub_name)
+            .or_default()
+            .entry(sha256.as_str())
+            .or_insert((*size, path.as_str()));
         files.insert(path.as_str(), key);
     }
-    let elf_at = |path: &str| files.get(path).and_then(|key| payloads[key].as_ref());
+    let mut payloads: BTreeMap<(&str, String), Option<Elf>> = BTreeMap::new();
+    for (pub_name, wanted) in per_publisher {
+        let store = &stores[pub_name];
+        let items: Vec<(&str, u64)> = wanted.iter().map(|(&h, &(sz, _))| (h, sz)).collect();
+        let inspected = store.visit_blobs(&items, |hash, content| {
+            let (size, sample_path) = wanted[hash];
+            let res = match content {
+                crate::repo::release::pack_cache::BlobContent::Bytes(bytes) => {
+                    elf::inspect_verified_bytes(bytes)
+                }
+                crate::repo::release::pack_cache::BlobContent::File(file) => {
+                    elf::inspect(file, size, hash)
+                }
+            };
+            res.with_context(|| format!("inspecting {sample_path} from {pub_name}"))
+        })?;
+        for (hash, elf) in inspected {
+            payloads.insert((pub_name, hash), elf);
+        }
+    }
+    let elf_at = |path: &str| {
+        files
+            .get(path)
+            .and_then(|&(pub_name, hash)| payloads.get(&(pub_name, hash.to_owned())))
+            .and_then(Option::as_ref)
+    };
     check_paths(
         paths,
         machine,

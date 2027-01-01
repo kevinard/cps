@@ -188,6 +188,16 @@ pub(crate) struct PruneReport {
     pub registered_roots: Vec<RetainedRoot>,
 }
 
+impl PruneReport {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blobs.is_empty() && self.packs.is_empty()
+    }
+
+    pub(crate) fn file_count(&self) -> usize {
+        self.blobs.len() + self.packs.len()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RetainedRoot {
     pub id: String,
@@ -470,22 +480,24 @@ fn prune(
         }
     }
     let super::super::pack_cache::ScannedPacks {
-        cached_blobs: packed_blobs,
         index: pack_index,
         indexed_on_disk,
+        verified_shas,
         orphans: orphan_packs,
+        index_needs_save,
     } = super::super::pack_cache::scan_cached_packs(&repo)?;
-    let mut cached_all = cached.clone();
-    for (hash, length) in packed_blobs {
-        cached_all.entry(hash).or_insert(length);
-    }
     if let Some(versions) = versions {
-        if versions > 0 && !cached_all.is_empty() {
+        if versions > 0 && (!cached.is_empty() || !pack_index.packs.is_empty()) {
+            let store = super::super::pack_cache::PayloadStore::from_verified_index(
+                &repo,
+                pack_index.clone(),
+                &verified_shas,
+            )?;
             keep_cached_versions(
                 &repo,
                 publisher,
                 key,
-                &cached_all,
+                &store,
                 versions,
                 &architectures,
                 &mut live,
@@ -556,6 +568,7 @@ fn prune(
             pack_index,
             &dead_pack_shas,
             &dead_pack_files,
+            index_needs_save,
         )?;
     }
     Ok(report)
@@ -565,7 +578,7 @@ fn keep_cached_versions(
     repo: &Path,
     publisher: &str,
     key: &[u8],
-    cached: &BTreeMap<String, u64>,
+    store: &super::super::pack_cache::PayloadStore,
     versions: usize,
     architectures: &BTreeSet<String>,
     live: &mut BTreeSet<String>,
@@ -597,11 +610,12 @@ fn keep_cached_versions(
                 continue;
             }
             let package = read_package(repo, publisher, &id, &entry)?;
-            let present: BTreeSet<_> = release_blobs([&package])?
-                .into_iter()
-                .filter(|(hash, length)| cached.get(*hash) == Some(length))
-                .map(|(hash, _)| hash.to_owned())
-                .collect();
+            let mut present = BTreeSet::new();
+            for (hash, length) in release_blobs([&package])? {
+                if store.contains_blob(hash, length)? {
+                    present.insert(hash.to_owned());
+                }
+            }
             if present.is_empty() {
                 continue;
             }

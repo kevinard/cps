@@ -275,6 +275,10 @@ fn export_targets(
     selection: ExportSelection<'_>,
     options: ExportOptions<'_>,
 ) -> Result<(String, CheckedTargets)> {
+    ensure!(
+        !path_present(&repo.join(".tuf"))?,
+        "cannot export from a TUF mirror cache; export from a publisher repository or use `cps repo replicate`"
+    );
     let key = &read_trust_root(trust_key)?;
     let (catalog, current) = read_current_catalog(repo, publisher, key)?;
     let trust_root = catalog.latest_trust_root()?;
@@ -1187,11 +1191,33 @@ pub(crate) fn verify_objects(
         .into_values()
         .collect();
     objects.sort_by_key(|object| Reverse(object.length));
+    let total = objects.len();
+    let (blob_objects, other_objects): (Vec<_>, Vec<_>) =
+        objects.into_iter().partition(|o| o.kind == "blobs");
     let repo_dir = crate::io_util::RepoDir::open(repo)?;
-    parallel::map(&objects, |object| check_object(&repo_dir, object))?;
+    parallel::map(&other_objects, |object| check_object(&repo_dir, object))?;
+    if !blob_objects.is_empty() {
+        let store = super::pack_cache::PayloadStore::open(repo)?;
+        let mut exact = Vec::with_capacity(blob_objects.len());
+        let mut unmeasured = Vec::new();
+        for object in &blob_objects {
+            if let Some(len) = object.length {
+                exact.push((object.hash.as_str(), len));
+            } else {
+                unmeasured.push(object);
+            }
+        }
+        if !exact.is_empty() {
+            let ok = store.check_blobs(&exact)?;
+            for ((hash, _), valid) in exact.into_iter().zip(ok) {
+                ensure!(valid, "missing or corrupt object blobs/{hash}");
+            }
+        }
+        parallel::map(&unmeasured, |object| check_object(&repo_dir, object))?;
+    }
     Ok(ObjectCheck {
         catalog: hash,
-        objects: objects.len(),
+        objects: total,
         rebuild_inputs,
     })
 }

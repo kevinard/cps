@@ -2717,5 +2717,154 @@ fn packed_payload_cache_installs_repairs_and_prunes_without_loose_blobs() -> Res
     assert_eq!(report.packs.len(), 1);
     assert!(!packs_v1[0].exists());
     assert!(verify(&f.root)?.iter().all(|finding| !finding.is_error));
+
+    // `cps repo verify` accepts a synced pack-backed cache, while `export` refuses `.tuf` caches.
+    let check = mirror_release::verify_objects(&cache, "canopa", &f.trust, None)?;
+    assert!(check.objects >= 2);
+    let err =
+        mirror_release::export(&cache, "canopa", &f.trust, &work.join("bad-export")).unwrap_err();
+    assert!(format!("{err:#}").contains("TUF mirror cache"));
+
+    // Corrupting packs/index must NOT cause prune-cache to delete the live v2 pack;
+    // instead prune self-heals the index and preserves live payloads.
+    let packs_v2: Vec<_> = fs::read_dir(cache.join("packs"))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".cpsp"))
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(packs_v2.len(), 1);
+    fs::write(cache.join("packs/index"), b"damaged-index-bytes")?;
+    let report = mirror_release::prune_payloads(
+        &cache,
+        "canopa",
+        &f.trust,
+        mirror_release::CacheRetention {
+            catalogs: &[],
+            images: std::slice::from_ref(&f.root),
+            plans: &[],
+        },
+        true,
+    )?;
+    assert!(report.is_empty());
+    assert!(packs_v2[0].exists());
+
+    // Killed-fetch recovery: removing packs/index while leaving the intact .cpsp
+    // file on disk lets fetch reuse it without contacting the mirror.
+    fs::remove_file(cache.join("packs/index"))?;
+    let m2_offline = work.join("mirror-2-offline");
+    fs::rename(&m2, &m2_offline)?;
+    let repair_v2 = plan(&f.root, Request::Repair { packages: vec![] })?;
+    assert_eq!(fetch_plan(&f.root, &repair_v2)?, 0);
+    fs::rename(&m2_offline, &m2)?;
+
+    // Truncated live pack: even when a loose copy keeps the blob live, pruning
+    // removes both the truncated pack file and its stale index record.
+    fs::write(cache.join("blobs").join(digest(b"alpha-v2")), b"alpha-v2")?;
+    fs::write(cache.join("blobs").join(digest(b"beta-v2")), b"beta-v2")?;
+    fs::write(&packs_v2[0], b"truncated")?;
+    let report = mirror_release::prune_payloads(
+        &cache,
+        "canopa",
+        &f.trust,
+        mirror_release::CacheRetention {
+            catalogs: &[],
+            images: std::slice::from_ref(&f.root),
+            plans: &[],
+        },
+        true,
+    )?;
+    assert_eq!(report.packs.len(), 1);
+    assert!(!packs_v2[0].exists());
+    let scanned = crate::repo::release::pack_cache::scan_cached_packs(&cache)?;
+    assert!(scanned.index.packs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn packed_payload_prune_keeps_partly_live_pack_and_reused_pack_affinity() -> Result<()> {
+    let f = Fixture::new()?;
+    let work = f.dir.path();
+    let anchor = work.join("root.json");
+    let key = work.join("tuf.der");
+    sign_root(&anchor, &key, None)?;
+    let fresh = Timestamp::now().checked_add(jiff::Span::new().hours(24))?;
+
+    // v1 has shared-blob + old-only-blob in one pack.
+    f.package(
+        "demo/partly",
+        "1.0.0-0",
+        format!(
+            "{}{}",
+            f.file("usr/share/partly/shared", "shared-bytes", "0644", "")?,
+            f.file("usr/share/partly/old", "old-only-bytes", "0644", "")?,
+        ),
+    )?;
+    let m1 = work.join("m1");
+    f.sign_release(&m1, 1, fresh, &anchor, &key)?;
+    let cache = work.join("cache");
+    let sync_from = |mirror: &Path| {
+        mirror_release::sync_index(
+            &cache,
+            &anchor,
+            Url::from_directory_path(mirror.join("metadata"))
+                .unwrap()
+                .as_str(),
+            Url::from_directory_path(mirror.join("targets"))
+                .unwrap()
+                .as_str(),
+            "canopa",
+            &f.trust,
+        )
+    };
+    sync_from(&m1)?;
+    create_image(
+        &f.root,
+        &cache,
+        "canopa",
+        &f.trust,
+        "x86_64",
+        BTreeMap::new(),
+    )?;
+    let install = plan(
+        &f.root,
+        Request::Install {
+            packages: vec!["demo/partly".into()],
+        },
+    )?;
+    assert_eq!(fetch_plan(&f.root, &install)?, 2);
+    apply(&f.root, &install)?;
+
+    // v2 keeps shared-blob (single file -> standalone) and withdraws v1.
+    // v1's pack still provides shared-blob, so prune must retain the partly-live pack.
+    f.package(
+        "demo/partly",
+        "2.0.0-0",
+        f.file("usr/share/partly/shared", "shared-bytes", "0644", "")?,
+    )?;
+    withdraw_package(&f.repo, &f.private, "cps://canopa/demo/partly@1.0.0-0")?;
+    let m2 = work.join("m2");
+    f.sign_release(&m2, 2, fresh, &anchor, &key)?;
+    sync_from(&m2)?;
+    let upgrade = plan(&f.root, Request::Update)?;
+    assert_eq!(fetch_plan(&f.root, &upgrade)?, 0);
+    apply(&f.root, &upgrade)?;
+
+    let report = mirror_release::prune_payloads(
+        &cache,
+        "canopa",
+        &f.trust,
+        mirror_release::CacheRetention {
+            catalogs: &[],
+            images: std::slice::from_ref(&f.root),
+            plans: &[],
+        },
+        true,
+    )?;
+    assert!(report.is_empty());
+    let packs_left: Vec<_> = fs::read_dir(cache.join("packs"))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".cpsp"))
+        .collect();
+    assert_eq!(packs_left.len(), 1);
     Ok(())
 }

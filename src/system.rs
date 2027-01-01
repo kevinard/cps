@@ -579,7 +579,7 @@ impl System {
             boot.activation.root_partuuid.as_deref(),
             |images| crate::release::prune_with_registered_roots(request, images),
         )?;
-        if apply && !report.blobs.is_empty() {
+        if apply && !report.is_empty() {
             clear_prefetched_upgrade();
         }
         Ok(report)
@@ -605,10 +605,10 @@ impl System {
                         let result = (|| -> Result<()> {
                             if publisher.repo.join(".tuf").try_exists()? {
                                 let report = prune_system_payloads(publisher, images, versions)?;
-                                if !report.blobs.is_empty() {
+                                if !report.is_empty() {
                                     eprintln!(
                                         "Pruned {} cached payload(s) for {}, {} bytes",
-                                        report.blobs.len(),
+                                        report.file_count(),
                                         publisher.name,
                                         report.bytes,
                                     );

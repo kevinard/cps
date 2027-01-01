@@ -240,7 +240,7 @@ pub(super) fn run(command: ClientCommand) -> Result<()> {
             let action = if apply { "Removed" } else { "Would remove" };
             println!(
                 "{action} {} payload file(s), {} bytes",
-                report.blobs.len() + report.packs.len(),
+                report.file_count(),
                 report.bytes
             );
         }

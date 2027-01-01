@@ -23,7 +23,6 @@ use crate::{
     repo::{
         BuildReceipt, Published,
         release::{ArchiveCache, DeltaBase, fetch_payloads},
-        stage_blob,
     },
     systemd::{self, Action as SystemdAction},
     triggers,
@@ -1337,6 +1336,18 @@ fn abort_payloads<'a>(
         found: BTreeMap::new(),
         missing: Vec::new(),
     };
+    let mut stores: BTreeMap<&str, Option<crate::repo::release::pack_cache::PayloadStore>> =
+        BTreeMap::new();
+    for publisher in base.publishers.as_slice() {
+        let store = if publisher.repo.try_exists()? {
+            Some(crate::repo::release::pack_cache::PayloadStore::open(
+                &publisher.repo,
+            )?)
+        } else {
+            None
+        };
+        stores.insert(publisher.name.as_str(), store);
+    }
     'payloads: for (hash, (node, paths)) in needed {
         let Node::File { size, .. } = node else {
             unreachable!("payloads contain only files");
@@ -1370,12 +1381,9 @@ fn abort_payloads<'a>(
             .map(|(publisher, _)| *publisher)
             .chain(base.publishers.as_slice());
         for publisher in candidates {
-            if crate::repo::release::cached_object(
-                &publisher.repo,
-                &format!("blobs/{hash}"),
-                hash,
-                *size,
-            )? {
+            if let Some(Some(store)) = stores.get(publisher.name.as_str())
+                && store.contains_blob(hash, *size)?
+            {
                 payloads
                     .found
                     .insert(hash, (node, AbortSource::Cache(publisher)));
@@ -1435,21 +1443,34 @@ impl AbortPayloads<'_> {
 
     fn stage(&self, root: &Root, stage: &Root) -> Result<()> {
         let dir = Root::fd_path(stage.as_file());
-        for (hash, (node, source)) in &self.found {
-            let mut file = NamedTempFile::new_in(&dir)?;
+        type PublisherBlobs<'a> = (&'a Publisher, Vec<(&'a str, &'a Node)>);
+        let mut by_publisher: BTreeMap<&str, PublisherBlobs<'_>> = BTreeMap::new();
+        for (&hash, &(node, ref source)) in &self.found {
             match source {
                 AbortSource::Staged => continue,
                 AbortSource::Image(path) => {
+                    let mut file = NamedTempFile::new_in(&dir)?;
                     copy_payload(&root.file(path)?, node, file.as_file_mut())
-                        .with_context(|| format!("staging the restored contents of {path}"))?
+                        .with_context(|| format!("staging the restored contents of {path}"))?;
+                    file.persist(dir.join(hash))?;
                 }
                 AbortSource::Cache(publisher) => {
-                    stage_blob(&publisher.repo, node, file.as_file_mut()).with_context(|| {
-                        format!("staging payload {hash} from {}", publisher.name)
-                    })?
+                    by_publisher
+                        .entry(publisher.name.as_str())
+                        .or_insert_with(|| (*publisher, Vec::new()))
+                        .1
+                        .push((hash, node));
                 }
             }
-            file.persist(dir.join(hash))?;
+        }
+        for (publisher, items) in by_publisher.into_values() {
+            let store = crate::repo::release::pack_cache::PayloadStore::open(&publisher.repo)?;
+            store
+                .stage_blobs(&items, &dir, |file, hash| {
+                    file.persist(dir.join(hash))?;
+                    Ok(())
+                })
+                .with_context(|| format!("staging restored payloads from {}", publisher.name))?;
         }
         stage.sync()
     }
@@ -1744,16 +1765,21 @@ fn restore_pending_paths(
 fn restore_pending_payloads(stage: &Root, writes: &[Write], next: &State) -> Result<()> {
     let dir = Root::fd_path(stage.as_file());
     for (publisher, blobs) in payload_sources(writes, next)? {
-        for (hash, payload) in blobs {
-            if checked_payload(stage, payload.node).is_ok() {
-                continue;
-            }
-            let mut file = NamedTempFile::new_in(&dir)?;
-            stage_blob(&publisher.repo, payload.node, file.as_file_mut()).with_context(|| {
-                format!("restoring payload for {}", payload.package.manifest.id())
-            })?;
-            file.persist(dir.join(hash))?;
+        let missing: Vec<(&str, &Node)> = blobs
+            .into_iter()
+            .filter(|(_, payload)| checked_payload(stage, payload.node).is_err())
+            .map(|(hash, payload)| (hash, payload.node))
+            .collect();
+        if missing.is_empty() {
+            continue;
         }
+        let store = crate::repo::release::pack_cache::PayloadStore::open(&publisher.repo)?;
+        store
+            .stage_blobs(&missing, &dir, |file, hash| {
+                file.persist(dir.join(hash))?;
+                Ok(())
+            })
+            .with_context(|| format!("restoring pending payloads from {}", publisher.name))?;
     }
     stage.sync()
 }

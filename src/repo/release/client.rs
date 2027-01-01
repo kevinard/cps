@@ -1374,6 +1374,21 @@ impl LoadedMirror {
             !pack.entries.is_empty() && pack.entries.iter().all(|e| e.kind == ObjectKind::Blobs);
         if store_intact {
             let packs_root = super::pack_cache::ensure_packs_dir(repo)?;
+            let pack_name = super::pack_cache::pack_file_name(&pack.sha256);
+            // Reuse an intact unindexed pack already on disk (e.g. from an
+            // earlier interrupted fetch) without downloading it again.
+            if let Ok(existing) = packs_root.file(&pack_name)
+                && existing.metadata().is_ok_and(|m| m.len() == pack.length)
+            {
+                let pack_owned = pack.clone();
+                let valid =
+                    blocking(move || Ok(pack::verify_pack_file(existing, &pack_owned).is_ok()))
+                        .await?;
+                if valid {
+                    self.mark_dirty(repo)?;
+                    return Ok(Some(pack.clone()));
+                }
+            }
             let packs_dir = Root::fd_path(packs_root.as_file());
             let mut temp = NamedTempFile::new_in(&packs_dir)?;
             self.download_served_file(&served, pack.length, Some(&pack.sha256), &mut temp)
@@ -1399,7 +1414,7 @@ impl LoadedMirror {
             })
             .await?;
             self.mark_dirty(repo)?;
-            temp.persist(packs_dir.join(super::pack_cache::pack_file_name(&pack.sha256)))?;
+            temp.persist(packs_dir.join(&pack_name))?;
             return Ok(Some(pack.clone()));
         }
 
@@ -2355,7 +2370,7 @@ fn fetch_payload_set<'a>(
                     continue;
                 }
                 if let (Some(root), Some(base)) = (root, base)
-                    && try_delta(&loaded, repo, root, base, hash, length)
+                    && try_delta(&loaded, repo, &store, root, base, hash, length)
                         .await
                         .is_ok()
                 {
@@ -2375,6 +2390,7 @@ fn fetch_payload_set<'a>(
 async fn try_delta(
     mirror: &LoadedMirror,
     repo: &Path,
+    store: &super::pack_cache::PayloadStore,
     image: &Root,
     base: DeltaBase<'_>,
     hash: &str,
@@ -2422,9 +2438,8 @@ async fn try_delta(
         );
         DeltaSource::Legacy(target_name, target)
     };
-    let base_file = super::pack_cache::PayloadStore::open(repo)
-        .and_then(|store| store.open_blob_file(base.hash, base.length))
-        .and_then(|file| delta::verified_file(file, base.hash, base.length))
+    let base_file = store
+        .open_blob_file(base.hash, base.length)
         .or_else(|_| delta::verified_file(image.file(base.path)?, base.hash, base.length))?;
     let parent = repo.join("blobs");
     let mut patch = NamedTempFile::new_in(&parent)?;

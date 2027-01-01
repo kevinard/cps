@@ -2351,6 +2351,7 @@ pub(crate) fn search_file_index(
     Ok(found)
 }
 
+#[cfg(test)]
 pub(crate) fn stage_blob(repo: &Path, node: &Node, destination: &mut File) -> Result<()> {
     release::pack_cache::PayloadStore::open(repo)?.stage_one(node, destination)
 }

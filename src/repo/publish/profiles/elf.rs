@@ -105,6 +105,18 @@ pub(crate) fn inspect(file: File, size: u64, hash: &str) -> Result<Option<Elf>> 
     inspect_with(file, size, hash, inspect_header)
 }
 
+/// Inspect payload bytes whose size and SHA-256 were already verified (for
+/// example streamed out of a cached pack).
+pub(crate) fn inspect_verified_bytes(bytes: &[u8]) -> Result<Option<Elf>> {
+    if bytes.len() < 4 || bytes[..4] != elf::ELFMAG {
+        return Ok(None);
+    }
+    let mut file = tempfile::tempfile()?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.rewind()?;
+    inspect_header(&mut file, &bytes[..bytes.len().min(64)])
+}
+
 /// Like `inspect`, but a file the loader could never map, such as a test
 /// fixture with an ELF magic and a broken header, is data rather than an
 /// error. Generated declarations use this. An object that is loadable but has
