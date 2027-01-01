@@ -235,7 +235,8 @@ host. The guest:
 4. Replaces and deletes files beneath the mount, which then fail to open.
 5. Stages a trial and replaces its index with a sealed forgery. The initramfs
    refuses it, and the system falls back.
-6. Stages that change again and boots it.
+6. Replaces a file with an identical copy, which `cps verify` reports because
+   it has no seal. The change staged next seals it, and the guest boots that.
 
 The initramfs is systemd's with `mount.composefs`, built by `mkinitcpio`. Set
 `CPS_VM_INITRD` to test a distribution's own, together with its kernel

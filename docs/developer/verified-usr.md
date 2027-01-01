@@ -203,8 +203,8 @@ CPS needs, apart from where the contents are.
    command line, and still refuses a root whose `/usr` is any other mount.
 3. **Done.** A [VM test](boot-tests.md#verified-usr) with Secure Boot: boot,
    tamper, staged update, fallback.
-4. Put `mount.composefs` and the `erofs` and `overlay` modules in Canopa's
-   initramfs.
+4. **Done.** `mount.composefs` and the `erofs` and `overlay` modules are in
+   Canopa's initramfs, and `erofs-utils` and composefs have recipes.
 
 ## Open work
 
@@ -212,13 +212,14 @@ CPS needs, apart from where the contents are.
   `mkfs.btrfs --rootdir`, which cannot seal files. The first environment of such
   a disk would be unverified until the first staged update, or need sealing on
   first boot. An installer that mounts the target can seal it directly.
-- **Packages.** The Canopa kernel enables everything needed, but `erofs-utils`
-  and composefs have no recipe yet
-  ([cps-packages#119](https://github.com/kevinard/cps-packages/issues/119)).
+- **Installed systems.** Canopa's installer registers the root without a UKI,
+  and CPS cannot change the boot type of a registered environment. The installer
+  has to set up signed UKIs
+  ([canopa-install#2](https://github.com/kevinard/canopa-install/issues/2)).
 - **`/usr/local`.** It becomes read-only like the rest. Local files there would
   need a symlink into `/var`.
 - **Python bytecode.** Python run as root on an environment that is not verified
   yet writes `__pycache__` for modules packaged without it, and staging then
   refuses those files. CPS runs `ukify` with bytecode writing off.
-- **Not tested.** A TPM, a desktop, and a full Canopa system. The VM test also
-  passes with Canopa's kernel and initramfs, but on a root with host tools.
+- **Not tested.** A TPM, a desktop, and real hardware. An encrypted Canopa server
+  passed in a VM with Secure Boot: staged changes, tampering, and a rollback.

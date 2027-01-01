@@ -31,7 +31,7 @@ use crate::{
     model::is_uuid,
     plan::{Plan, Request},
     triggers,
-    verify::verify_image,
+    verify::{Code, verify_image},
 };
 
 pub(crate) use btrfs::{
@@ -152,10 +152,12 @@ pub(crate) fn is_registered_btrfs(root: &Root) -> Result<bool> {
         && btrfs_boot::registered(root)?)
 }
 
+/// Fail on the first error of a full verification, except a lost seal: staging
+/// seals every file again, so it must not stop the change that repairs it.
 fn check_image_integrity(image: &Image) -> Result<()> {
     for finding in verify_image(image)? {
         ensure!(
-            !finding.is_error,
+            !finding.is_error || finding.code == Code::Unsealed,
             "image verification failed: {}",
             finding.message
         );

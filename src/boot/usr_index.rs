@@ -32,7 +32,7 @@ use crate::{
 
 use super::{artifact_helper, tree};
 
-pub(super) const INDEX: &str = ".cps/usr.erofs";
+pub(crate) const INDEX: &str = ".cps/usr.erofs";
 /// The index while it is written, in the staging directory.
 const NEW_INDEX: &str = "usr.erofs";
 const USR: &str = "usr";

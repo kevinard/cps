@@ -855,3 +855,36 @@ fn a_verified_usr_stages_every_change_to_it() -> Result<()> {
     apply(&f.root, &live)?;
     Ok(())
 }
+
+/// Needs fs-verity, as on Btrfs, so it does nothing on a temporary directory
+/// without it.
+#[test]
+fn verify_reports_a_file_that_lost_its_seal() -> Result<()> {
+    let f = Fixture::new()?;
+    let files =
+        f.file("usr/bin/tool", "tool", "0755", "")? + &f.file("usr/empty", "", "0644", "")?;
+    f.package("apps/tool", "1.0.0-0", files)?;
+    f.create()?;
+    let request = Request::Install {
+        packages: vec!["apps/tool".into()],
+    };
+    apply(&f.root, &plan(&f.root, request)?)?;
+    let tool = f.root.join("usr/bin/tool");
+    if let Err(error) = crate::verity::seal(&fs::File::open(&tool)?) {
+        eprintln!("skipped: {error:#}");
+        return Ok(());
+    }
+    fs::write(f.root.join(crate::boot::usr_index::INDEX), "")?;
+    assert!(crate::verify(&f.root)?.is_empty());
+
+    let copy = f.root.join("usr/bin/copy");
+    fs::copy(&tool, &copy)?;
+    fs::rename(&copy, &tool)?;
+    let findings = crate::verify(&f.root)?;
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].code, Code::Unsealed);
+    assert_eq!(findings[0].path.as_deref(), Some("usr/bin/tool"));
+    // Staging, which seals the file again, starts with a quick verification.
+    assert!(crate::verify_quick(&f.root)?.is_empty());
+    Ok(())
+}

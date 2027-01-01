@@ -1411,6 +1411,8 @@ fn boot_environment_keeps_its_own_image_state() -> Result<()> {
     crate::boot::stage_directory_copy(&f.root, &staged, &update)?;
     // A transaction makes the index of a verified /usr stale.
     assert!(!staged.join(index).exists());
+    // No file in this root is sealed, which verification would report.
+    fs::remove_file(f.root.join(index))?;
     assert_eq!(fs::read(f.root.join(database))?, base_state);
     assert_ne!(fs::read(staged.join(database))?, base_state);
     for (root, payload) in [(&f.root, "previous"), (&staged, "trial")] {
