@@ -1,10 +1,10 @@
 use super::{
     BlobAffinity, Contents, DOWNLOADS, Hashing, catalog_payloads_with_affinity, copy_buffered,
     pack::{
-        self, INDEX_LIMIT, INDEX_TARGET, MirrorIndex, ObjectKind, PACK_COALESCE_BYTES,
-        PACK_MAX_METADATA, PACK_MAX_PAYLOAD, PACK_META_TARGET_BYTES, PACK_METADATA_ZSTD_LEVEL,
-        PACK_OWN_MIN_BYTES, PACK_PAYLOAD_ZSTD_LEVEL, PACK_TARGET_BYTES, PackEntry, PackRecord,
-        StandaloneRecord, parse_hash_bytes,
+        self, INDEX_LIMIT, INDEX_TARGET, MirrorIndex, ObjectKind, PACK_MAX_METADATA,
+        PACK_MAX_PAYLOAD, PACK_META_TARGET_BYTES, PACK_METADATA_ZSTD_LEVEL,
+        PACK_PAYLOAD_ZSTD_LEVEL, PACK_TARGET_BYTES, PackEntry, PackRecord, StandaloneRecord,
+        parse_hash_bytes,
     },
     release_blobs, retained_catalogs,
 };
@@ -475,29 +475,12 @@ fn export_targets(
         demote_single(chunk, PACK_METADATA_ZSTD_LEVEL);
     }
 
-    // Group tiny (package@version, facet) entries by (is_older, facet, category)
-    // so coalescing never mixes runtime with devel/debug/doc or current with old.
-    let mut small_payload_buckets: BTreeMap<(bool, &str, &str), Vec<PackEntry>> = BTreeMap::new();
-    for (affinity, mut entries) in payload_by_affinity {
+    // Pack each (package@version, facet) independently up to PACK_TARGET_BYTES,
+    // with zero cross-package coalescing so installing, updating, or withdrawing
+    // one package never forces fetching or repacking unrelated packages.
+    for (_affinity, mut entries) in payload_by_affinity {
         entries.sort_by_key(|e| e.sha256);
-        let group_bytes: u64 = entries.iter().map(|e| e.length).sum();
-        if group_bytes >= PACK_OWN_MIN_BYTES && entries.len() >= 2 {
-            for chunk in chunk_entries(entries, PACK_TARGET_BYTES, 1024) {
-                demote_single(chunk, PACK_PAYLOAD_ZSTD_LEVEL);
-            }
-        } else {
-            let bucket_key = match affinity {
-                Some(a) => (a.is_older, a.facet.as_str(), a.category.as_str()),
-                None => (true, "", ""),
-            };
-            small_payload_buckets
-                .entry(bucket_key)
-                .or_default()
-                .extend(entries);
-        }
-    }
-    for (_bucket, entries) in small_payload_buckets {
-        for chunk in chunk_entries(entries, PACK_COALESCE_BYTES, 1024) {
+        for chunk in chunk_entries(entries, PACK_TARGET_BYTES, 1024) {
             demote_single(chunk, PACK_PAYLOAD_ZSTD_LEVEL);
         }
     }

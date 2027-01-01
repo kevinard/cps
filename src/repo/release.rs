@@ -136,9 +136,7 @@ struct BlobAffinity {
     /// Top-level facet group (`""` for default runtime, else e.g. `"devel"`,
     /// `"doc"`, `"debug"`, `"locale"`). Ordering prefers `""` when shared.
     facet: String,
-    /// Package category prefix (e.g. `"system"`, `"desktop"`).
-    category: String,
-    /// Exact package ID (`name@version`) so versions never mix in a pack.
+    /// Exact package ID (`name@version`) so packages and versions never mix in a pack.
     package_id: String,
 }
 
@@ -180,7 +178,6 @@ fn catalog_payloads_with_affinity(
         let is_older = latest
             .get(&(manifest.name.as_str(), manifest.architecture.as_deref()))
             .is_some_and(|best| manifest.version < *best);
-        let category = manifest.name.split('/').next().unwrap_or("").to_owned();
         let package_id = manifest.id();
         let mut per_pkg: BTreeMap<&str, (u64, String)> = BTreeMap::new();
         for action in &manifest.action {
@@ -218,7 +215,6 @@ fn catalog_payloads_with_affinity(
                     BlobAffinity {
                         is_older,
                         facet,
-                        category: category.clone(),
                         package_id: package_id.clone(),
                     },
                 )

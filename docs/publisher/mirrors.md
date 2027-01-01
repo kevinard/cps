@@ -156,8 +156,9 @@ cps repo sign-export --tuf-root root.json \
 ```
 
 Export packs small objects into content-addressed Zstandard packs
-(`pack-<SHA256>.cpsp`, grouping blobs up to 512 KiB by package and metadata up
-to 2 MiB), compresses large standalone payloads with Zstandard when smaller
+(`pack-<SHA256>.cpsp`, grouping blobs up to 512 KiB per `(package@version, facet)`
+without cross-package coalescing, and metadata up to 2 MiB), compresses large
+standalone payloads with Zstandard when smaller
 (`blobs-SHA256.zst`), writes a compact Zstandard-compressed binary object index
 (`objects.index.zst`), and includes `trust-root.json` (newest trust root
 version) plus active catalogs, shards, file indexes, manifests, attestations,

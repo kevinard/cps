@@ -40,13 +40,8 @@ pub(crate) const PACK_METADATA_ZSTD_LEVEL: i32 = 3;
 pub(crate) const PACK_MAX_PAYLOAD: u64 = 512 * 1024;
 /// Maximum uncompressed size of a metadata object eligible for packing.
 pub(crate) const PACK_MAX_METADATA: u64 = 2 * 1024 * 1024;
-/// Target uncompressed byte budget per dedicated `(package@version, facet)` pack.
+/// Target uncompressed byte budget per `(package@version, facet)` payload pack.
 pub(crate) const PACK_TARGET_BYTES: u64 = 2 * 1024 * 1024;
-/// Minimum uncompressed bytes for a `(package@version, facet)` group to get its
-/// own dedicated pack(s) instead of coalescing with same-category tiny packages.
-pub(crate) const PACK_OWN_MIN_BYTES: u64 = 128 * 1024;
-/// Target uncompressed byte budget when coalescing tiny same-category packages.
-pub(crate) const PACK_COALESCE_BYTES: u64 = 512 * 1024;
 /// Target uncompressed byte budget per metadata pack.
 pub(crate) const PACK_META_TARGET_BYTES: u64 = 2 * 1024 * 1024;
 /// Protocol-level caps enforced when decoding any mirror object index.
