@@ -13,7 +13,7 @@ use super::{
     loader, manage, policy, require_valid, same_root, uefi, verify_fallback_artifacts,
 };
 use crate::{
-    boot::{btrfs_boot::mark_registered, check_image_integrity, entry_id, uki},
+    boot::{btrfs_boot::mark_registered, check_image_integrity, entry_id, uki, usr_index},
     image::{Image, root::Root},
 };
 
@@ -168,10 +168,15 @@ fn activate_as(
             "this environment already has a different boot artifact type"
         );
     }
+    let mut cmdline = command_line(&boot_root, &btrfs, &activation.options, sign_uki);
+    // Only a signature on the command line makes the digest worth checking.
+    if sign_uki && let Some(digest) = usr_index::digest(&image.root)? {
+        cmdline = format!("{cmdline} {}", usr_index::mount_argument(&digest));
+    }
     let artifacts = PreparedArtifacts::prepare(
         &esp,
         &id,
-        command_line(&boot_root, &btrfs, &activation.options, sign_uki),
+        cmdline,
         files,
         sign_uki,
         existing_entry,

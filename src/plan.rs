@@ -440,6 +440,10 @@ pub(crate) struct Plan {
     /// so saved-plan replay reproduces the exact same selection.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     live_only_stage_packages: BTreeSet<String>,
+    /// Whether the plan is for a running system whose `/usr` is verified, so
+    /// that every change to it has to be staged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified_usr: bool,
     /// Package name or `prefix/*` patterns excluded during planning, so
     /// saved-plan replay reproduces the exact same selection.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -540,10 +544,26 @@ impl Plan {
                 trigger.label()
             ));
         }
-        self.writes
+        if let Some(write) = self.writes.iter().find(|write| write.boot_sensitive()) {
+            return Some(format!("the transaction changes {}", write.path));
+        }
+        self.verified_usr.then(|| self.usr_reason()).flatten()
+    }
+
+    /// Why a running system with a verified `/usr` cannot apply the plan live.
+    /// Triggers count wherever they write, because they run on the whole root.
+    pub(crate) fn usr_reason(&self) -> Option<String> {
+        if let Some(write) = self.writes.iter().find(|write| write.changes_usr()) {
+            return Some(format!(
+                "/usr is verified and the transaction changes {}",
+                write.path
+            ));
+        }
+        self.triggers
             .iter()
-            .find(|write| write.boot_sensitive())
-            .map(|write| format!("the transaction changes {}", write.path))
+            .chain(&self.retired_triggers)
+            .next()
+            .map(|trigger| format!("/usr is verified and trigger {} runs", trigger.label()))
     }
 
     /// Whether applying the plan changes the image, including settings such
@@ -602,6 +622,7 @@ impl Plan {
             deferred_publishers: BTreeSet::new(),
             live_only: false,
             live_only_stage_packages: BTreeSet::new(),
+            verified_usr: false,
             excluded_packages: BTreeSet::new(),
             catalogs: BTreeMap::new(),
             trust_updates: BTreeSet::new(),
@@ -1092,6 +1113,8 @@ pub(crate) struct UpdateSelection<'a> {
     pub live_only: bool,
     /// Configured `stage-package` names when `live_only` is enabled.
     pub stage_packages: Option<&'a BTreeSet<String>>,
+    /// Whether the plan is for a running system whose `/usr` is verified.
+    pub verified_usr: bool,
     /// Package name or `prefix/*` patterns excluded from updates and autoremove.
     pub exclude_packages: Option<&'a BTreeSet<String>>,
 }
@@ -1282,6 +1305,7 @@ struct UpgradeScope<'a> {
     deferred_publishers: &'a BTreeSet<String>,
     live_only: bool,
     stage_packages: &'a BTreeSet<String>,
+    verified_usr: bool,
     excluded_packages: &'a BTreeSet<String>,
 }
 
@@ -1293,12 +1317,14 @@ impl<'a> UpgradeScope<'a> {
                 deferred_publishers: &plan.deferred_publishers,
                 live_only: plan.live_only,
                 stage_packages: &plan.live_only_stage_packages,
+                verified_usr: plan.verified_usr,
                 excluded_packages: &plan.excluded_packages,
             },
             None => Self {
                 deferred_publishers: selection.deferred_publishers.unwrap_or(&NONE),
                 live_only: selection.live_only,
                 stage_packages: selection.stage_packages.unwrap_or(&NONE),
+                verified_usr: selection.verified_usr,
                 excluded_packages: selection.exclude_packages.unwrap_or(&NONE),
             },
         }
@@ -2045,6 +2071,7 @@ impl Planner<'_> {
             deferred_publishers: self.scope.deferred_publishers.clone(),
             live_only: self.scope.live_only,
             live_only_stage_packages: self.scope.stage_packages.clone(),
+            verified_usr: self.scope.verified_usr,
             excluded_packages: self.scope.excluded_packages.clone(),
             trust_updates,
             release,
@@ -2914,14 +2941,14 @@ fn boot_culprits(
             Some(path) => run.find(&after.installed)?.generates(path),
             None => false,
         };
-        if run.boot || regens_initrd {
+        if run.boot || regens_initrd || plan.verified_usr {
             boot_runs.push(run);
         }
     }
     let boot_retired: Vec<&TriggerRun> = plan
         .retired_triggers
         .iter()
-        .filter(|run| run.boot)
+        .filter(|run| run.boot || plan.verified_usr)
         .collect();
     if !boot_runs.is_empty() || !boot_retired.is_empty() {
         let causes = triggers::cause_packages(
@@ -2937,22 +2964,30 @@ fn boot_culprits(
             if changed.contains_key(pkg.as_str()) {
                 let pin = !after.installed.contains_key(&pkg)
                     || boot_retired.iter().any(|run| run.package == pkg);
-                record(pkg, pin, "triggers boot artifact generation".into());
+                let reason = if plan.verified_usr {
+                    "runs a trigger, and /usr is verified"
+                } else {
+                    "triggers boot artifact generation"
+                };
+                record(pkg, pin, reason.into());
             }
         }
     }
 
-    for write in plan.writes.iter().filter(|write| write.boot_sensitive()) {
+    for write in &plan.writes {
+        let what = if write.boot_sensitive() {
+            "boot-sensitive path"
+        } else if plan.verified_usr && write.changes_usr() {
+            "the verified /usr at"
+        } else {
+            continue;
+        };
         for map in [&before.paths, &after.paths] {
             if let Some(managed) = map.get(&write.path) {
                 for owner in &managed.owners {
                     if changed.contains_key(owner.as_str()) {
                         let pin = !after.installed.contains_key(owner);
-                        record(
-                            owner.clone(),
-                            pin,
-                            format!("changes boot-sensitive path {}", write.path),
-                        );
+                        record(owner.clone(), pin, format!("changes {what} {}", write.path));
                     }
                 }
             }
@@ -3254,6 +3289,10 @@ impl Write {
                 || BOOT_SENSITIVE_LOADERS
                     .iter()
                     .any(|prefix| self.path.starts_with(prefix)))
+    }
+
+    pub(crate) fn changes_usr(&self) -> bool {
+        (self.before != self.after || self.detach) && Path::new(&self.path).starts_with("usr")
     }
 
     pub(crate) fn beneath(&self, directory: &str) -> bool {

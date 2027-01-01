@@ -21,11 +21,13 @@ use rustix::{
         symlinkat, unlinkat,
     },
     io::Errno,
+    mount::{OpenTreeFlags, open_tree},
     process::{Gid, Uid, geteuid},
 };
 
 use super::{Managed, STATE_DIRECTORY, accounts::Accounts};
 use crate::{
+    boot::usr_index,
     file_caps::{ATTRIBUTE, FileCapabilities},
     model::{Node, copy_payload, digest_reader, validate_path},
     selinux::{self, Kind, Labels},
@@ -327,7 +329,37 @@ impl Root {
             Mode::empty(),
         )
         .with_context(|| format!("opening root {}", path.display()))?;
-        Self::from_file(fd.into())
+        let root = Self::from_file(fd.into())?;
+        if root.has_mounted_usr()? && usr_index::is_running(&root)? {
+            return root.beneath_mounts();
+        }
+        Ok(root)
+    }
+
+    /// Whether another filesystem is mounted on the root's `/usr`.
+    fn has_mounted_usr(&self) -> Result<bool> {
+        match statat(&self.file, "usr", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(usr) => Ok(usr.st_dev != self.file.metadata()?.dev()),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error).context("inspecting /usr"),
+        }
+    }
+
+    /// The same directory without what is mounted below it.
+    fn beneath_mounts(&self) -> Result<Self> {
+        let flags = OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_EMPTY_PATH;
+        let tree = open_tree(&self.file, "", flags).context("looking beneath the mount on /usr")?;
+        // The clone is an O_PATH descriptor. This one keeps it alive.
+        let file = openat2(
+            &tree,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        )?;
+        Self::from_file(file.into())
     }
 
     pub(crate) fn fd_path(file: &File) -> PathBuf {
@@ -504,15 +536,12 @@ impl Root {
             "image state and staging must be on the image's own filesystem and subvolume"
         );
         // Files move from staging into `/usr` with a rename. Refuse a `/usr`
-        // that a transaction would fail to reach halfway through.
-        match statat(&self.file, "usr", AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(usr) => ensure!(
-                usr.st_dev == image.dev(),
-                "/usr must be on the image's own filesystem and subvolume"
-            ),
-            Err(Errno::NOENT) => {}
-            Err(error) => return Err(error).context("inspecting /usr"),
-        }
+        // that a transaction would fail to reach halfway through. Nothing
+        // writes to the `/usr` of a running verified system.
+        ensure!(
+            !self.has_mounted_usr()? || usr_index::is_running(self)?,
+            "/usr must be on the image's own filesystem and subvolume"
+        );
         let mut control = vec![("the image root".to_owned(), image)];
         control.push((format!("/{STATE_DIRECTORY}"), metadata));
         control.push((format!("/{STATE_DIRECTORY}/stage"), stage));

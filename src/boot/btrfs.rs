@@ -25,6 +25,7 @@ use crate::{
 use super::scratch::{self, Scratch};
 use super::{
     check_image_integrity, check_staging_plan, entry_id, finish_staged_root, kernel::Artifacts,
+    usr_index,
 };
 
 const READ_ONLY: u64 = 1 << 1;
@@ -69,7 +70,11 @@ enum Snapshot<'a> {
     /// A read-only copy with the source's identity.
     Capture,
     /// A writable trial with a saved plan applied.
-    Stage(&'a Plan),
+    Stage {
+        plan: &'a Plan,
+        /// Seal and index `/usr` for a verified mount.
+        verified_usr: bool,
+    },
     /// A read-only known-good environment with its own identity, ready for
     /// registration.
     Backup,
@@ -82,21 +87,21 @@ pub(crate) fn stage_btrfs_boot_environment(
     plan: &Plan,
     excluded: &[String],
 ) -> Result<String> {
-    snapshot_environment(source, output, Snapshot::Stage(plan), false, excluded)
+    let kind = Snapshot::Stage {
+        plan,
+        verified_usr: false,
+    };
+    snapshot_environment(source, output, kind, false, excluded)
 }
 
 pub(crate) fn stage_running_btrfs(
     output: &Path,
     plan: &Plan,
     excluded: &[String],
+    verified_usr: bool,
 ) -> Result<String> {
-    snapshot_environment(
-        Path::new("/"),
-        output,
-        Snapshot::Stage(plan),
-        true,
-        excluded,
-    )
+    let kind = Snapshot::Stage { plan, verified_usr };
+    snapshot_environment(Path::new("/"), output, kind, true, excluded)
 }
 
 /// Snapshot the running root as a read-only backup environment.
@@ -147,7 +152,8 @@ pub(crate) fn excluded_subvolumes(extra: &[String]) -> Result<Vec<String>> {
     Ok(paths.into_iter().collect())
 }
 
-fn check_staging_space(parent: &Root, source: &Path, plan: &Plan) -> Result<()> {
+/// `sealing` is the space that sealing the files of `/usr` takes.
+fn check_staging_space(parent: &Root, source: &Path, plan: &Plan, sealing: u64) -> Result<()> {
     let payload = payloads(&plan.writes)
         .values()
         .map(|node| match node {
@@ -167,16 +173,19 @@ fn check_staging_space(parent: &Root, source: &Path, plan: &Plan) -> Result<()> 
     let available = stat.f_bavail.saturating_mul(stat.f_frsize);
     let needed = payload
         .saturating_add(kernel)
+        .saturating_add(sealing)
         .saturating_add(STAGING_RESERVE);
     ensure!(
         available >= needed,
         "insufficient free space on the Btrfs filesystem to stage this transaction: {} available, \
-         {} needed ({} of payloads, {} of kernel artifacts and a {} reserve). Remove old boot \
-         environments with `cps boot prune`, or free space on the filesystem, then retry",
+         {} needed ({} of payloads, {} of kernel artifacts, {} to seal /usr and a {} reserve). \
+         Remove old boot environments with `cps boot prune`, or free space on the filesystem, \
+         then retry",
         super::mib(available),
         super::mib(needed),
         super::mib(payload),
         super::mib(kernel),
+        super::mib(sealing),
         super::mib(STAGING_RESERVE),
     );
     Ok(())
@@ -259,9 +268,9 @@ fn snapshot_environment(
     from_running: bool,
     excluded: &[String],
 ) -> Result<String> {
-    let plan = match kind {
-        Snapshot::Stage(plan) => Some(plan),
-        Snapshot::Capture | Snapshot::Backup => None,
+    let (plan, verified_usr) = match kind {
+        Snapshot::Stage { plan, verified_usr } => (Some(plan), verified_usr),
+        Snapshot::Capture | Snapshot::Backup => (None, false),
     };
     let backup = matches!(kind, Snapshot::Backup);
     let excluded = excluded_subvolumes(excluded)?;
@@ -303,7 +312,15 @@ fn snapshot_environment(
         Err(error) => return Err(error).context("checking the capture destination"),
     }
     if let Some(plan) = plan {
-        check_staging_space(&parent, &source, plan)?;
+        let sealed = if !verified_usr {
+            0
+        } else if image.root.exists(usr_index::INDEX)? {
+            // The base's seals are shared, so only new files need one.
+            plan.writes.len()
+        } else {
+            image.state()?.paths.len()
+        };
+        check_staging_space(&parent, &source, plan, usr_index::sealing_space(sealed))?;
     }
 
     // An interrupted capture leaves its snapshot in a scratch directory.
@@ -374,6 +391,7 @@ fn snapshot_environment(
                 &scratch.path().join("root"),
                 settings.as_boot_parent(),
                 plan,
+                verified_usr,
             )?
         } else if backup {
             entry_id(&captured_settings.id, captured_settings.boot_revision())

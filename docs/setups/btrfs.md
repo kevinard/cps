@@ -19,6 +19,7 @@ environments.
 - [Activating Btrfs roots](#activating-btrfs-roots)
   - [Signed UKIs for Btrfs roots](#signed-ukis-for-btrfs-roots)
   - [Measured boot and TPM-bound unlock](#measured-boot-and-tpm-bound-unlock)
+  - [Verified /usr](#verified-usr)
   - [Direct UEFI boot for Btrfs roots](#direct-uefi-boot-for-btrfs-roots)
 - [Share /var between boot environments](#share-var-between-boot-environments)
 - [Health checks and shared state](#health-checks-and-shared-state)
@@ -64,6 +65,7 @@ listed in `stage-package` always stages into a new snapshot instead of changing
 | `kernel`, `initrd` | `boot/vmlinuz`, none | Manual boot paths (only when not using a manifest-managed kernel). |
 | `uki` / `uefi` | `#false` | Boot signed UKIs via systemd-boot (`uki`) or directly from firmware (`uefi`). |
 | `pcr-private-key`, `pcr-public-key` | None | PEM key pair that signs a PCR 11 policy into every UKI (see [Measured boot](#measured-boot-and-tpm-bound-unlock)). Set both, with `uki` or `uefi`. |
+| `verified-usr` | `#false` | Have the kernel check every file in `/usr` as it is read (see [Verified /usr](#verified-usr)). Needs `uki` or `uefi`. |
 | `tries` | `2` (`1` with `uefi`) | Trial boot attempts (1–99; direct UEFI always uses 1). |
 | `keep-environments` | `3` | Unnamed known-good environments retained by pruning (1–99). |
 | `auto-prune` / `live-backup` | `#true` | Automatic retention pruning and pre-live-change backup snapshots. |
@@ -193,6 +195,39 @@ refuses to unseal, follow
 > storage would not unlock. With a PCR key configured, `cps boot handover`
 > refuses and `unattended-upgrade` cannot use `reboot "handover"`. A trial
 > whose UKI carries a PCR 11 policy is refused too.
+
+### Verified /usr
+
+With `verified-usr=#true` in `boot-btrfs`, each environment that CPS stages gets
+a read-only `/usr` whose files the kernel checks on every read. The digest that
+covers them is on the command line of the signed UKI, so a file changed on the
+disk, even by root, gives an I/O error instead of its contents. See
+[the design](../developer/verified-usr.md) for what it does not protect.
+
+You need:
+
+- Secure Boot with your `sbctl` keys, and `uki=#true` or `uefi=#true`
+- `mkfs.erofs` from erofs-utils on the system
+- an initramfs with systemd, `mount.composefs` from composefs, and the `erofs`
+  and `overlay` modules
+- nothing in `/usr` that no package or trigger put there; staging lists what it
+  finds
+
+The setting applies from the next staged change on:
+
+```sh
+sudo cps upgrade --stage
+```
+
+After you reboot into it, CPS stages every change to `/usr`, and every change
+that runs a trigger, for the next reboot. That includes kernel livepatches.
+Changes elsewhere, such as in `/etc`, still apply live. To see which updates
+don't need a reboot, run `cps upgrade --live-only --dry-run`.
+
+If the check fails at boot, the initramfs stops in its emergency mode. A trial
+that fails this way falls back once its attempts are used up.
+
+To go back, remove the setting, stage a change and reboot.
 
 ### Direct UEFI boot for Btrfs roots
 

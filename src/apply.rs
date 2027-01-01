@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
+    boot::usr_index,
     image::{
         Image, Managed, Publisher, Settings, State, StateDelta, accounts,
         root::{self, DirSyncs, Fingerprint, ReplacementSource, Root},
@@ -658,7 +659,7 @@ pub(crate) fn apply_to_image(
     let drift = check_drift(&image, &checked, &next, &base, &records)?;
     let stage = image.stage()?;
     let after = if let Some(stage_packages) = live {
-        check_live_plan(&checked, stage_packages)?;
+        check_live_plan(&image.root, &checked, stage_packages)?;
         next.settings.boot_revision = base.settings.boot_revision_after(next.settings.revision);
         AfterFiles::Live(systemd::LiveServices::plan(&checked, &base, &next).active_jobs()?)
     } else {
@@ -838,12 +839,18 @@ fn resume_image(
     resume_pending(&mut image, &state, pending, live, repair, |_| {}).map(Some)
 }
 
-fn check_live_plan(plan: &Plan, stage_packages: &BTreeSet<String>) -> Result<()> {
+fn check_live_plan(root: &Root, plan: &Plan, stage_packages: &BTreeSet<String>) -> Result<()> {
     ensure!(
         plan.request.applies_live(),
         "this request cannot be applied live"
     );
     if let Some(reason) = plan.boot_reason(stage_packages) {
+        anyhow::bail!("staging required because {reason}");
+    }
+    // A plan made before this boot does not know that /usr is verified.
+    if let Some(reason) = plan.usr_reason()
+        && usr_index::is_running(root)?
+    {
         anyhow::bail!("staging required because {reason}");
     }
     Ok(())
@@ -886,7 +893,7 @@ fn resume_pending(
         .verify_catalog_archives(&next)
         .context("verifying catalog archives for the pending transaction")?;
     let after = if live {
-        check_live_plan(plan, repair.unwrap_or(&BTreeSet::new()))?;
+        check_live_plan(&image.root, plan, repair.unwrap_or(&BTreeSet::new()))?;
         let services = systemd::LiveServices::plan(plan, state, &next);
         if let Some(jobs) = &pending.progress.forward.live_jobs {
             services.check_jobs(jobs)?;
@@ -1491,6 +1498,11 @@ fn finish(
     mut after_write: impl FnMut(&Write),
 ) -> Result<u64> {
     let Transaction { base, next, staged } = transaction;
+    // `check_live_plan` keeps a live transaction away from a verified /usr,
+    // and the next boot needs its index.
+    if !usr_index::is_running(&image.root)? {
+        usr_index::invalidate(&image.root)?;
+    }
     // ExecStop can need the very files that this transaction will remove.
     if let AfterFiles::Live(jobs) = &mut after
         && jobs.stop_removed_units()?
@@ -1689,9 +1701,11 @@ fn restore_pending_paths(
 ) -> Result<Vec<String>> {
     let writes = pending_repairs(root, next)?;
     if live {
+        let verified_usr = usr_index::is_running(root)?;
         for write in &writes {
             ensure!(
                 !write.boot_sensitive()
+                    && !(verified_usr && write.changes_usr())
                     && next.paths[&write.path].owners.is_disjoint(stage_packages),
                 "repair of {} requires a staged recovery root",
                 write.path

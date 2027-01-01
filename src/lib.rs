@@ -34,6 +34,7 @@ mod systemd;
 mod transport;
 mod triggers;
 mod verify;
+mod verity;
 
 pub(crate) use apply::{
     TransactionPhase, TransactionProgress, abort_inactive, apply, apply_inactive, fetch_plan,

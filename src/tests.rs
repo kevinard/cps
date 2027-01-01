@@ -1406,7 +1406,11 @@ fn boot_environment_keeps_its_own_image_state() -> Result<()> {
     f.package(name, "2.0.0-0", f.file(COMPOSITOR, "trial", "0755", "")?)?;
     let staged = f.root.with_extension("staged");
     let update = plan(&f.root, Request::Update)?;
+    let index = ".cps/usr.erofs";
+    fs::write(f.root.join(index), "stale")?;
     crate::boot::stage_directory_copy(&f.root, &staged, &update)?;
+    // A transaction makes the index of a verified /usr stale.
+    assert!(!staged.join(index).exists());
     assert_eq!(fs::read(f.root.join(database))?, base_state);
     assert_ne!(fs::read(staged.join(database))?, base_state);
     for (root, payload) in [(&f.root, "previous"), (&staged, "trial")] {

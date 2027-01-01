@@ -6,7 +6,9 @@ An investigation for
 [issue #163](https://github.com/kevinard/cps/issues/163): whether the kernel
 could check every file in a boot environment's `/usr` as it is read, against
 one digest that the boot chain authenticates. It can, without an object store
-and without giving up Btrfs snapshot sharing. CPS implements none of it yet.
+and without giving up Btrfs snapshot sharing. CPS implements it as
+[`verified-usr`](../setups/btrfs.md#verified-usr). Canopa does not ship what its
+initramfs needs yet: see [Implementation steps](#implementation-steps).
 
 Two choices are settled: a verified `/usr` is opt-in because it
 [only takes staged updates](#live-updates), and [the host signs](#who-signs) the
@@ -84,6 +86,20 @@ from `mkfs.erofs --tar=headerball`.
 | Update one file in the snapshot and write a new image | Mounts with the new digest |
 | Clone the root mount without the mounts on it (`open_tree`) | Shows the subvolume's own `/usr`, which is how CPS could read a running environment |
 
+A second test used the index that CPS writes for the same `/usr`, and an
+initramfs with systemd and the unmodified `mount.composefs` 1.0.8. The system
+booted, all 25,569 files read back, and a file replaced or deleted in the
+subvolume returned `EIO`. With a wrong digest the boot stopped in the
+initramfs's emergency mode. No CPS code runs in the initramfs: the command line
+carries
+
+```text
+rd.systemd.mount-extra=/sysroot/.cps/usr.erofs:/sysroot/usr:composefs:ro,basedir=/sysroot,digest=…
+```
+
+`mount.usr=` does not work here. systemd 263 generated no mount unit for it when
+the source was a file.
+
 Two independent composes of one image lock gave a byte-identical metadata image
 once the CPS state was out of `/usr`, so the digest can be predicted from a lock.
 
@@ -115,7 +131,8 @@ reboot, as kernel updates do today. That is the main cost for a desktop, and why
 this is opt-in.
 
 Changes that leave `/usr` alone, such as editing `/etc` or freezing a package,
-stay live.
+stay live. A change that runs a trigger is staged wherever the trigger writes,
+because triggers run on the whole root.
 
 ## Measurement
 
@@ -175,18 +192,19 @@ CPS needs, apart from where the contents are.
 
 ## Implementation steps
 
-1. Add `verified-usr=#true` to `boot-btrfs`, allowed only with a signed UKI.
-   Seal the files of staged environments, write the image from the package
-   database and trigger outputs, and add its digest to the command line. Refuse
-   to stage while `/usr` holds files that neither accounts for.
-2. Ship an initramfs module that mounts it. `mount.composefs` has the options
-   this takes (`digest=`, `basedir=`), and systemd's `mount.usr=` might be able
-   to call it; neither was tried. The alternative is a small helper, as in the
-   prototype.
-3. Let CPS work on a running verified environment: read it through a clone of
-   the root mount, and turn live changes to `/usr` into staged ones. Today CPS
-   refuses any root whose `/usr` is a separate mount.
-4. Add a VM test with Secure Boot: boot, tamper, staged update, fallback.
+1. **Done.** `verified-usr=#true` in `boot-btrfs`, allowed only with a signed
+   UKI, seals the files of staged environments, writes the index, and adds its
+   digest to the command line. Staging fails while `/usr` holds a file that no
+   package or trigger accounts for. A transaction removes the index before it
+   changes anything, so an environment never keeps a stale one.
+2. **Done.** CPS works on a running verified environment. It reads the files
+   beneath the mount through a clone of the root mount, and stages any change to
+   `/usr`. It recognizes such a system by the index's digest on the kernel
+   command line, and still refuses a root whose `/usr` is any other mount.
+3. **Done.** A [VM test](boot-tests.md#verified-usr) with Secure Boot: boot,
+   tamper, staged update, fallback.
+4. Put `mount.composefs` and the `erofs` and `overlay` modules in Canopa's
+   initramfs.
 
 ## Open work
 
@@ -199,6 +217,8 @@ CPS needs, apart from where the contents are.
   ([cps-packages#119](https://github.com/kevinard/cps-packages/issues/119)).
 - **`/usr/local`.** It becomes read-only like the rest. Local files there would
   need a symlink into `/var`.
-- **Not tested.** The prototype had no Secure Boot, UKI, TPM or desktop, and
-  passed the digest to a test program instead of reading it from a signed
-  command line.
+- **Python bytecode.** Python run as root on an environment that is not verified
+  yet writes `__pycache__` for modules packaged without it, and staging then
+  refuses those files. CPS runs `ukify` with bytecode writing off.
+- **Not tested.** A TPM, a desktop, and a full Canopa system. The VM test also
+  passes with Canopa's kernel and initramfs, but on a root with host tools.
