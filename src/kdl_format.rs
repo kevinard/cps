@@ -215,7 +215,7 @@ pub(crate) fn parse_package(
     mut extra: impl FnMut(&KdlNode) -> Result<bool>,
     default_version: Option<&crate::model::Version>,
 ) -> Result<(Manifest, bool)> {
-    let doc = document(text)?;
+    let doc = canonical::read(text).map_or_else(|| document(text), Ok)?;
     schema(&doc, Kind::PackageManifest)?;
     let package = one(&doc, "package")?;
     ensure!(

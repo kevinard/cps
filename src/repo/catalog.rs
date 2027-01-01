@@ -2,6 +2,7 @@ use super::{BuildEvidence, CatalogCheckpoint, CatalogEntry, stage_blob};
 use crate::{
     kdl_format::publish_policy,
     model::{Node, validate_name, validate_publisher},
+    parallel,
 };
 use std::sync::{Arc, OnceLock};
 use std::{
@@ -323,11 +324,28 @@ pub(crate) fn read_verified_catalog(
 
 pub(crate) fn load_catalog_packages(repo: &Path, catalog: &mut Catalog) -> Result<Vec<Published>> {
     catalog.load_all(repo)?;
-    let mut packages = Vec::with_capacity(catalog.entries.len());
-    for (id, entry) in &catalog.entries {
-        packages.push(read_package(repo, &catalog.publisher, id, entry)?);
-    }
-    Ok(packages)
+    read_packages(repo, catalog)
+}
+
+/// Read the manifest of every loaded catalog entry.
+fn read_packages(repo: &Path, catalog: &Catalog) -> Result<Vec<Published>> {
+    map_packages(repo, &catalog.publisher, &catalog.entries, Ok)
+}
+
+/// Threads that parse manifests. Each needs tens of megabytes for a large one.
+const MANIFEST_READERS: usize = 4;
+
+/// Read the manifest of every entry, and keep only what `extract` returns.
+pub(super) fn map_packages<R: Send>(
+    repo: &Path,
+    publisher: &str,
+    entries: &BTreeMap<String, CatalogEntry>,
+    extract: impl Fn(Published) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let entries: Vec<_> = entries.iter().collect();
+    parallel::map_on(MANIFEST_READERS, &entries, |(id, entry)| {
+        extract(read_package(repo, publisher, id, entry)?)
+    })
 }
 
 pub(crate) fn snapshot(
@@ -337,7 +355,7 @@ pub(crate) fn snapshot(
     pinned: Option<&str>,
 ) -> Result<Snapshot> {
     let (catalog, hash) = read_pinned_or_current(repo, publisher, key, pinned)?;
-    catalog_snapshot(repo, catalog, hash)
+    catalog_snapshot(repo, catalog, &hash)
 }
 
 fn read_pinned_or_current(
@@ -353,24 +371,13 @@ fn read_pinned_or_current(
 }
 
 /// Read every manifest of a catalog. Planning uses [`candidates`] instead.
-pub(super) fn catalog_snapshot(
-    repo: &Path,
-    mut catalog: Catalog,
-    hash: String,
-) -> Result<Snapshot> {
+pub(super) fn catalog_snapshot(repo: &Path, mut catalog: Catalog, hash: &str) -> Result<Snapshot> {
     let rename_targets = catalog.rename_targets()?;
-    let metadata = catalog.metadata_objects();
-    let builds = catalog.take_build_evidence(&hash)?;
-    let mut packages = Vec::with_capacity(catalog.entries.len());
-    for (id, entry) in catalog.entries {
-        packages.push(read_package(repo, &catalog.publisher, &id, &entry)?);
-    }
+    let builds = catalog.take_build_evidence(hash)?;
+    let packages = read_packages(repo, &catalog)?;
     Ok(Snapshot {
-        sha256: hash,
         packages,
         builds,
-        build_inputs: catalog.build_inputs,
-        metadata,
         obsoletions: catalog.obsoletions,
         rename_targets,
     })

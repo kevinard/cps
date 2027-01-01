@@ -381,6 +381,7 @@ pub(super) fn run_export(command: ExportCommand) -> Result<()> {
         } => release::sign_export(release::SignExport {
             root: &tuf_root,
             export: &export,
+            checked: &release::CheckedTargets::new(),
             output: &output,
             keys: release::ReleaseKeys {
                 targets: &targets_key,

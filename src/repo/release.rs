@@ -5,15 +5,17 @@ mod delta;
 mod server;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs::File,
+    io::{self, Read, Write},
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 use tough::Limits;
 
-use super::{Published, read_limited};
+use super::{CatalogEntry, Published, map_packages, read_limited};
 use crate::model::{Action, validate_digest};
 
 pub(super) use client::fetch_source_archives;
@@ -34,13 +36,20 @@ pub(crate) use client::{
 #[cfg(fuzzing)]
 pub(crate) use delta::fuzz as fuzz_delta;
 pub(crate) use server::{
-    Lifetimes, Mount, Publication, RefreshMetadata, ReleaseKeys, SignExport, WebConfig, WebServer,
-    copy_catalog_objects, deploy_mirror, export_archive, export_mirror_list, export_with_deltas,
-    export_with_retained, export_with_sources, gc_repository, init_publisher, nginx_config,
-    parse_lifetime, refresh_metadata, refresh_mirror, replicate, sign_export, verify_objects,
+    CheckedTargets, Lifetimes, Mount, Publication, RefreshMetadata, ReleaseKeys, SignExport,
+    WebConfig, WebServer, copy_catalog_objects, deploy_mirror, export_archive, export_mirror_list,
+    export_with_deltas, export_with_retained, export_with_sources, gc_repository, init_publisher,
+    nginx_config, parse_lifetime, refresh_metadata, refresh_mirror, replicate, sign_export,
+    verify_objects,
 };
 #[cfg(test)]
-pub(crate) use server::{export, export_for_web_root};
+pub(crate) use server::{Served, Stamp, Verified, export, export_for_web_root};
+
+/// Files a client or replica downloads at once. Most are a few kilobytes, so
+/// the round trip dominates: fetching 34,000 payloads at 30 ms took 152 s with
+/// 8 downloads, 45 s with 32, 24 s with 64, and 14 s with 128. HTTP/2 shares
+/// one connection, on which NGINX allows 128 requests by default.
+const DOWNLOADS: usize = 64;
 
 /// Metadata size limits shared by the mirror signer and every client loader.
 const TUF_LIMITS: Limits = Limits {
@@ -107,4 +116,102 @@ fn release_blobs<'a>(
         }
     }
     Ok(blobs)
+}
+
+/// The size of every payload a catalog's packages contain. Manifests are
+/// dropped as they are read: together they need hundreds of megabytes.
+fn catalog_payloads(
+    repo: &Path,
+    publisher: &str,
+    entries: &BTreeMap<String, CatalogEntry>,
+) -> Result<BTreeMap<String, u64>> {
+    let packages = map_packages(repo, publisher, entries, |package| {
+        Ok(release_blobs([&package])?
+            .into_iter()
+            .map(|(hash, length)| (hash.to_owned(), length))
+            .collect::<Vec<_>>())
+    })?;
+    let mut payloads = BTreeMap::new();
+    for (hash, length) in packages.into_iter().flatten() {
+        match payloads.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(length);
+            }
+            Entry::Occupied(entry) => ensure!(
+                *entry.get() == length,
+                "conflicting payload lengths for {}",
+                entry.key()
+            ),
+        }
+    }
+    Ok(payloads)
+}
+
+/// Counts and hashes the bytes that pass through a reader or writer.
+struct Hashing<T> {
+    inner: T,
+    hasher: Sha256,
+    length: u64,
+}
+
+/// The length and SHA-256 of what passed through.
+#[derive(Eq, PartialEq)]
+struct Contents {
+    length: u64,
+    sha256: String,
+}
+
+impl<T> Hashing<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            length: 0,
+        }
+    }
+
+    fn finish(self) -> Contents {
+        Contents {
+            length: self.length,
+            sha256: hex::encode(self.hasher.finalize()),
+        }
+    }
+
+    fn record(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        self.length += bytes.len() as u64;
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.record(&buffer[..count]);
+        Ok(count)
+    }
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buffer)?;
+        self.record(&buffer[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// `io::copy` with a buffer that suits files of many megabytes.
+fn copy_buffered(source: &mut impl Read, destination: &mut impl Write) -> io::Result<()> {
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => destination.write_all(&buffer[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }

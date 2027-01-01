@@ -197,7 +197,7 @@ pub(crate) fn export_image_bundle(root: &Path, output: &Path) -> Result<()> {
     }
     File::open(&repositories)?.sync_all()?;
     let mut file = File::create_new(stage.path().join(BUNDLE_LOCK))?;
-    serde_json::to_writer_pretty(&mut file, &lock)?;
+    file.write_all(&serde_json::to_vec_pretty(&lock)?)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     File::open(stage.path())?.sync_all()?;

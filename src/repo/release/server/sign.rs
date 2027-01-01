@@ -22,11 +22,12 @@ use tough::{
 };
 
 use super::{
-    ARCHIVE, PUBLISHER_NAME_TARGET, RETAINED, ROLE_LIMIT, ROOT_LIMIT, SIGNED_MIRRORS_TARGET,
-    TIMESTAMP_LIMIT, TRUST_ROOT_TARGET,
+    ARCHIVE, CheckedTargets, PUBLISHER_NAME_TARGET, RETAINED, ROLE_LIMIT, ROOT_LIMIT,
+    SIGNED_MIRRORS_TARGET, TIMESTAMP_LIMIT, TRUST_ROOT_TARGET,
 };
 use crate::{
     model::{digest, digest_reader},
+    parallel,
     repo::{
         keys::signer::{
             CommandSigner, KeySpec, SignRequest, tuf_algorithm, tuf_public_key,
@@ -61,6 +62,9 @@ pub(crate) struct ReleaseKeys<'a> {
 pub(crate) struct SignExport<'a> {
     pub root: &'a Path,
     pub export: &'a Path,
+    /// Targets whose digests are already known. The ones a web root still
+    /// serves are signed although `export` does not hold them.
+    pub checked: &'a CheckedTargets,
     pub output: &'a Path,
     pub keys: ReleaseKeys<'a>,
     pub version: NonZeroU64,
@@ -257,24 +261,49 @@ fn check_metadata_limits(metadata: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Describe an exported file as `RepositoryEditor::build_target` does, without
-/// its asynchronous reads, which take minutes for a large repository.
-fn build_target(path: &Path) -> Result<(TargetName, Target)> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .with_context(|| format!("invalid target name {}", path.display()))?;
-    let file = fs::File::open(path)?;
-    let target = Target {
-        length: file.metadata()?.len(),
+fn target(length: u64, sha256: &str) -> Result<Target> {
+    Ok(Target {
+        length,
         hashes: Hashes {
-            sha256: Decoded::from(hex::decode(digest_reader(file)?)?),
+            sha256: Decoded::from(hex::decode(sha256)?),
             _extra: HashMap::new(),
         },
         custom: HashMap::new(),
         _extra: HashMap::new(),
+    })
+}
+
+/// Describe an exported file as `RepositoryEditor::build_target` does, and
+/// link it into the consistent-snapshot directory `targets`.
+fn link_target(
+    path: &Path,
+    checked: &CheckedTargets,
+    targets: &Path,
+) -> Result<(TargetName, Target)> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("invalid target name {}", path.display()))?;
+    ensure!(
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)),
+        "invalid CPS mirror target name {name:?}"
+    );
+    let (length, sha256) = match checked.get(name) {
+        Some(target) => (target.length, target.sha256.clone()),
+        None => {
+            let file = fs::File::open(path)?;
+            (file.metadata()?.len(), digest_reader(file)?)
+        }
     };
-    Ok((TargetName::new(name)?, target))
+    let destination = targets.join(format!("{sha256}.{name}"));
+    if let Err(error) = fs::hard_link(path, &destination) {
+        if error.kind() != io::ErrorKind::CrossesDevices {
+            return Err(error.into());
+        }
+        fs::copy(path, &destination)?;
+    }
+    Ok((TargetName::new(name)?, target(length, &sha256)?))
 }
 
 pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
@@ -323,31 +352,25 @@ pub(crate) fn sign_export(request: SignExport<'_>) -> Result<()> {
                         .context("invalid timestamp expiry")?,
                 );
             let mut shards: [_; PREFIXES.len()] = std::array::from_fn(|_| Vec::new());
+            let mut exported = Vec::new();
             for entry in fs::read_dir(request.export)? {
                 let entry = entry?;
                 ensure!(
                     entry.file_type()?.is_file(),
                     "export contains a non-file entry"
                 );
-                let (name, target) = build_target(&entry.path())?;
-                ensure!(
-                    name.resolved()
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)),
-                    "invalid CPS mirror target name {:?}",
-                    name.resolved()
-                );
-                let target_path = targets.join(format!(
-                    "{}.{}",
-                    hex::encode(target.hashes.sha256.as_ref()),
-                    name.resolved()
-                ));
-                if let Err(error) = fs::hard_link(entry.path(), &target_path) {
-                    if error.kind() != io::ErrorKind::CrossesDevices {
-                        return Err(error.into());
-                    }
-                    fs::copy(entry.path(), &target_path)?;
+                exported.push(entry.path());
+            }
+            let mut signing = parallel::map(&exported, |path| {
+                link_target(path, request.checked, &targets)
+            })?;
+            for (name, checked) in request.checked {
+                if checked.served.is_some() {
+                    let target = target(checked.length, &checked.sha256)?;
+                    signing.push((TargetName::new(name.as_str())?, target));
                 }
+            }
+            for (name, target) in signing {
                 if matches!(
                     name.resolved(),
                     "current"
@@ -611,6 +634,7 @@ mod tests {
             sign_export(SignExport {
                 root: &self.root,
                 export: &self.path("export"),
+                checked: &CheckedTargets::new(),
                 output: &self.path(output),
                 keys: ReleaseKeys {
                     targets,

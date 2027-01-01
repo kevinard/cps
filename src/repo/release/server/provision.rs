@@ -16,8 +16,9 @@ use tough::{
 use crate::{
     model::validate_publisher,
     repo::{
+        Batch,
         keys::{Signers, trust},
-        lock_repo, sync_objects,
+        lock_repo,
     },
 };
 
@@ -25,6 +26,7 @@ pub(crate) fn init_publisher(output: &Path, publisher: &str) -> Result<()> {
     validate_publisher(publisher)?;
     super::sign::publish_stage(output, |stage| {
         fs::set_permissions(stage, fs::Permissions::from_mode(0o700))?;
+        let batch = Batch::new(stage)?;
         let repository = stage.join("repo");
         let _lock = lock_repo(&repository)?;
         let offline = stage.join("offline");
@@ -102,7 +104,7 @@ pub(crate) fn init_publisher(output: &Path, publisher: &str) -> Result<()> {
             })?,
         )?;
         fs::write(stage.join("publisher"), format!("{publisher}\n"))?;
-        sync_objects(stage)
+        batch.sync()
     })
 }
 

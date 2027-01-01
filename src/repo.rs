@@ -9,7 +9,7 @@ pub(crate) use catalog::{
     read_fresh_catalog, read_package, read_selected_catalog, read_verified_catalog,
     release_profile, snapshot, take_profile,
 };
-use catalog::{catalog_snapshot, read_catalog_with_freshness, read_root};
+use catalog::{catalog_snapshot, map_packages, read_catalog_with_freshness, read_root};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -530,7 +530,7 @@ impl CatalogPin {
 
     pub(crate) fn snapshot(&self, repo: &Path, publisher: &str, key: &[u8]) -> Result<Snapshot> {
         let catalog = self.read(repo, publisher, key)?;
-        catalog_snapshot(repo, catalog, self.sha256.clone())
+        catalog_snapshot(repo, catalog, &self.sha256)
     }
 
     pub(crate) fn candidates(
@@ -1671,12 +1671,8 @@ fn load_manifest(repo: &Path, sha256: String) -> Result<Published> {
 }
 
 pub(crate) struct Snapshot {
-    pub sha256: String,
     pub packages: Vec<Published>,
     pub(crate) builds: BuildEvidence,
-    build_inputs: BTreeMap<String, rebuild::Digests>,
-    /// Shards and file indexes: (object kind, digest, size limit).
-    metadata: Vec<(&'static str, String, u64)>,
     pub(crate) obsoletions: BTreeMap<String, Version>,
     pub(crate) rename_targets: BTreeMap<String, String>,
 }
@@ -2004,7 +2000,7 @@ fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<()> {
 }
 
 /// Store a content-addressed publication object. Objects are written without
-/// a per-object fsync: [`sync_objects`] makes a publication's objects durable
+/// a per-object fsync: [`Batch`] makes a publication's objects durable
 /// at once, before the signed root that references them.
 fn store(repo: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     let hash = digest(bytes);
@@ -2025,11 +2021,22 @@ fn store(repo: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
-/// Make every object written so far durable, with one filesystem sync
-/// instead of an fsync per object.
-fn sync_objects(repo: &Path) -> Result<()> {
-    rustix::fs::syncfs(File::open(repo)?)
-        .with_context(|| format!("syncing repository {}", repo.display()))
+/// The filesystem that holds a directory, to make every object of a batch
+/// durable with one sync instead of an fsync per object.
+///
+/// Open it before writing the batch. The kernel reports a failed write once to
+/// each descriptor, and one opened later misses a failure that another program
+/// has already been told about.
+struct Batch(File);
+
+impl Batch {
+    fn new(directory: &Path) -> Result<Self> {
+        Ok(Self(File::open(directory)?))
+    }
+
+    fn sync(&self) -> Result<()> {
+        rustix::fs::syncfs(&self.0).context("flushing written objects to disk")
+    }
 }
 
 fn lock_repo(repo: &Path) -> Result<File> {

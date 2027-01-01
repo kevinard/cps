@@ -26,7 +26,7 @@
 //! - Type annotations and comments are never written.
 
 use anyhow::{Result, bail, ensure};
-use kdl::{KdlDocument, KdlNode, KdlValue};
+use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
 /// Write `doc` in canonical form.
 pub(crate) fn write(doc: &KdlDocument) -> Result<String> {
@@ -83,15 +83,19 @@ fn indent(out: &mut String, depth: usize) {
     }
 }
 
-fn identifier(out: &mut String, name: &str) {
+/// Whether a node name or property key is written without quotes.
+fn bare(name: &str) -> bool {
     let mut chars = name.chars();
     // KDL 2.0 reserves these words, so they cannot be bare identifiers.
-    let bare = !matches!(name, "true" | "false" | "null" | "inf" | "nan")
+    !matches!(name, "true" | "false" | "null" | "inf" | "nan")
         && chars
             .next()
             .is_some_and(|first| first.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if bare {
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn identifier(out: &mut String, name: &str) {
+    if bare(name) {
         out.push_str(name);
     } else {
         string(out, name);
@@ -143,6 +147,182 @@ fn escaped(c: char) -> bool {
                 | '\u{2066}'..='\u{2069}'
                 | '\u{feff}'
         )
+}
+
+/// Blocks nested deeper than this are left to the `kdl` crate.
+const MAX_DEPTH: usize = 16;
+
+/// Read `text` if it is exactly what [`write`] produces, and return `None`
+/// for any other text, valid KDL or not.
+///
+/// The `kdl` crate parses about 1 MB/s, which made package manifests the
+/// largest CPU cost of most commands. CPS writes manifests in canonical form,
+/// so this reads them in one pass without backtracking.
+///
+/// The result does not keep the text's formatting. Parse a document that will
+/// be edited and written back with [`document`](super::document).
+pub(crate) fn read(text: &str) -> Option<KdlDocument> {
+    let mut reader = Reader { rest: text };
+    let doc = reader.nodes(0)?;
+    reader.rest.is_empty().then_some(doc)
+}
+
+struct Reader<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, token: &str) -> bool {
+        self.rest
+            .strip_prefix(token)
+            .map(|rest| self.rest = rest)
+            .is_some()
+    }
+
+    /// Split off the longest prefix whose bytes all satisfy `accept`, which
+    /// must hold only for ASCII.
+    fn span(&mut self, accept: impl Fn(u8) -> bool) -> &'a str {
+        let end = self
+            .rest
+            .bytes()
+            .position(|byte| !accept(byte))
+            .unwrap_or(self.rest.len());
+        let (span, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        span
+    }
+
+    fn indent(&mut self, depth: usize) -> bool {
+        (0..depth).all(|_| self.take("    "))
+    }
+
+    /// Every node up to the end of the text or of the enclosing block.
+    fn nodes(&mut self, depth: usize) -> Option<KdlDocument> {
+        let mut doc = KdlDocument::new();
+        loop {
+            let start = self.rest;
+            if start.is_empty() || !self.indent(depth) {
+                self.rest = start;
+                return Some(doc);
+            }
+            doc.nodes_mut().push(self.node(depth)?);
+        }
+    }
+
+    fn node(&mut self, depth: usize) -> Option<KdlNode> {
+        let mut node = KdlNode::new(self.identifier()?);
+        let mut properties = false;
+        loop {
+            if self.take("\n") {
+                return Some(node);
+            }
+            if self.take(" {\n") {
+                if depth == MAX_DEPTH {
+                    return None;
+                }
+                let children = self.nodes(depth + 1)?;
+                if children.nodes().is_empty() || !self.indent(depth) || !self.take("}\n") {
+                    return None;
+                }
+                node.set_children(children);
+                return Some(node);
+            }
+            if !self.take(" ") {
+                return None;
+            }
+            let entry = self.entry()?;
+            // Arguments come before properties.
+            if properties && entry.name().is_none() {
+                return None;
+            }
+            properties = entry.name().is_some();
+            node.push(entry);
+        }
+    }
+
+    fn entry(&mut self) -> Option<KdlEntry> {
+        if !self.rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let start = self.rest;
+            let value = self.value()?;
+            if !self.rest.starts_with('=') {
+                return Some(KdlEntry::new(value));
+            }
+            self.rest = start;
+        }
+        let name = self.identifier()?;
+        self.take("=").then_some(())?;
+        Some(KdlEntry::new_prop(name, self.value()?))
+    }
+
+    fn identifier(&mut self) -> Option<String> {
+        if self.rest.starts_with('"') {
+            // A name that needs no quotes is written bare.
+            return self.string().filter(|name| !bare(name));
+        }
+        let name = self.span(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+        bare(name).then(|| name.to_owned())
+    }
+
+    fn value(&mut self) -> Option<KdlValue> {
+        match self.rest.as_bytes().first()? {
+            b'"' => self.string().map(KdlValue::String),
+            b'#' => {
+                self.take("#");
+                match self.span(|byte| byte.is_ascii_alphabetic()) {
+                    "true" => Some(KdlValue::Bool(true)),
+                    "false" => Some(KdlValue::Bool(false)),
+                    "null" => Some(KdlValue::Null),
+                    _ => None,
+                }
+            }
+            _ => {
+                let digits = self.span(|byte| byte.is_ascii_digit() || byte == b'-');
+                let number = digits.parse::<i128>().ok()?;
+                // `parse` also accepts leading zeros and `-0`.
+                (number.to_string() == digits).then_some(KdlValue::Integer(number))
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.take("\"").then_some(())?;
+        let mut value = String::new();
+        loop {
+            let end = self
+                .rest
+                .find(|c: char| matches!(c, '"' | '\\') || escaped(c))?;
+            let (plain, rest) = self.rest.split_at(end);
+            value.push_str(plain);
+            self.rest = rest;
+            if self.take("\"") {
+                return Some(value);
+            }
+            // Anything but a backslash here must be written as an escape.
+            self.take("\\").then_some(())?;
+            let escape = self.rest.chars().next()?;
+            self.rest = &self.rest[escape.len_utf8()..];
+            value.push(match escape {
+                '\\' | '"' => escape,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    self.take("{").then_some(())?;
+                    let digits = self.span(|byte| byte.is_ascii_hexdigit());
+                    self.take("}").then_some(())?;
+                    let c = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+                    let short = matches!(c, '\n' | '\r' | '\t' | '\u{8}' | '\u{c}');
+                    if short || !escaped(c) || format!("{:x}", u32::from(c)) != digits {
+                        return None;
+                    }
+                    c
+                }
+                _ => return None,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,5 +382,81 @@ mod tests {
             let doc = super::super::document(text).expect(text);
             assert!(write(&doc).is_err(), "{text}");
         }
+    }
+
+    /// What the reader accepts, the `kdl` crate must read the same way.
+    fn check_reader(text: &str) -> bool {
+        let Some(doc) = read(text) else { return false };
+        assert_eq!(write(&doc).unwrap(), text);
+        let parsed = KdlDocument::parse_v2(text).expect(text);
+        assert_eq!(write(&parsed).unwrap(), text);
+        true
+    }
+
+    #[test]
+    fn the_reader_accepts_exactly_the_canonical_form() {
+        for text in [
+            "",
+            "a\n",
+            "a \"\" -1 0 #null b=#true \"c d\"=\"\\\\\\\"\\n\\u{202e}é\"\n",
+            "a {\n    b {\n        c \"x\"\n    }\n    d\n}\ne\n",
+            "\"null\" \"true\"=1\n",
+        ] {
+            assert!(check_reader(text), "{text:?}");
+        }
+        for text in [
+            "a",
+            " a\n",
+            "a \n",
+            "a  1\n",
+            "a b\n",
+            "a 01\n",
+            "a -0\n",
+            "a +1\n",
+            "a 1.5\n",
+            "a b=1 2\n",
+            "\"a\"\n",
+            "a \"b\"=1\n",
+            "a {\n}\n",
+            "a {\n  b\n}\n",
+            "a {\n    b\n",
+            "a { b; }\n",
+            "a \"\"\"\nx\n\"\"\"\n",
+            "a \"\\u{61}\" \"\\u{A0}\"\n",
+            "a \"\\u{a}\"\n",
+            "a \"\\s\"\n",
+            "a \"\t\"\n",
+            "a \"\u{feff}\"\n",
+            "a (t)1\n",
+            "a #inf\n",
+            "null\n",
+            "a // b\n",
+            "/-a\n",
+        ] {
+            assert!(read(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_reader_agrees_with_the_kdl_crate_on_mutated_text() {
+        let seed = concat!(
+            "schema-version 1 kind=\"package-manifest\"\n",
+            "package \"a/b\" publisher=\"canopa\" requires-reboot=#true {\n",
+            "    file \"usr/bin/x\" mode=\"0755\" size=-1 facet=#null\n",
+            "    trigger \"t\" {\n",
+            "        watch \"line\\nbreak\\t\\u{7f}é\"\n",
+            "    }\n",
+            "    \"odd name\" key=12\n",
+            "}\n",
+        );
+        let mut mutator = crate::test_support::Mutator::new(7);
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let bytes = mutator.mutate(seed.as_bytes());
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                accepted += usize::from(check_reader(text));
+            }
+        }
+        assert!(accepted > 100, "{accepted}");
     }
 }

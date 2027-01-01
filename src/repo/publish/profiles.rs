@@ -73,7 +73,7 @@ impl<'a> CompanionCatalogs<'a> {
                 })?;
             }
         }
-        let current = catalog_snapshot(&config.repository, catalog, companion.catalog.clone())?;
+        let current = catalog_snapshot(&config.repository, catalog, &companion.catalog)?;
         let trust = config
             .build_trust
             .as_ref()
