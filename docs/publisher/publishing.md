@@ -110,7 +110,7 @@ cps publish manifests --repo repo --proto proto --key private.der manifests/*.kd
 CPS validates every manifest, stores payloads and updated shards, and advances
 `repo/current` only if the whole batch succeeds, rejecting any action under
 `var` ([packages never ship `var`](../maintainer/manifests.md#packages-never-ship-var-declare-it-with-tmpfilesd-and-sysusersd))
-or `usr/lib/sysimage/cps`. For a protected repository, install your
+or `.cps`. For a protected repository, install your
 [publishing policy](#publishing-policy) before the first publication; to serve
 packages over HTTPS, [export and sign a mirror](mirrors.md).
 

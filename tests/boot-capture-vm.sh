@@ -370,8 +370,7 @@ if [ "$version" = "$trial_version" ] && [ -f /etc/cps-btrfs-fail-health ]; then
 fi
 cps verify --root /
 if [ -f /volume/@captures/rollback-base.sha256 ] && [ ! -f /etc/cps-btrfs-destroy ]; then
-    state_dir=usr/lib/sysimage/cps
-    if [ -d /.cps ]; then state_dir=.cps; fi
+    state_dir=.cps
     phase=base
     if [ "$version" = "$trial_version" ]; then phase=trial; fi
     database=$(sha256sum "/$state_dir/state.sqlite")
@@ -506,7 +505,7 @@ if cps verify --root / > /tmp/unadopted 2>&1; then
 fi
 $bb grep -F 'cps image adopt' /tmp/unadopted
 cps image adopt --root /
-test "$($bb stat -c %u:%g /usr/lib/sysimage/cps /usr/bin/cps | $bb sort -u)" = 0:0
+test "$($bb stat -c %u:%g /.cps /usr/bin/cps | $bb sort -u)" = 0:0
 cps verify --root /
 if [ -f /etc/cps-btrfs-trial-kernel ]; then
     cps publisher set-repository --root / --repo test=/repository --repo canopa-kernel=/kernel-repository
@@ -515,8 +514,7 @@ else
 fi
 cps upgrade --root / -n --save-plan /captures/upgrade.json
 printf 'captured local state\n' > /etc/cps-capture-local
-state_dir=usr/lib/sysimage/cps
-if [ -d /.cps ]; then state_dir=.cps; fi
+state_dir=.cps
 before=$(sha256sum "/$state_dir/state.sqlite")
 reject() {
     expected=$1
@@ -529,12 +527,10 @@ reject() {
 }
 reject 'requires the root of a Btrfs subvolume' --source /etc --output /captures/wrong-source
 reject 'separate Btrfs subvolume' --source / --output /bad-capture
-if [ "$state_dir" = usr/lib/sysimage/cps ]; then
-    mount --bind /tmp "/$state_dir"
-    reject 'opening image state under /usr/lib/sysimage/cps on the image filesystem' \
-        --source / --output /captures/shared-state
-    umount "/$state_dir"
-fi
+mount --bind /tmp "/$state_dir"
+reject 'opening image state under /.cps on the image filesystem' \
+    --source / --output /captures/shared-state
+umount "/$state_dir"
 btrfs subvolume create /nested
 reject 'capture omits nested Btrfs subvolume' --source / --output /captures/incomplete
 test ! -e /captures/incomplete

@@ -48,9 +48,7 @@ fn is_symlink(path: &Path) -> bool {
 }
 
 fn staging_is_empty(root: &Path) -> Result<bool> {
-    Ok(fs::read_dir(root.join("usr/lib/sysimage/cps/stage"))?
-        .next()
-        .is_none())
+    Ok(fs::read_dir(root.join(".cps/stage"))?.next().is_none())
 }
 
 /// A `bin` directory that a release replaces with `bin -> usr/bin`.
@@ -531,10 +529,7 @@ fn abort_restores_local_edits_that_an_interrupted_transition_displaced() -> Resu
     let update = plan(&f.root, Request::Update)?;
     interrupt_step(&f, &update, "exchanged", false, false)?;
     let hash = crate::model::digest(b"local file edit");
-    fs::write(
-        f.root.join("usr/lib/sysimage/cps/stage").join(&hash),
-        "mutated while open",
-    )?;
+    fs::write(f.root.join(".cps/stage").join(&hash), "mutated while open")?;
     assert_eq!(abort_transaction(&f.root, false)?, Some(1));
     assert_eq!(
         fs::read_to_string(f.root.join("etc/keep"))?,
@@ -635,7 +630,7 @@ fn assert_committed_release(f: &Fixture) -> Result<()> {
         0o755
     );
     assert!(!root.join("usr/share/canopa/new").exists());
-    assert!(!root.join("usr/lib/sysimage/cps/config-updates/2").exists());
+    assert!(!root.join(".cps/config-updates/2").exists());
     let status = crate::transaction_status(root)?;
     assert_eq!(status.revision, 1);
     assert!(status.pending.is_none());
@@ -699,7 +694,7 @@ fn abort_restores_the_committed_revision_from_any_interruption() -> Result<()> {
 /// Drop the copies of replaced contents that a transaction keeps in its
 /// staging directory, as if it had been interrupted before keeping them.
 fn drop_retained(f: &Fixture, contents: &[&[u8]]) -> Result<()> {
-    let stage = f.root.join("usr/lib/sysimage/cps/stage");
+    let stage = f.root.join(".cps/stage");
     for content in contents {
         match fs::remove_file(stage.join(digest(content))) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
@@ -735,7 +730,7 @@ fn abort_restores_replaced_contents_without_the_repository() -> Result<()> {
     );
     // So does one that the interruption left under a staging name, before
     // the transaction kept it under its digest.
-    let stage = f.root.join("usr/lib/sysimage/cps/stage");
+    let stage = f.root.join(".cps/stage");
     for name in [crate::image::root::WRITING, crate::image::root::RETIRED] {
         interrupt_apply_at(&f.root, &saved, &revert, CONFIG)?;
         fs::rename(stage.join(digest(b"administrator edit")), stage.join(name))?;

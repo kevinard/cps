@@ -184,8 +184,8 @@ fn collect_rule(node: &KdlNode) -> Result<CollectRule> {
     let pattern = fields.string_arg(0)?;
     pattern::validate(&pattern)?;
     ensure!(
-        pattern.split('/').next() != Some(".cps"),
-        "reserved image path {pattern}"
+        pattern.split('/').next() != Some(crate::image::STATE_DIRECTORY),
+        "reserved image state path {pattern}"
     );
     ensure!(
         !crate::model::under_var(&pattern),

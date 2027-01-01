@@ -1673,7 +1673,7 @@ publisher "seed" {{ repository {:?}; trust-root {:?}; }}
     let repeated_plan = plan(&repeated_root, request.clone())?;
     assert_eq!(repeated_plan.id()?, saved_lock_plan.id()?);
     apply(&repeated_root, &repeated_plan)?;
-    let database = "usr/lib/sysimage/cps/state.sqlite";
+    let database = ".cps/state.sqlite";
     assert!(
         fs::read(locked_root.join(database))? == fs::read(repeated_root.join(database))?,
         "two composes of one lock recorded different state"

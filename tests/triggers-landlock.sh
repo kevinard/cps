@@ -69,7 +69,7 @@ write() { echo x > "$1"; }
 denied write /usr/bin/escape
 denied write /escape
 denied write /etc/mode
-denied write /usr/lib/sysimage/cps/escape
+denied write /.cps/escape
 denied ln /usr/libexec/test-index linked
 denied chroot / /usr/bin/bash -c :
 # The supervisor and CPS.
@@ -159,7 +159,7 @@ if pgrep -x sleep; then
     echo 'a process outlived its handler' >&2
     exit 1
 fi
-test ! -e image/usr/lib/sysimage/cps/stage/triggers
+test ! -e image/.cps/stage/triggers
 "$cps" verify --root image --pristine
 inode=$(stat -c %i $items)
 

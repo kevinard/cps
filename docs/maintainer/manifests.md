@@ -187,11 +187,11 @@ All manifest paths are relative to the image root with no leading `/`. Every act
 | `symlink PATH` | `target`, written as the link's contents. |
 | `hardlink PATH` | `target`, an image-relative path to an immutable `file` in the same package (which must always be selected whenever the link is). |
 
-Keep three runtime behaviors in mind: `preserve=#true` keeps local edits across upgrades and ownership transfers while staging updated vendor defaults under `/usr/lib/sysimage/cps/config-updates/<revision>/`; multiple packages may declare the same directory if metadata matches identically (undeclared parents are created and pruned automatically); and live upgrades write dependencies before dependents and shared libraries before executables so programs started mid-upgrade find their libraries.
+Keep three runtime behaviors in mind: `preserve=#true` keeps local edits across upgrades and ownership transfers while staging updated vendor defaults under `/.cps/config-updates/<revision>/`; multiple packages may declare the same directory if metadata matches identically (undeclared parents are created and pruned automatically); and live upgrades write dependencies before dependents and shared libraries before executables so programs started mid-upgrade find their libraries.
 
 ### Packages never ship /var; declare it with tmpfiles.d and sysusers.d
 
-> **Warning:** No action may name `var`, `.cps`, or `usr/lib/sysimage/cps` (or anything under them). CPS rejects those paths everywhere: at parse time, in `manifest generate`, when a build installs into `$DESTDIR/var`, in trigger `watch`/`output` patterns, and at publication.
+> **Warning:** No action may name `var` or `.cps` (or anything under them). CPS rejects those paths everywhere: at parse time, in `manifest generate`, when a build installs into `$DESTDIR/var`, in trigger `watch`/`output` patterns, and at publication.
 
 `/var` holds persistent runtime data shared across [boot environments](../setups/btrfs.md#share-var-between-boot-environments), so every image starts with `var` as an empty mount point. Ship declarative systemd files under `/usr` instead to create accounts and `/var` paths:
 

@@ -1577,7 +1577,7 @@ mod tests {
             format!("{node} auto-prune=1"),
             format!(
                 "{node} {{
-    exclude-subvolume \"usr/lib/sysimage\"
+    exclude-subvolume \".cps\"
 }}"
             ),
             format!(
@@ -1693,8 +1693,7 @@ mod tests {
             )
         };
         parse_manifest(&package(
-            r#"dir "usr/lib/sysimage" mode="0755"
-               dir "srv/var" mode="0755"
+            r#"dir "srv/var" mode="0755"
                symlink "usr/lib/example" target="/var/lib/example"
                file "usr/lib/tmpfiles.d/example.conf" mode="0644""#,
         ))?
@@ -1719,12 +1718,9 @@ mod tests {
                 r#"file "etc/example.conf" mode="0644" preserve=#true original-name="test/old:var/lib/example.conf""#,
                 "is under /var",
             ),
+            (r#"dir ".cps" mode="0755""#, "reserved image state path"),
             (
-                r#"dir "usr/lib/sysimage/cps" mode="0755""#,
-                "reserved image state path",
-            ),
-            (
-                r#"file "usr/lib/sysimage/cps/state.sqlite" mode="0644""#,
+                r#"file ".cps/state.sqlite" mode="0644""#,
                 "reserved image state path",
             ),
         ] {

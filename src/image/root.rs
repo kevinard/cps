@@ -24,7 +24,7 @@ use rustix::{
     process::{Gid, Uid, geteuid},
 };
 
-use super::{Managed, STATE_ANCESTORS, STATE_DIRECTORY, accounts::Accounts};
+use super::{Managed, STATE_DIRECTORY, accounts::Accounts};
 use crate::{
     file_caps::{ATTRIBUTE, FileCapabilities},
     model::{Node, copy_payload, digest_reader, validate_path},
@@ -503,10 +503,17 @@ impl Root {
             metadata.dev() == image.dev() && stage.dev() == image.dev(),
             "image state and staging must be on the image's own filesystem and subvolume"
         );
-        let mut control = vec![("the image root".to_owned(), image)];
-        for &ancestor in STATE_ANCESTORS {
-            control.push((format!("/{ancestor}"), self.dir(ancestor)?.metadata()?));
+        // Files move from staging into `/usr` with a rename. Refuse a `/usr`
+        // that a transaction would fail to reach halfway through.
+        match statat(&self.file, "usr", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(usr) => ensure!(
+                usr.st_dev == image.dev(),
+                "/usr must be on the image's own filesystem and subvolume"
+            ),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error).context("inspecting /usr"),
         }
+        let mut control = vec![("the image root".to_owned(), image)];
         control.push((format!("/{STATE_DIRECTORY}"), metadata));
         control.push((format!("/{STATE_DIRECTORY}/stage"), stage));
         let mut checker = owner.checker();

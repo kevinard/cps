@@ -318,9 +318,10 @@ scripts. `verify` refuses to run while a transaction is pending, and both
 found (see [exit statuses](../reference/exit-status.md)).
 
 Every image stores its SQLite database (`state.sqlite`), staging directory,
-prepared kernels, and pending vendor config proposals under
-`/usr/lib/sysimage/cps/` on the image root's own filesystem so each snapshot
-carries the exact state matching its files.
+prepared kernels, and pending vendor config proposals under `/.cps/`. It is on
+the image root's own filesystem, so each snapshot carries the exact state
+matching its files. `/usr` must be on that filesystem too: CPS refuses a root
+whose `/usr` is a separate mount or a nested Btrfs subvolume.
 
 ## Export an SBOM
 
