@@ -27,7 +27,7 @@ use crate::{
         TrialPolicy, backup_directory, backup_running_btrfs, cancel_prepared_trial,
         discard_auto_staged_btrfs_trial, discard_btrfs_trial, entry_id, etc_merge, is_read_only,
         is_registered_btrfs, make_writable, pending_trial, prune_btrfs_boot_environments,
-        rollback_btrfs_boot_environment, stage_running_btrfs, validate_environment_name,
+        rollback_btrfs_boot_environment, stage_running_btrfs, usr_index, validate_environment_name,
         with_running_environment,
     },
     fetch_plan,
@@ -706,6 +706,7 @@ impl System {
                     deferred_publishers: Some(&deferred),
                     live_only,
                     stage_packages: live_only.then_some(&system.definition.stage_packages),
+                    verified_usr: running_usr_is_verified()?,
                     exclude_packages: None,
                 },
             )?;
@@ -810,6 +811,7 @@ impl System {
                 deferred_publishers: Some(&deferred),
                 live_only: self.live_only,
                 stage_packages: self.live_only.then_some(&self.definition.stage_packages),
+                verified_usr: running_usr_is_verified()?,
                 exclude_packages: apply_exclusions.then_some(&self.excluded_packages),
             },
         )?;
@@ -1916,6 +1918,11 @@ impl Default for ApplyOptions {
             restage_on_discard: true,
         }
     }
+}
+
+/// Whether the running system can change its `/usr` only by staging.
+fn running_usr_is_verified() -> Result<bool> {
+    usr_index::is_running(&Root::open(Path::new(ROOT))?)
 }
 
 /// Check that the staged root at `root` holds plan `plan_id` applied to

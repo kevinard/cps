@@ -23,6 +23,7 @@ root.
 - [Staged kernel handover](#staged-kernel-handover)
 - [Btrfs snapshot and boot tests](#btrfs-snapshot-and-boot-tests)
 - [Measured boot and TPM-bound unlock](#measured-boot-and-tpm-bound-unlock)
+- [Verified /usr](#verified-usr)
 - [File modes and boot unit tests](#file-modes-and-boot-unit-tests)
 - [Rebuild the VM fixtures after packaging changes](#rebuild-the-vm-fixtures-after-packaging-changes)
 
@@ -220,6 +221,28 @@ TIS, Btrfs, and virtio block drivers and `dm_crypt` modules
 | `CPS_VM_OVMF_SECBOOT_CODE` | `/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd` (needs SMM) |
 | `CPS_VM_OVMF_VARS` | `/usr/share/edk2/x64/OVMF_VARS.4m.fd`, an empty store in setup mode |
 | `CPS_VM_QEMU_ACCEL` | `tcg`; `kvm` is much faster |
+
+## Verified /usr
+
+[`tests/verified-usr-vm.sh`](../../tests/verified-usr-vm.sh) runs CPS on a
+[verified `/usr`](verified-usr.md) under OVMF Secure Boot, without root on the
+host. The guest:
+
+1. Enrolls its own keys, stages a first verified trial, and blesses it.
+2. Applies a change to `/etc` live, and checks that it survives a reboot.
+3. Checks that CPS stages a change to `/usr`, and that `--live-only` holds it
+   back.
+4. Replaces and deletes files beneath the mount, which then fail to open.
+5. Stages a trial and replaces its index with a sealed forgery. The initramfs
+   refuses it, and the system falls back.
+6. Stages that change again and boots it.
+
+The initramfs is systemd's with `mount.composefs`, built by `mkinitcpio`. An
+emergency there reboots, which stands in for the user's reset. The guest's
+`/usr` is a CPS package with host tools. Besides the common settings and the
+OVMF variables above, it needs `ukify`, `sbctl`, `mkfs.erofs`, `mkinitcpio`, a
+kernel with fs-verity, and `mount.composefs` (`CPS_VM_MOUNT_COMPOSEFS`). With
+KVM it takes about 80 seconds.
 
 ## File modes and boot unit tests
 

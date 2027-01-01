@@ -790,3 +790,68 @@ publisher "canopa" {{ repository {:?}; trust-root {:?}; }}
     );
     Ok(())
 }
+
+#[test]
+fn a_verified_usr_stages_every_change_to_it() -> Result<()> {
+    let f = Fixture::new()?;
+    let publish = |version: &str| -> Result<()> {
+        for (name, path) in [
+            ("apps/tool", "usr/bin/tool"),
+            ("apps/config", "etc/config"),
+            // A path that only starts like /usr.
+            ("apps/other", "usrlocal/other"),
+        ] {
+            f.package(name, version, f.file(path, version, "0644", "")?)?;
+        }
+        Ok(())
+    };
+    publish("1.0.0-0")?;
+    f.create()?;
+    let none = BTreeSet::new();
+    let select = |live_only| UpdateSelection {
+        live_only,
+        verified_usr: true,
+        ..UpdateSelection::default()
+    };
+    let install = |names: &[&str]| -> Result<Plan> {
+        let request = Request::Install {
+            packages: names.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        let (plan, _) =
+            crate::plan::plan_system(&f.root, request, PlanOptions::default(), select(false))?;
+        Ok(plan)
+    };
+    assert_eq!(
+        install(&["apps/config", "apps/other"])?.boot_reason(&none),
+        None
+    );
+    let all = install(&["apps/tool", "apps/config", "apps/other"])?;
+    let reason = all
+        .boot_reason(&none)
+        .context("the change was not staged")?;
+    assert!(reason.contains("/usr is verified"), "{reason}");
+    // The staged root is not running, and applies the plan as it was made.
+    let staged = f.root.with_extension("staged");
+    crate::boot::stage_directory_copy(&f.root, &staged, &all)?;
+    apply(&f.root, &all)?;
+
+    publish("2.0.0-0")?;
+    let mut held_back = Vec::new();
+    let diagnostics = UpdateDiagnostics {
+        held_back: &mut held_back,
+        explain: None,
+        advisories: None,
+    };
+    let live = inspect_update(&f.root, diagnostics, select(true))?;
+    assert_eq!(live.boot_reason(&none), None);
+    let changed: Vec<_> = live
+        .package_changes()
+        .iter()
+        .map(|change| change.name.as_str())
+        .collect();
+    assert_eq!(changed, ["apps/config", "apps/other"]);
+    assert_eq!(held_back.len(), 1);
+    assert_eq!(held_back[0].name, "apps/tool");
+    apply(&f.root, &live)?;
+    Ok(())
+}

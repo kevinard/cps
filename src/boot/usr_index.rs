@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{BufWriter, Seek, Write},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::Path,
     process::Stdio,
 };
@@ -98,6 +98,25 @@ pub(super) fn digest(root: &Root) -> Result<Option<Digest>> {
     verity::measure(&file)?
         .context("the /usr index is not sealed; stage the change again")
         .map(Some)
+}
+
+/// Whether `root` is the running system and booted with its `/usr` verified.
+///
+/// The kernel command line names the digest of the index that the initramfs
+/// mounted, so this stays true if something later unmounts it.
+pub(crate) fn is_running(root: &Root) -> Result<bool> {
+    let (image, running) = (root.as_file().metadata()?, fs::metadata("/")?);
+    if (image.dev(), image.ino()) != (running.dev(), running.ino()) {
+        return Ok(false);
+    }
+    let Some(digest) = digest(root)? else {
+        return Ok(false);
+    };
+    let argument = mount_argument(&digest);
+    Ok(fs::read_to_string("/proc/cmdline")
+        .context("reading the kernel command line")?
+        .split_ascii_whitespace()
+        .any(|used| used == argument))
 }
 
 /// Remove the index before a transaction makes it stale.

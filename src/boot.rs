@@ -167,6 +167,8 @@ fn artifact_helper(program: impl AsRef<OsStr>, directory: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
+        // ukify is Python, which would cache bytecode in /usr when run as root.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("LC_ALL", "C")
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .current_dir(directory);
