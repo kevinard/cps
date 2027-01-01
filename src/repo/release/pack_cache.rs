@@ -158,13 +158,21 @@ impl PackCacheIndex {
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        let est = 12
-            + self
-                .packs
-                .values()
-                .map(|p| 52 + p.entries.len() * 40)
-                .sum::<usize>();
-        let mut buf = Vec::with_capacity(est);
+        let mut raw_len: u64 = 12;
+        for pack in self.packs.values() {
+            let entry_bytes = (pack.entries.len() as u64)
+                .checked_mul(40)
+                .and_then(|n| n.checked_add(52))
+                .context("local pack cache index size overflow")?;
+            raw_len = raw_len
+                .checked_add(entry_bytes)
+                .context("local pack cache index size overflow")?;
+        }
+        ensure!(
+            raw_len <= PACK_CACHE_DECOMPRESSED_LIMIT,
+            "local pack cache index uncompressed size exceeds {PACK_CACHE_DECOMPRESSED_LIMIT} bytes"
+        );
+        let mut buf = Vec::with_capacity(usize::try_from(raw_len)?);
         buf.extend_from_slice(PACK_CACHE_MAGIC);
         buf.extend_from_slice(&u32::try_from(self.packs.len())?.to_le_bytes());
         for pack in self.packs.values() {
@@ -397,15 +405,35 @@ fn reconcile_packs_on_disk(
 
     let mut disk_packs: Vec<([u8; 32], String, u64)> = Vec::new();
     let mut temp_orphans: Vec<(String, u64)> = Vec::new();
-    for entry in fs::read_dir(Root::fd_path(packs_root.as_file()))? {
-        let entry = entry?;
+    let entries = match fs::read_dir(Root::fd_path(packs_root.as_file())) {
+        Ok(entries) => entries,
+        Err(_) if !abort_on_local_io => {
+            return Ok(ReconciledPacks {
+                index: PackCacheIndex::default(),
+                indexed_on_disk: HashSet::new(),
+                orphans: Vec::new(),
+                stale_pack_shas: HashSet::new(),
+                recovered_any: false,
+                verified_shas: HashSet::new(),
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if !abort_on_local_io => continue,
+            Err(err) => return Err(err.into()),
+        };
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         // Unlocked readers can race a concurrent fetch renaming `.tmp*` files.
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound || !abort_on_local_io => {
+                continue;
+            }
             Err(err) => return Err(err.into()),
         };
         if !file_type.is_file() {
@@ -413,7 +441,9 @@ fn reconcile_packs_on_disk(
         }
         let disk_len = match entry.metadata() {
             Ok(meta) => meta.len(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound || !abort_on_local_io => {
+                continue;
+            }
             Err(err) => return Err(err.into()),
         };
         if let Some(hex_sha) = name.strip_suffix(".cpsp")
@@ -585,7 +615,11 @@ pub(crate) fn record_packs(repo: &Path, new_packs: &[PackRecord]) -> Result<()> 
         return Ok(());
     }
     let repo_dir = RepoDir::open(repo)?;
-    let loaded = PackCacheIndex::load_from_checked(&repo_dir)?;
+    let loaded = PackCacheIndex::load_from_checked(&repo_dir).unwrap_or_else(|_| LoadedIndex {
+        index: PackCacheIndex::default(),
+        missing: false,
+        damaged: true,
+    });
     let existing = (!loaded.damaged && !loaded.missing).then_some(&loaded.index);
     let new_shas: HashSet<[u8; 32]> = new_packs.iter().map(|p| p.sha256).collect();
     let mut index = reconcile_packs_on_disk(repo, existing, false, &new_shas, false)?.index;
@@ -616,7 +650,14 @@ pub(crate) struct PayloadStore {
 impl PayloadStore {
     pub(crate) fn open(repo: &Path) -> Result<Self> {
         let repo_dir = RepoDir::open(repo)?;
-        let loaded = PackCacheIndex::load_from_checked(&repo_dir)?;
+        // Best-effort index loading for read-only consumers: an unreadable or
+        // damaged `packs/index` falls back to reconciling intact `.cpsp` files
+        // and serving loose `blobs/` rather than blocking all reads.
+        let loaded = PackCacheIndex::load_from_checked(&repo_dir).unwrap_or_else(|_| LoadedIndex {
+            index: PackCacheIndex::default(),
+            missing: false,
+            damaged: true,
+        });
         let existing = (!loaded.damaged && !loaded.missing).then_some(&loaded.index);
         let empty = HashSet::new();
         let reconciled = reconcile_packs_on_disk(repo, existing, false, &empty, false)?;
@@ -748,8 +789,13 @@ impl PayloadStore {
 
             for (hash_bytes, hash, node, size) in std::mem::take(&mut pending) {
                 if !self.index.by_blob.is_empty()
-                    && let Some(pack_sha) =
-                        self.find_present_pack(&hash_bytes, size, &bad_packs, &mut present_cache)?
+                    && let Some(pack_sha) = self.find_present_pack(
+                        &hash_bytes,
+                        size,
+                        &bad_packs,
+                        &mut present_cache,
+                        &mut last_pack_err,
+                    )
                 {
                     by_pack
                         .entry(pack_sha)
@@ -901,8 +947,13 @@ impl PayloadStore {
 
             for (hash_bytes, hash, size) in std::mem::take(&mut pending) {
                 if !self.index.by_blob.is_empty()
-                    && let Some(pack_sha) =
-                        self.find_present_pack(&hash_bytes, size, &bad_packs, &mut present_cache)?
+                    && let Some(pack_sha) = self.find_present_pack(
+                        &hash_bytes,
+                        size,
+                        &bad_packs,
+                        &mut present_cache,
+                        &mut last_pack_err,
+                    )
                 {
                     by_pack
                         .entry(pack_sha)
@@ -1181,10 +1232,9 @@ impl PayloadStore {
         length: u64,
         bad_packs: &HashSet<[u8; 32]>,
         present_cache: &mut HashMap<[u8; 32], bool>,
-    ) -> Result<Option<[u8; 32]>> {
-        let Some(candidates) = self.index.by_blob.get(blob_sha) else {
-            return Ok(None);
-        };
+        last_pack_err: &mut Option<anyhow::Error>,
+    ) -> Option<[u8; 32]> {
+        let candidates = self.index.by_blob.get(blob_sha)?;
         for &(pack_sha, entry_len) in candidates {
             if entry_len != length || bad_packs.contains(&pack_sha) {
                 continue;
@@ -1197,20 +1247,25 @@ impl PayloadStore {
             let present = match present_cache.get(&pack_sha) {
                 Some(&ok) => ok,
                 None => {
-                    let ok = self
-                        .index
-                        .packs
-                        .get(&pack_sha)
-                        .is_some_and(|pack| self.open_pack_file(pack).is_ok());
+                    let ok = match self.index.packs.get(&pack_sha) {
+                        Some(pack) => match self.open_pack_file(pack) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                *last_pack_err = Some(err);
+                                false
+                            }
+                        },
+                        None => false,
+                    };
                     present_cache.insert(pack_sha, ok);
                     ok
                 }
             };
             if present {
-                return Ok(Some(pack_sha));
+                return Some(pack_sha);
             }
         }
-        Ok(None)
+        None
     }
 
     fn verify_pack(&self, pack_sha: &[u8; 32]) -> Result<bool> {
@@ -1648,6 +1703,20 @@ mod tests {
             assert_eq!(check_ok?, vec![true]);
             assert_eq!(stage_ok?.len(), 1);
             assert_eq!(fs::read(stage_dir.join(&hash_a))?, data_a);
+
+            // An unreadable packs/index (EACCES) also aborts prune while read-only
+            // PayloadStore::open falls back to reconciling intact packs on disk.
+            let index_path = cache.join("packs/index");
+            fs::set_permissions(&index_path, fs::Permissions::from_mode(0o000))?;
+            let index_prune_res = scan_cached_packs(&cache);
+            let index_store_res = PayloadStore::open(&cache)
+                .and_then(|s| s.contains_blob(&hash_c, data_c.len() as u64));
+            fs::set_permissions(&index_path, fs::Permissions::from_mode(0o600))?;
+            assert!(
+                index_prune_res.is_err(),
+                "prune scan must abort on unreadable packs/index"
+            );
+            assert!(index_store_res?);
         }
         Ok(())
     }
