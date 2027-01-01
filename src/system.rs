@@ -1518,7 +1518,12 @@ impl System {
                     format!("removing the empty staging directory {}", output.display())
                 })?;
             }
-            stage_running_btrfs(&output, &change.plan, &boot.exclude_subvolumes)?;
+            stage_running_btrfs(
+                &output,
+                &change.plan,
+                &boot.exclude_subvolumes,
+                boot.verified_usr,
+            )?;
         }
         Ok(root)
     }

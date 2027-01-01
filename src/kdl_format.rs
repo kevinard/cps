@@ -1094,6 +1094,8 @@ pub(crate) struct BtrfsConfig {
     pub auto_prune: bool,
     /// Snapshot the running root as a known-good environment before each live change.
     pub live_backup: bool,
+    /// Seal and index the `/usr` of staged roots for a verified mount.
+    pub verified_usr: bool,
     /// Nested subvolumes that staged roots replace with empty directories.
     pub exclude_subvolumes: Vec<String>,
 }
@@ -1222,6 +1224,7 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                         "live-backup",
                         "pcr-private-key",
                         "pcr-public-key",
+                        "verified-usr",
                     ],
                     true,
                 )?;
@@ -1283,6 +1286,20 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                     }
                     _ => bail!("set pcr-private-key and pcr-public-key together"),
                 };
+                let verified_usr = fields
+                    .properties
+                    .get("verified-usr")
+                    .map(|value| {
+                        value
+                            .as_bool()
+                            .context("verified-usr must be #true or #false")
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                ensure!(
+                    !verified_usr || uki || uefi,
+                    "verified-usr needs signed UKIs: set uki=#true or uefi=#true"
+                );
                 config.boot_btrfs = Some(BtrfsConfig {
                     volume: parent.join(fields.required_string("volume")?),
                     environments: parent.join(fields.required_string("environments")?),
@@ -1310,6 +1327,7 @@ fn parse_image_config(text: &str, parent: &Path) -> Result<ImageDefinition> {
                         })
                         .transpose()?
                         .unwrap_or(true),
+                    verified_usr,
                     exclude_subvolumes,
                     activation: crate::boot::Activation {
                         root_partuuid: fields.string("root-partuuid")?,
@@ -1598,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_btrfs_pcr_keys_sign_ukis_and_rule_out_handover() -> Result<()> {
+    fn boot_btrfs_settings_that_need_signed_ukis() -> Result<()> {
         let base = r#"
             schema-version 1 kind="image-config"
             publisher "canopa" {
@@ -1620,6 +1638,14 @@ mod tests {
         );
         assert_eq!(key.public, Path::new("/var/lib/sbctl/keys/pcr/public.pem"));
         assert!(parse(format!("{node} uefi=#true {keys}")).is_ok());
+        let verified = |text: &str| -> Result<bool> {
+            let boot = parse(format!("{node} {text}"))?.boot_btrfs;
+            Ok(boot.context("missing boot-btrfs")?.verified_usr)
+        };
+        assert!(!verified("uki=#true")?);
+        assert!(verified("uki=#true verified-usr=#true")?);
+        // Nothing authenticates the digest in an unsigned boot entry.
+        assert!(verified("verified-usr=#true").is_err());
         let handover = "\nunattended-upgrade {\n    mode \"stage\"\n    reboot \"handover\"\n}";
         for invalid in [
             format!("{node} {keys}"),

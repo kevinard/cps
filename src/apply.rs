@@ -1491,6 +1491,7 @@ fn finish(
     mut after_write: impl FnMut(&Write),
 ) -> Result<u64> {
     let Transaction { base, next, staged } = transaction;
+    crate::boot::usr_index::invalidate(&image.root)?;
     // ExecStop can need the very files that this transaction will remove.
     if let AfterFiles::Live(jobs) = &mut after
         && jobs.stop_removed_units()?

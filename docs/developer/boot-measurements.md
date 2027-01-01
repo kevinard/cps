@@ -34,8 +34,9 @@ the host ([`src/boot/uki.rs`](../../src/boot/uki.rs)). `ukify` combines:
 - a command line from `command_line` in
   [`src/boot/systemd_boot.rs`](../../src/boot/systemd_boot.rs):
   `root=UUID=…` or `root=PARTUUID=…`, `rootflags=subvolid=N` for the
-  environment's Btrfs subvolume, the `options` from `boot-btrfs`, and
-  `lockdown=integrity`.
+  environment's Btrfs subvolume, the `options` from `boot-btrfs`,
+  `lockdown=integrity`, and the digest of `/usr` if it is
+  [verified](verified-usr.md).
 
 `sbctl` signs the UKI with the host's own `db` key. The ESP entry records the
 UKI digest and command line (`# cps-uki-sha256`, `# cps-uki-cmdline`), and

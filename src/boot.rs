@@ -12,6 +12,7 @@ mod scratch;
 mod systemd_boot;
 mod tree;
 mod uki;
+pub(crate) mod usr_index;
 
 use std::{
     env::{self, VarError},
@@ -29,6 +30,7 @@ use crate::{
     image::{BootParent, Image, root::Root},
     model::is_uuid,
     plan::{Plan, Request},
+    triggers,
     verify::verify_image,
 };
 
@@ -71,13 +73,27 @@ fn check_staging_plan(base: &Image, plan: &Plan) -> Result<()> {
     plan.check_publisher_generation(&settings)
 }
 
-fn finish_staged_root(staged: &Path, previous: BootParent, plan: &Plan) -> Result<String> {
+/// Apply `plan` to a staged root and give it its own identity. With
+/// `verified_usr`, its `/usr` is sealed and indexed for a verified mount.
+fn finish_staged_root(
+    staged: &Path,
+    previous: BootParent,
+    plan: &Plan,
+    verified_usr: bool,
+) -> Result<String> {
     // The new root's /etc before the plan is the base of the merge at shutdown.
     etc_merge::record_base(&Root::open(staged)?)?;
     apply(staged, plan).context("applying the plan in the staged root")?;
     let image = Image::open(staged, true)?;
-    check_image_integrity(&image)?;
     let state = image.state()?;
+    if verified_usr {
+        let outputs = triggers::active_outputs(&state.installed, &state.paths);
+        usr_index::write(staged, &image.root, |path| {
+            state.paths.contains_key(path) || triggers::generated(&outputs, path)
+        })?;
+    }
+    // Sealed files cannot change after this check.
+    check_image_integrity(&image)?;
     if let Some(kernel) = kernel::selected(&state.installed, &state.paths)? {
         kernel.open_prepared(&image.state_dir)?;
     }
@@ -190,5 +206,5 @@ pub(crate) fn stage_directory_copy(
         "copying the base image failed with {status}"
     );
     drop(base);
-    finish_staged_root(destination, previous, plan)
+    finish_staged_root(destination, previous, plan, false)
 }
