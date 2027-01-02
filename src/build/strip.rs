@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Permissions,
     io::Read,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -41,6 +41,8 @@ pub(crate) struct Split {
     /// Preserve code, relocations and linker symbols in the ordinary file.
     pub linkable: bool,
     pub size: u64,
+    /// The device and inode, which hard links share.
+    pub inode: (u64, u64),
 }
 
 #[derive(Debug, PartialEq)]
@@ -219,14 +221,17 @@ pub(crate) fn plan(
             None
         };
         Ok(match symbols {
-            Some(symbols) => Some((symbols, file.metadata()?.len())),
+            Some(symbols) => {
+                let metadata = file.metadata()?;
+                Some((symbols, metadata.len(), (metadata.dev(), metadata.ino())))
+            }
             None => None,
         })
     })?;
     for ((index, path, file_owner, file_group, architecture), symbols) in
         files.into_iter().zip(inspected)
     {
-        let Some((symbols, size)) = symbols else {
+        let Some((symbols, size, inode)) = symbols else {
             continue;
         };
         let manifest = &outputs[index];
@@ -273,6 +278,7 @@ pub(crate) fn plan(
             debug,
             linkable,
             size,
+            inode,
         });
     }
     Ok((splits, debug_actions))
@@ -285,16 +291,19 @@ fn quote(value: &str) -> String {
 /// The sandbox script that splits and strips each planned object under `/out`,
 /// in up to `jobs` background shells. The toolchain has to provide only a shell
 /// and objcopy, so the objects are divided here: the largest first, each to the
-/// shell with the least to do.
+/// shell with the least to do. objcopy rewrites hard links in place, so one
+/// shell handles all the paths of an inode, in their original order.
 pub(crate) fn script(splits: &[Split], jobs: u32) -> String {
     let mut shells = vec![(0, String::new()); splits.len().min(jobs.max(1) as usize)];
     let mut ordered: Vec<_> = splits.iter().collect();
-    ordered.sort_by_key(|split| Reverse(split.size));
-    for split in ordered {
+    ordered.sort_by_key(|split| (Reverse(split.size), split.inode));
+    for links in ordered.chunk_by(|a, b| a.inode == b.inode) {
         if let Some((load, commands)) = shells.iter_mut().min_by_key(|(load, _)| *load) {
-            // Starting objcopy costs about as much as a small object.
-            *load += split.size + 64 * 1024;
-            write_commands(commands, split);
+            for split in links {
+                // Starting objcopy costs about as much as a small object.
+                *load += split.size + 64 * 1024;
+                write_commands(commands, split);
+            }
         }
     }
     let mut script = String::from(
@@ -379,12 +388,14 @@ mod tests {
                 debug: Some(debug_path(&[0x12, 0x34])),
                 linkable: false,
                 size: 1,
+                inode: (0, 1),
             },
             Split {
                 path: "usr/bin/copy".into(),
                 debug: None,
                 linkable: false,
                 size: 2,
+                inode: (0, 2),
             },
         ];
         let script = script(&splits, 8);
@@ -396,6 +407,28 @@ mod tests {
         ));
         assert!(script.contains("objcopy --strip-unneeded '/out/usr/bin/copy'\n"));
         assert_eq!(script.matches("--only-keep-debug").count(), 1);
+    }
+
+    #[test]
+    fn one_shell_strips_all_links_to_an_object() {
+        let split = |path: &str, debug: Option<&str>, inode| Split {
+            path: path.into(),
+            debug: debug.map(Into::into),
+            linkable: false,
+            size: 1,
+            inode: (0, inode),
+        };
+        let script = script(
+            &[
+                split("usr/bin/a", Some("a.debug"), 7),
+                split("usr/bin/other", Some("other.debug"), 3),
+                split("usr/bin/link", None, 7),
+            ],
+            8,
+        );
+        assert!(script.contains(
+            "'/out/a.debug'\nobjcopy --strip-unneeded '/out/usr/bin/a'\nobjcopy --strip-unneeded '/out/usr/bin/link'\n"
+        ));
     }
 
     #[test]

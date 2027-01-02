@@ -317,6 +317,10 @@ fn scratch(work: &Path) -> Result<WorkTree> {
 /// Toolchains have tens of thousands of files, so directories are emptied in
 /// parallel, one level at a time. No sandboxed program may still be running.
 pub(crate) fn remove_tree(path: &Path) -> Result<()> {
+    // Never empty the directory that a symlink in place of the tree points to.
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Ok(fs::remove_file(path)?);
+    }
     let mut levels = vec![vec![path.to_owned()]];
     while let Some(level) = levels.last().filter(|level| !level.is_empty()) {
         let below = parallel::map(level, |dir| {

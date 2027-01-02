@@ -316,6 +316,15 @@ pub(crate) fn develop(
             !fs::canonicalize(work.path())?.starts_with(workspace),
             "choose a workspace that does not contain the sandbox staging directory"
         );
+        if let Some(cache) = &worker.toolchain_cache {
+            fs::create_dir_all(cache).with_context(|| format!("creating {}", cache.display()))?;
+            let cache = fs::canonicalize(cache)?;
+            ensure!(
+                !cache.starts_with(workspace) && !workspace.starts_with(&cache),
+                "the development workspace is writable, so it cannot contain the toolchain cache {} or be inside it",
+                cache.display()
+            );
+        }
     }
     let (toolchain, _) =
         prepare_workspace(work.path(), sources.0, location, &recipe, sources.1, worker)?;

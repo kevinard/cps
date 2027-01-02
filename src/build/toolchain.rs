@@ -13,7 +13,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Seek},
+    io::{self, Seek, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
@@ -245,7 +245,10 @@ impl Slot {
             entries: wanted,
         };
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer(io::BufWriter::new(&mut file), &index)?;
+        let mut writer = io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut writer, &index)?;
+        writer.flush()?;
+        drop(writer);
         file.persist(&path)?;
         Ok(())
     }
@@ -666,6 +669,14 @@ mod tests {
         )?;
         assert_eq!(contents(cached(&second, 3)?.path())?, fresh(&second, 3)?);
         fs::write(slot.join("usr/lib/added"), "")?;
+        assert_eq!(contents(cached(&first, 3)?.path())?, fresh(&first, 3)?);
+
+        // A symlink in place of the tree is replaced, and its target kept.
+        let moved = temp.path().join("moved");
+        fs::rename(&slot, &moved)?;
+        symlink(&moved, &slot)?;
+        assert_eq!(contents(cached(&second, 3)?.path())?, fresh(&second, 3)?);
+        assert!(!slot.is_symlink() && moved.join("usr/bin/sh").exists());
         assert_eq!(contents(cached(&first, 3)?.path())?, fresh(&first, 3)?);
 
         // So is a tree that an update left incomplete.

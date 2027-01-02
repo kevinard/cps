@@ -16,7 +16,7 @@ use crate::{
     parallel,
 };
 
-use crate::repo::{KeySpecs, lock_repo, read_object, read_trust_root, release};
+use crate::repo::{Batch, KeySpecs, lock_repo, read_object, read_trust_root, release};
 
 pub(in crate::repo) const OBJECTS: &str = "source-archives";
 
@@ -74,14 +74,18 @@ pub(in crate::repo) fn stage(
     if !pins.is_empty() {
         let directory = repo.join(OBJECTS);
         let destination = Root::open(repo)?.ensure_dir(OBJECTS)?;
+        let batch = Batch::new(&directory)?;
         let pins: Vec<_> = pins.values().collect();
-        parallel::map(&pins, |pin| {
+        let written = parallel::map(&pins, |pin| {
             // The outputs of one build share their sources.
             let path = directory.join(&pin.sha256);
-            if super::is_verified(&path) {
-                return Ok(());
+            if super::is_verified(&path)
+                && fs::metadata(&path).is_ok_and(|archived| archived.len() == pin.size)
+            {
+                return Ok(false);
             }
-            if !contains(&destination, pin)? {
+            let missing = !contains(&destination, pin)?;
+            if missing {
                 let file = source_cache
                     .with_context(|| {
                         format!(
@@ -91,7 +95,7 @@ pub(in crate::repo) fn stage(
                     })?
                     .file(&format!("{}/{}", sources::OBJECTS, pin.sha256))
                     .with_context(|| format!("opening source cache object {}", pin.sha256))?;
-                // The publication flushes its objects together.
+                // All objects are flushed together.
                 let mut temp = NamedTempFile::new_in(&directory)?;
                 copy_verified(file, temp.as_file_mut(), pin, &pin.sha256)?;
                 temp.as_file()
@@ -99,8 +103,13 @@ pub(in crate::repo) fn stage(
                 temp.persist(&path)?;
             }
             super::mark_verified(path);
-            Ok(())
+            Ok(missing)
         })?;
+        // A new catalog flushes its objects, but repairing the archive of a
+        // published package does not need one.
+        if record.sources_archived && written.contains(&true) {
+            batch.sync()?;
+        }
     }
     let changed = !record.sources_archived;
     record.sources_archived = true;
