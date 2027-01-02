@@ -7,8 +7,9 @@
 //!
 //! Payloads are verified when they enter a tree. A later build trusts them if
 //! the inode and change time of every path are still those recorded after the
-//! last update: no write through the filesystem keeps both. Trees are not
-//! flushed to disk, so they are trusted only until the next boot.
+//! last update. Programs cannot set a change time, and since Linux 6.13 a write
+//! gets a new one even in the clock tick of that update. Trees are not flushed
+//! to disk, so they are trusted only until the next boot.
 
 use std::{
     collections::BTreeMap,
@@ -222,7 +223,7 @@ impl Slot {
             fs::remove_file(&path)?;
         }
         if previous.is_none() {
-            if root.try_exists()? {
+            if root.is_symlink() || root.try_exists()? {
                 remove_tree(&root)?;
             }
             create_dir(&root)?;

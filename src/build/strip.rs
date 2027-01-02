@@ -294,10 +294,12 @@ fn quote(value: &str) -> String {
 /// shell with the least to do. objcopy rewrites hard links in place, so one
 /// shell handles all the paths of an inode, in their original order.
 pub(crate) fn script(splits: &[Split], jobs: u32) -> String {
-    let mut shells = vec![(0, String::new()); splits.len().min(jobs.max(1) as usize)];
     let mut ordered: Vec<_> = splits.iter().collect();
     ordered.sort_by_key(|split| (Reverse(split.size), split.inode));
-    for links in ordered.chunk_by(|a, b| a.inode == b.inode) {
+    let objects: Vec<_> = ordered.chunk_by(|a, b| a.inode == b.inode).collect();
+    // No shell may stay empty, which would be a syntax error.
+    let mut shells = vec![(0, String::new()); objects.len().min(jobs.max(1) as usize)];
+    for links in objects {
         if let Some((load, commands)) = shells.iter_mut().min_by_key(|(load, _)| *load) {
             for split in links {
                 // Starting objcopy costs about as much as a small object.
@@ -429,6 +431,10 @@ mod tests {
         assert!(script.contains(
             "'/out/a.debug'\nobjcopy --strip-unneeded '/out/usr/bin/a'\nobjcopy --strip-unneeded '/out/usr/bin/link'\n"
         ));
+        let parsed = std::process::Command::new("sh")
+            .args(["-n", "-c", &script])
+            .status();
+        assert!(parsed.is_ok_and(|status| status.success()), "{script}");
     }
 
     #[test]
