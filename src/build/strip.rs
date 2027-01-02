@@ -13,6 +13,7 @@
 //! whole file, including debug sections.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::Permissions,
     io::Read,
@@ -27,6 +28,7 @@ use object::{
 use crate::{
     image::root::Root,
     model::{Action, Manifest},
+    parallel,
 };
 
 use super::expand::{DEBUG_FACET, debug_delta_path, debug_path};
@@ -38,6 +40,7 @@ pub(crate) struct Split {
     pub debug: Option<String>,
     /// Preserve code, relocations and linker symbols in the ordinary file.
     pub linkable: bool,
+    pub size: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -189,75 +192,88 @@ pub(crate) fn plan(
         .iter()
         .flat_map(|output| output.action.iter().map(Action::path))
         .collect();
+    let mut files = Vec::new();
     for (index, manifest) in outputs.iter().enumerate() {
         for action in &manifest.action {
-            let Action::File {
+            if let Action::File {
                 path,
-                owner: file_owner,
-                group: file_group,
+                owner,
+                group,
                 architecture,
                 ..
             } = action
-            else {
-                continue;
-            };
-            if path.starts_with("usr/lib/debug/") {
-                continue;
+                && !path.starts_with("usr/lib/debug/")
+            {
+                files.push((index, path, owner, group, architecture));
             }
-            // Read only the magic number of files that cannot be ELF objects or archives.
-            let file = root.file(path)?;
-            let mut magic = Vec::new();
-            (&file).take(8).read_to_end(&mut magic)?;
-            if !magic.starts_with(b"\x7fELF") && magic != b"!<arch>\n" {
-                continue;
-            }
-            let Some(symbols) = inspect(&ReadCache::new(&file), arch, path)? else {
-                continue;
-            };
-            let linkable = symbols == Symbols::Linkable;
-            let debug = match symbols {
-                Symbols::Linkable => Some(debug_delta_path(path)),
-                Symbols::BuildId(id) => match owners.get(&id) {
-                    Some(&owner) => {
-                        ensure!(
-                            owner == index,
-                            "{} and {} ship ELF objects with the same build ID; their debug information can belong to only one output",
-                            outputs[owner].name,
-                            manifest.name
-                        );
-                        None
-                    }
-                    None => {
-                        owners.insert(id.clone(), index);
-                        Some(debug_path(&id))
-                    }
-                },
-            };
-            if let Some(debug) = &debug {
-                ensure!(
-                    !packaged_paths.contains(debug.as_str()),
-                    "generated debug file {debug} conflicts with a packaged path"
-                );
-                debug_actions[index].push(Action::File {
-                    path: debug.clone(),
-                    mode: "0644".into(),
-                    owner: file_owner.clone(),
-                    group: file_group.clone(),
-                    preserve: false,
-                    facet: Some(DEBUG_FACET.into()),
-                    architecture: architecture.clone(),
-                    sha256: None,
-                    size: None,
-                    capabilities: None,
-                    original_name: None,
-                });
-            }
-            splits.push(Split {
-                path: path.clone(),
-                debug,
-                linkable,
+        }
+    }
+    let inspected = parallel::map(&files, |&(_, path, ..)| {
+        // Read only the magic number of files that cannot be ELF objects or archives.
+        let file = root.file(path)?;
+        let mut magic = Vec::new();
+        (&file).take(8).read_to_end(&mut magic)?;
+        let symbols = if magic.starts_with(b"\x7fELF") || magic == b"!<arch>\n" {
+            inspect(&ReadCache::new(&file), arch, path)?
+        } else {
+            None
+        };
+        Ok(match symbols {
+            Some(symbols) => Some((symbols, file.metadata()?.len())),
+            None => None,
+        })
+    })?;
+    for ((index, path, file_owner, file_group, architecture), symbols) in
+        files.into_iter().zip(inspected)
+    {
+        let Some((symbols, size)) = symbols else {
+            continue;
+        };
+        let manifest = &outputs[index];
+        let linkable = symbols == Symbols::Linkable;
+        let debug = match symbols {
+            Symbols::Linkable => Some(debug_delta_path(path)),
+            Symbols::BuildId(id) => match owners.get(&id) {
+                Some(&owner) => {
+                    ensure!(
+                        owner == index,
+                        "{} and {} ship ELF objects with the same build ID; their debug information can belong to only one output",
+                        outputs[owner].name,
+                        manifest.name
+                    );
+                    None
+                }
+                None => {
+                    owners.insert(id.clone(), index);
+                    Some(debug_path(&id))
+                }
+            },
+        };
+        if let Some(debug) = &debug {
+            ensure!(
+                !packaged_paths.contains(debug.as_str()),
+                "generated debug file {debug} conflicts with a packaged path"
+            );
+            debug_actions[index].push(Action::File {
+                path: debug.clone(),
+                mode: "0644".into(),
+                owner: file_owner.clone(),
+                group: file_group.clone(),
+                preserve: false,
+                facet: Some(DEBUG_FACET.into()),
+                architecture: architecture.clone(),
+                sha256: None,
+                size: None,
+                capabilities: None,
+                original_name: None,
             });
         }
+        splits.push(Split {
+            path: path.clone(),
+            debug,
+            linkable,
+            size,
+        });
     }
     Ok((splits, debug_actions))
 }
@@ -266,46 +282,67 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-/// The sandbox script that splits and strips each planned object under `/out`.
-pub(crate) fn script(splits: &[Split]) -> String {
-    let mut script = String::from(
-        "command -v objcopy >/dev/null || { echo 'cps: stripping needs objcopy in the build toolchain; add binutils or set strip #false in the recipe' >&2; exit 1; }\n",
-    );
-    for split in splits {
-        let object = quote(&format!("/out/{}", split.path));
-        if let Some(debug) = &split.debug {
-            let debug = format!("/out/{debug}");
-            let directory = debug.rsplit_once('/').map_or("/out", |(parent, _)| parent);
-            let flags = if split.linkable {
-                "--enable-deterministic-archives "
-            } else {
-                "--only-keep-debug "
-            };
-            script.push_str(&format!(
-                "mkdir -p {}\nobjcopy {flags}{object} {}\n",
-                quote(directory),
-                quote(&debug)
-            ));
-        }
-        if split.linkable {
-            // LTO's serialized compiler data can reference these debug sections.
-            // Removing them can make even a non-debug static link fail.
-            script.push_str(&format!(
-                "objcopy --enable-deterministic-archives --strip-debug --keep-section='.gnu.lto_*' --keep-section='.gnu.debuglto_*' {object}\n"
-            ));
-        } else {
-            script.push_str(&format!("objcopy --strip-unneeded {object}\n"));
+/// The sandbox script that splits and strips each planned object under `/out`,
+/// in up to `jobs` background shells. The toolchain has to provide only a shell
+/// and objcopy, so the objects are divided here: the largest first, each to the
+/// shell with the least to do.
+pub(crate) fn script(splits: &[Split], jobs: u32) -> String {
+    let mut shells = vec![(0, String::new()); splits.len().min(jobs.max(1) as usize)];
+    let mut ordered: Vec<_> = splits.iter().collect();
+    ordered.sort_by_key(|split| Reverse(split.size));
+    for split in ordered {
+        if let Some((load, commands)) = shells.iter_mut().min_by_key(|(load, _)| *load) {
+            // Starting objcopy costs about as much as a small object.
+            *load += split.size + 64 * 1024;
+            write_commands(commands, split);
         }
     }
+    let mut script = String::from(
+        "command -v objcopy >/dev/null || { echo 'cps: stripping needs objcopy in the build toolchain; add binutils or set strip #false in the recipe' >&2; exit 1; }\npids=\n",
+    );
+    for (_, commands) in &shells {
+        script.push_str(&format!("(\n{commands}) &\npids=\"$pids $!\"\n"));
+    }
     script
+        .push_str("failed=0\nfor pid in $pids; do wait \"$pid\" || failed=1; done\nexit $failed\n");
+    script
+}
+
+fn write_commands(script: &mut String, split: &Split) {
+    let object = quote(&format!("/out/{}", split.path));
+    if let Some(debug) = &split.debug {
+        let debug = format!("/out/{debug}");
+        let directory = debug.rsplit_once('/').map_or("/out", |(parent, _)| parent);
+        let flags = if split.linkable {
+            "--enable-deterministic-archives "
+        } else {
+            "--only-keep-debug "
+        };
+        script.push_str(&format!(
+            "mkdir -p {}\nobjcopy {flags}{object} {}\n",
+            quote(directory),
+            quote(&debug)
+        ));
+    }
+    if split.linkable {
+        // LTO's serialized compiler data can reference these debug sections.
+        // Removing them can make even a non-debug static link fail.
+        script.push_str(&format!(
+            "objcopy --enable-deterministic-archives --strip-debug --keep-section='.gnu.lto_*' --keep-section='.gnu.debuglto_*' {object}\n"
+        ));
+    } else {
+        script.push_str(&format!("objcopy --strip-unneeded {object}\n"));
+    }
 }
 
 /// Turn temporary linkable copies into debug deltas and fix debug file
 /// modes. Every path resolves beneath the output root without following
 /// symlinks, so a symlink the build created cannot redirect these writes.
 pub(crate) fn finish(root: &Root, splits: &[Split]) -> Result<()> {
-    for split in splits {
-        let Some(debug) = &split.debug else { continue };
+    parallel::map(splits, |split| {
+        let Some(debug) = &split.debug else {
+            return Ok(());
+        };
         let mut file = root
             .file(debug)
             .with_context(|| format!("objcopy did not create {debug} as a regular file"))?;
@@ -319,8 +356,8 @@ pub(crate) fn finish(root: &Root, splits: &[Split]) -> Result<()> {
             )
             .with_context(|| format!("splitting debug information for {}", split.path))?;
         }
-        file.set_permissions(Permissions::from_mode(0o644))?;
-    }
+        Ok(file.set_permissions(Permissions::from_mode(0o644))?)
+    })?;
     Ok(())
 }
 
@@ -336,18 +373,23 @@ mod tests {
 
     #[test]
     fn strip_script_quotes_paths_and_creates_build_id_directories() {
-        let script = script(&[
+        let splits = [
             Split {
                 path: "usr/bin/it's".into(),
                 debug: Some(debug_path(&[0x12, 0x34])),
                 linkable: false,
+                size: 1,
             },
             Split {
                 path: "usr/bin/copy".into(),
                 debug: None,
                 linkable: false,
+                size: 2,
             },
-        ]);
+        ];
+        let script = script(&splits, 8);
+        assert_eq!(script.matches(") &\n").count(), 2);
+        assert_eq!(super::script(&splits, 1).matches(") &\n").count(), 1);
         assert!(script.contains("mkdir -p '/out/usr/lib/debug/.build-id/12'\n"));
         assert!(script.contains(
             "objcopy --only-keep-debug '/out/usr/bin/it'\\''s' '/out/usr/lib/debug/.build-id/12/34.debug'\n"

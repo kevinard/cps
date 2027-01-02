@@ -16,6 +16,7 @@ use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall, scmp_cmp};
 use rustix::io::{FdFlags, fcntl_setfd};
 
 use super::BuildRecipe;
+use crate::parallel;
 
 /// Socket families that a recipe can allow by name. UNIX sockets are always
 /// allowed. The build's network namespace has only a loopback interface, so
@@ -312,24 +313,36 @@ fn scratch(work: &Path) -> Result<WorkTree> {
 /// Remove a tree that a sandboxed program wrote, including directories it
 /// left without write or search permission, as Go's module cache and overlay
 /// work directories do.
-pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
-    fn open_up(path: &Path) -> io::Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.is_dir() {
-            if metadata.permissions().mode() & 0o700 != 0o700 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+///
+/// Toolchains have tens of thousands of files, so directories are emptied in
+/// parallel, one level at a time. No sandboxed program may still be running.
+pub(crate) fn remove_tree(path: &Path) -> Result<()> {
+    let mut levels = vec![vec![path.to_owned()]];
+    while let Some(level) = levels.last().filter(|level| !level.is_empty()) {
+        let below = parallel::map(level, |dir| {
+            if fs::symlink_metadata(dir)?.permissions().mode() & 0o700 != 0o700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
-            for entry in fs::read_dir(path)? {
-                open_up(&entry?.path())?;
+            let mut children = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    children.push(entry.path());
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
             }
-        }
-        Ok(())
+            Ok(children)
+        })?;
+        levels.push(below.into_iter().flatten().collect());
     }
-    open_up(path)?;
-    fs::remove_dir_all(path)
+    for level in levels.iter().rev() {
+        parallel::map(level, |dir| Ok(fs::remove_dir(dir)?))?;
+    }
+    Ok(())
 }
 
-/// Run MODE in the sandbox of RECIPE, with the restrictions in ALLOWED
+/// Run MODE in the sandbox of RECIPE on the root TOOLCHAIN, with the restrictions in ALLOWED
 /// lifted: the recipe's own allowances for its script, none for steps that
 /// CPS adds, such as stripping.
 ///
@@ -338,6 +351,7 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
 /// which dies with CPS, so killing CPS ends the whole build.
 pub(super) fn run(
     work: &Path,
+    toolchain: &Path,
     output: &Path,
     recipe: &BuildRecipe,
     allowed: &BTreeSet<Allowance>,
@@ -372,7 +386,7 @@ pub(super) fn run(
         ])
         .arg(filter.as_raw_fd().to_string())
         .arg("--ro-bind")
-        .arg(work.join("toolchain"))
+        .arg(toolchain)
         .arg("/")
         .arg("--ro-bind")
         .arg(work.join("sources"))
@@ -432,7 +446,7 @@ pub(super) fn run(
         ("MAKEFLAGS", &makeflags),
     ];
     let reserved: Vec<&str> = fixed.iter().map(|(key, _)| *key).collect();
-    for (key, value) in environment(&work.join("toolchain"), &reserved)? {
+    for (key, value) in environment(toolchain, &reserved)? {
         command.arg("--setenv").arg(key).arg(value);
     }
     for (key, value) in fixed {
@@ -583,6 +597,26 @@ mod tests {
         std::fs::create_dir_all(path.parent().context("no parent")?)?;
         std::fs::write(&path, text)?;
         environment(toolchain.path(), &["PATH", "DESTDIR"])
+    }
+
+    #[test]
+    fn remove_tree_opens_closed_directories_and_keeps_symlink_targets() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let outside = work.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("kept"), "")?;
+        let tree = work.path().join("tree");
+        fs::create_dir_all(tree.join("a/b/c"))?;
+        fs::write(tree.join("a/b/file"), "")?;
+        std::os::unix::fs::symlink(&outside, tree.join("a/link"))?;
+        for closed in ["a/b", "a"] {
+            fs::set_permissions(tree.join(closed), fs::Permissions::from_mode(0o000))?;
+        }
+        remove_tree(&tree)?;
+        assert!(!tree.try_exists()?);
+        assert!(outside.join("kept").try_exists()?);
+        assert!(remove_tree(&tree).is_err());
+        Ok(())
     }
 
     #[test]

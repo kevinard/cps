@@ -266,6 +266,11 @@ pub(super) struct BuildInputs {
     /// [default: $CPS_WORKER_CONFIG]
     #[arg(long)]
     worker_config: Option<PathBuf>,
+    /// Directory that keeps toolchain trees between builds, which makes builds
+    /// start and finish faster; only the build user may be able to write to it
+    /// [default: $CPS_TOOLCHAIN_CACHE, or no cache]
+    #[arg(long)]
+    toolchain_cache: Option<PathBuf>,
     /// The toolchain publisher, read from --trust-root
     #[arg(skip)]
     publisher: String,
@@ -289,6 +294,9 @@ impl BuildInputs {
         if self.worker_config.is_none() {
             self.worker_config = from_env("CPS_WORKER_CONFIG");
         }
+        if self.toolchain_cache.is_none() {
+            self.toolchain_cache = from_env("CPS_TOOLCHAIN_CACHE");
+        }
         ensure!(
             self.toolchain_config.is_some() || self.repo.is_some(),
             "select the toolchain with --toolchain-config or CPS_TOOLCHAIN_CONFIG, or with \
@@ -311,12 +319,13 @@ impl BuildInputs {
         } else {
             SourceLayout::Directory
         };
-        let worker = self
+        let mut worker = self
             .worker_config
             .as_deref()
             .map(read_worker_config)
             .transpose()?
             .unwrap_or_default();
+        worker.toolchain_cache = self.toolchain_cache.take();
         let toolchain = if let Some(config) = self.toolchain_config.as_deref() {
             BuildToolchain::Config(config)
         } else {

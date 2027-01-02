@@ -463,13 +463,17 @@ pub(crate) fn read_toolchain_config(path: &Path) -> Result<BTreeMap<String, Publ
 }
 
 pub(crate) fn parse(text: &str) -> Result<BuildRecipe> {
-    let doc = document(text)?;
-    schema(&doc, Kind::BuildRecipe)?;
+    from_document(&document(text)?)
+}
+
+/// Read a recipe from its parsed document.
+pub(crate) fn from_document(doc: &KdlDocument) -> Result<BuildRecipe> {
+    schema(doc, Kind::BuildRecipe)?;
     ensure!(
         doc.nodes().len() == 2,
         "expected schema-version and build nodes"
     );
-    let build = one(&doc, "build")?;
+    let build = one(doc, "build")?;
     let fields = Fields::read(build, 0, &["architecture", "epoch"], true)?;
     let arch = fields.required_string("architecture")?;
     crate::model::validate_architecture(&arch).context("invalid build architecture")?;

@@ -18,6 +18,7 @@ use crate::{
         read_image_definition,
     },
     model::{Dependency, PackageSpec, Version, digest, validate_digest},
+    parallel,
     repo::{
         CatalogEntry, CatalogPin, MANIFEST_LIMIT, catalog_index, read_limited, read_trust_root,
     },
@@ -138,18 +139,16 @@ pub(crate) struct SourceInfo {
 
 /// Describe the recipes found under `paths`, leaving out `.in` templates.
 pub(crate) fn describe_recipes(paths: &[PathBuf]) -> Result<Vec<RecipeInfo>> {
-    discover(paths)?
-        .into_iter()
-        .filter(|path| !is_template(path))
-        .map(|path| {
-            describe_recipe(&path)
-                .with_context(|| format!("reading build recipe {}", path.display()))
-        })
-        .collect()
+    let mut found = discover(paths)?;
+    found.retain(|found| !is_template(&found.path));
+    parallel::map(&found, |found| {
+        describe_recipe(found)
+            .with_context(|| format!("reading build recipe {}", found.path.display()))
+    })
 }
 
-fn describe_recipe(path: &Path) -> Result<RecipeInfo> {
-    let recipe = build::parse(&read_text(path, RECIPE_LIMIT)?)?;
+fn describe_recipe(Found { path, doc, .. }: &Found) -> Result<RecipeInfo> {
+    let recipe = build::from_document(doc)?;
     let packages = recipe
         .manifests
         .iter()
@@ -204,8 +203,16 @@ fn is_bundle(dir: &Path) -> bool {
     dir.join("build.kdl").is_file() && dir.join("manifests").is_dir() && dir.join("proto").is_dir()
 }
 
-fn discover(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    fn walk(dir: &Path, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+/// A build recipe as read from disk.
+struct Found {
+    path: PathBuf,
+    text: String,
+    /// `text`, with the placeholders of a template filled.
+    doc: KdlDocument,
+}
+
+fn discover(paths: &[PathBuf]) -> Result<Vec<Found>> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
         for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
             let entry = entry?;
             let path = entry.path();
@@ -214,13 +221,14 @@ fn discover(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 if !entry.file_name().to_string_lossy().starts_with('.') && !is_bundle(&path) {
                     walk(&path, found)?;
                 }
-            } else if kind.is_file() && recipe_candidate(&path) && is_recipe(&path)? {
-                found.insert(path);
+            } else if kind.is_file() && recipe_candidate(&path) {
+                found.push(path);
             }
         }
         Ok(())
     }
-    let mut found = BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut found = BTreeMap::new();
     for path in paths {
         if path.is_dir() {
             ensure!(
@@ -228,14 +236,25 @@ fn discover(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 "{} is a build bundle; name its build.kdl to include it",
                 path.display()
             );
-            walk(path, &mut found)?;
+            walk(path, &mut candidates)?;
         } else {
-            ensure!(is_recipe(path)?, "{} is not a build recipe", path.display());
-            found.insert(path.clone());
+            let recipe = read_if_recipe(path)?
+                .with_context(|| format!("{} is not a build recipe", path.display()))?;
+            found.insert(path.clone(), recipe);
         }
     }
+    let read = parallel::map(&candidates, |path| read_if_recipe(path))?;
+    found.extend(
+        candidates
+            .into_iter()
+            .zip(read)
+            .filter_map(|(path, recipe)| Some((path, recipe?))),
+    );
     ensure!(!found.is_empty(), "no build recipes found");
-    Ok(found.into_iter().collect())
+    Ok(found
+        .into_iter()
+        .map(|(path, (text, doc))| Found { path, text, doc })
+        .collect())
 }
 
 fn is_template(path: &Path) -> bool {
@@ -287,22 +306,34 @@ fn fill_placeholders(text: &str) -> String {
 }
 
 fn parse_document(path: &Path, limit: u64) -> Result<KdlDocument> {
-    let mut text = read_text(path, limit)?;
-    if is_template(path) {
-        text = fill_placeholders(&text);
-    }
-    crate::kdl_format::document(&text).with_context(|| format!("reading {}", path.display()))
+    parse_text(path, &read_text(path, limit)?)
+}
+
+fn parse_text(path: &Path, text: &str) -> Result<KdlDocument> {
+    let filled = is_template(path).then(|| fill_placeholders(text));
+    crate::kdl_format::read_document(filled.as_deref().unwrap_or(text))
+        .with_context(|| format!("reading {}", path.display()))
 }
 
 fn document_kind(doc: &KdlDocument) -> Option<&str> {
     doc.get("schema-version")?.get("kind")?.as_string()
 }
 
-fn is_recipe(path: &Path) -> Result<bool> {
-    // Other KDL documents and unparseable templates are not recipes.
-    Ok(parse_document(path, RECIPE_LIMIT).ok().is_some_and(|doc| {
-        document_kind(&doc) == Some(crate::kdl_format::Kind::BuildRecipe.name())
-    }))
+/// Read a file if it is a build recipe. Other KDL documents and unparseable
+/// templates are not.
+fn read_if_recipe(path: &Path) -> Result<Option<(String, KdlDocument)>> {
+    let kind = crate::kdl_format::Kind::BuildRecipe.name();
+    let Ok(text) = read_text(path, RECIPE_LIMIT) else {
+        return Ok(None);
+    };
+    // Parsing is slow, and most KDL files of a recipe tree are manifests.
+    if !text.contains(kind) {
+        return Ok(None);
+    }
+    let Ok(doc) = parse_text(path, &text) else {
+        return Ok(None);
+    };
+    Ok((document_kind(&doc) == Some(kind)).then_some((text, doc)))
 }
 
 fn argument(node: &KdlNode) -> Option<&str> {
@@ -314,21 +345,20 @@ fn children(node: &KdlNode) -> impl Iterator<Item = &KdlNode> {
 }
 
 fn read_recipes(paths: &[PathBuf]) -> Result<(Vec<Recipe>, Vec<String>)> {
-    let mut recipes = Vec::new();
-    let mut warnings = Vec::new();
-    for path in discover(paths)? {
-        let recipe = read_recipe(&path, &mut warnings)
-            .with_context(|| format!("reading build recipe {}", path.display()))?;
-        recipes.push(recipe);
-    }
-    Ok((recipes, warnings))
+    let read = parallel::map(&discover(paths)?, |found| {
+        let mut warnings = Vec::new();
+        let recipe = read_recipe(found, &mut warnings)
+            .with_context(|| format!("reading build recipe {}", found.path.display()))?;
+        Ok((recipe, warnings))
+    })?;
+    let (recipes, warnings): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+    Ok((recipes, warnings.concat()))
 }
 
-fn read_recipe(path: &Path, warnings: &mut Vec<String>) -> Result<Recipe> {
+fn read_recipe(Found { path, doc, .. }: &Found, warnings: &mut Vec<String>) -> Result<Recipe> {
     if !is_template(path) {
-        build::parse(&read_text(path, RECIPE_LIMIT)?)?;
+        build::from_document(doc)?;
     }
-    let doc = parse_document(path, RECIPE_LIMIT)?;
     let build = doc.get("build").context("missing build node")?;
     let mut toolchain = Vec::new();
     let mut has_toolchain = false;
@@ -987,9 +1017,8 @@ pub(crate) fn repin_recipes(
     // Every rewrite is computed and validated before any recipe changes, so
     // one recipe that repin cannot rewrite leaves the whole tree as it was.
     let mut writes = Vec::new();
-    for path in discover(paths)? {
-        let text = read_text(&path, RECIPE_LIMIT)?;
-        let pins = Pins::read(&parse_document(&path, RECIPE_LIMIT)?);
+    for Found { path, text, doc } in discover(paths)? {
+        let pins = Pins::read(&doc);
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut expected = pins.clone();
         let mut edits = Vec::new();
@@ -1447,6 +1476,12 @@ mod tests {
 
     #[test]
     fn discovery_finds_build_kdl_recipes_and_skips_bundles() -> Result<()> {
+        let paths = |roots: &[PathBuf]| -> Result<Vec<PathBuf>> {
+            Ok(discover(roots)?
+                .into_iter()
+                .map(|found| found.path)
+                .collect())
+        };
         let dir = tempfile::tempdir()?;
         let recipes = dir.path().join("hello");
         fs::create_dir(&recipes)?;
@@ -1455,13 +1490,13 @@ mod tests {
         fs::create_dir_all(bundle.join("manifests"))?;
         fs::create_dir(bundle.join("proto"))?;
         fs::copy(&recipe, bundle.join("build.kdl"))?;
-        assert_eq!(discover(&[dir.path().to_owned()])?, [recipe]);
-        let error = discover(std::slice::from_ref(&bundle))
+        assert_eq!(paths(&[dir.path().to_owned()])?, [recipe]);
+        let error = paths(std::slice::from_ref(&bundle))
             .unwrap_err()
             .to_string();
         assert!(error.contains("is a build bundle"), "{error}");
         assert_eq!(
-            discover(&[bundle.join("build.kdl")])?,
+            paths(&[bundle.join("build.kdl")])?,
             [bundle.join("build.kdl")]
         );
         Ok(())

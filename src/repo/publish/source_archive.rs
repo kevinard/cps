@@ -2,7 +2,7 @@ use super::{
     Publication, exact_publisher, publication_base, publication_catalog, rebuild, write_catalog,
 };
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use rustix::io::Errno;
@@ -13,6 +13,7 @@ use crate::{
     image::root::Root,
     kdl_format::build::{self, BuildRecipe},
     model::FileDigest,
+    parallel,
 };
 
 use crate::repo::{KeySpecs, lock_repo, read_object, read_trust_root, release};
@@ -71,8 +72,15 @@ pub(in crate::repo) fn stage(
         .get_mut(id)
         .with_context(|| format!("no archived rebuild inputs for {id}"))?;
     if !pins.is_empty() {
+        let directory = repo.join(OBJECTS);
         let destination = Root::open(repo)?.ensure_dir(OBJECTS)?;
-        for pin in pins.values() {
+        let pins: Vec<_> = pins.values().collect();
+        parallel::map(&pins, |pin| {
+            // The outputs of one build share their sources.
+            let path = directory.join(&pin.sha256);
+            if super::is_verified(&path) {
+                return Ok(());
+            }
             if !contains(&destination, pin)? {
                 let file = source_cache
                     .with_context(|| {
@@ -83,9 +91,16 @@ pub(in crate::repo) fn stage(
                     })?
                     .file(&format!("{}/{}", sources::OBJECTS, pin.sha256))
                     .with_context(|| format!("opening source cache object {}", pin.sha256))?;
-                copy_source(file, &destination, pin)?;
+                // The publication flushes its objects together.
+                let mut temp = NamedTempFile::new_in(&directory)?;
+                copy_verified(file, temp.as_file_mut(), pin, &pin.sha256)?;
+                temp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o444))?;
+                temp.persist(&path)?;
             }
-        }
+            super::mark_verified(path);
+            Ok(())
+        })?;
     }
     let changed = !record.sources_archived;
     record.sources_archived = true;

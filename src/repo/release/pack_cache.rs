@@ -757,6 +757,25 @@ impl PayloadStore {
         stage_dir: &Path,
         persist: impl Fn(NamedTempFile, &str) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
+        self.stage_blobs_into(
+            blobs,
+            |_| Ok(NamedTempFile::new_in(stage_dir)?),
+            NamedTempFile::as_file_mut,
+            persist,
+        )
+    }
+
+    /// Like [`Self::stage_blobs`], writing each payload to the file that
+    /// `create` opens for its hash. `file` borrows it from what `create`
+    /// returned, and `finish` receives that once the payload is verified. After
+    /// an error, files that did not reach `finish` can hold partial payloads.
+    pub(crate) fn stage_blobs_into<F, T: Send>(
+        &self,
+        blobs: &[(&str, &Node)],
+        create: impl Fn(&str) -> Result<F> + Sync,
+        file: impl Fn(&mut F) -> &mut File + Sync,
+        finish: impl Fn(F, &str) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
         type PackBlobMap<'a> = HashMap<[u8; 32], (&'a str, &'a Node, u64)>;
 
         enum PackJobOutcome<T> {
@@ -814,9 +833,9 @@ impl PayloadStore {
                     })
                 });
                 let loose_results = parallel::map_on(6, &loose, |(hash, node)| {
-                    let mut file = NamedTempFile::new_in(stage_dir)?;
-                    crate::repo::stage_blob_from(&self.repo_dir, node, file.as_file_mut())?;
-                    persist(file, hash)
+                    let mut staged = create(hash)?;
+                    crate::repo::stage_blob_from(&self.repo_dir, node, file(&mut staged))?;
+                    finish(staged, hash)
                 });
                 match loose_results {
                     Ok(items) => results.extend(items),
@@ -844,7 +863,7 @@ impl PayloadStore {
                     .get(pack_sha)
                     .context("missing pack record in local pack cache index")?;
                 let record = cached_pack.to_record();
-                let file = match self.open_pack_file(cached_pack) {
+                let pack_file = match self.open_pack_file(cached_pack) {
                     Ok(file) => file,
                     Err(err) => {
                         return Ok(PackJobOutcome::Corrupt {
@@ -858,7 +877,7 @@ impl PayloadStore {
                 let wanted_set: HashSet<[u8; 32]> = wanted_map.keys().copied().collect();
                 let mut staged = Vec::with_capacity(wanted_map.len());
                 let mut staged_hashes = HashSet::with_capacity(wanted_map.len());
-                match pack::stream_pack_blobs(file, &record, &wanted_set, |blob_sha, bytes| {
+                match pack::stream_pack_blobs(pack_file, &record, &wanted_set, |blob_sha, bytes| {
                     let &(hash_str, _, expected_size) = wanted_map
                         .get(&blob_sha)
                         .context("unexpected blob callback from pack stream")?;
@@ -866,9 +885,9 @@ impl PayloadStore {
                         bytes.len() as u64 == expected_size,
                         "payload length mismatch for {hash_str}"
                     );
-                    let mut temp = NamedTempFile::new_in(stage_dir)?;
-                    temp.write_all(bytes)?;
-                    staged.push(persist(temp, hash_str)?);
+                    let mut target = create(hash_str)?;
+                    file(&mut target).write_all(bytes)?;
+                    staged.push(finish(target, hash_str)?);
                     staged_hashes.insert(blob_sha);
                     Ok(())
                 }) {

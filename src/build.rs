@@ -5,16 +5,19 @@ pub(crate) mod snapshot;
 pub(crate) mod sources;
 mod staged;
 mod strip;
+mod toolchain;
 pub(crate) use snapshot::{GitSnapshotRef, prepare_git_snapshot_ref};
 
 use staged::StagedTree;
+use toolchain::ToolchainTree;
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, Write},
-    os::unix::fs::{PermissionsExt, symlink},
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::ExitStatus,
 };
@@ -37,12 +40,12 @@ use crate::{
         },
         manifest_text,
     },
-    model::{FileDigest, Manifest, Node, digest, digest_reader},
+    model::{FileDigest, Manifest, Node, copy_and_digest, digest, digest_reader},
+    parallel,
     plan::{CandidateSet, Candidates, resolve_packages, select_paths},
     repo::{
-        MANIFEST_LIMIT, SigningKey, read_limited, read_trust_root,
+        MANIFEST_LIMIT, SigningKey, candidates, read_limited, read_trust_root,
         release::{compressed_payload_name, copy_compressed_payload, fetch_repository_payloads},
-        snapshot,
     },
 };
 
@@ -77,6 +80,9 @@ pub(crate) struct BuildWorker {
     /// The toolchain environment package added to every recipe that names
     /// none. It becomes part of the effective recipe.
     pub(crate) environment: Option<String>,
+    /// Keeps toolchain trees between builds. Only the build user may be able
+    /// to write to it.
+    pub(crate) toolchain_cache: Option<PathBuf>,
 }
 
 impl BuildWorker {
@@ -131,7 +137,8 @@ pub(crate) fn build(
     // The work directory holds the toolchain, the outputs and each run's
     // scratch space.
     let work = sandbox::WorkTree::new()?;
-    let resolved_toolchain = prepare_workspace(work.path(), sources, location, &recipe, layout)?;
+    let (toolchain, evidence) =
+        prepare_workspace(work.path(), sources, location, &recipe, layout, worker)?;
     let parsed: Vec<_> = templates
         .iter()
         .map(|input| input.template.clone())
@@ -141,9 +148,23 @@ pub(crate) fn build(
     let proto = stage.path().join("proto");
     fs::create_dir(&proto).with_context(|| format!("creating {}", proto.display()))?;
     let jobs = worker.jobs();
-    let built = run(work.path(), &recipe, &parsed, jobs, Some(&proto))?;
+    let built = run(
+        work.path(),
+        toolchain.path(),
+        &recipe,
+        &parsed,
+        jobs,
+        Some(&proto),
+    )?;
     if check_reproducible {
-        let repeated = run(work.path(), &recipe, &parsed, check_jobs(jobs), None)?;
+        let repeated = run(
+            work.path(),
+            toolchain.path(),
+            &recipe,
+            &parsed,
+            check_jobs(jobs),
+            None,
+        )?;
         for (path, hash) in &built.artifacts {
             ensure!(
                 repeated.artifacts.get(path) == Some(hash),
@@ -194,7 +215,7 @@ pub(crate) fn build(
                 manifests: &built.manifests,
                 recipe: &recipe,
                 recipe_bytes: &recipe_bytes,
-                toolchain: resolved_toolchain,
+                toolchain: evidence,
                 artifacts: &built.artifacts,
                 proto: &Root::open(&proto)?,
                 runs,
@@ -203,6 +224,9 @@ pub(crate) fn build(
         write("attestation.json", &bytes)?;
     }
     tree.finish()?;
+    // Removed first, the toolchain and the build's scratch files never have to
+    // reach the disk when the bundle is flushed.
+    drop(work);
     publish_bundle(&stage, &destination, name)?;
     Ok(built.manifests.iter().map(Manifest::id).collect())
 }
@@ -293,10 +317,12 @@ pub(crate) fn develop(
             "choose a workspace that does not contain the sandbox staging directory"
         );
     }
-    prepare_workspace(work.path(), sources.0, location, &recipe, sources.1)?;
+    let (toolchain, _) =
+        prepare_workspace(work.path(), sources.0, location, &recipe, sources.1, worker)?;
     let output = TempDir::new_in(work.path())?;
     sandbox::run(
         work.path(),
+        toolchain.path(),
         output.path(),
         &recipe,
         &recipe.sandbox,
@@ -389,7 +415,8 @@ fn prepare_workspace(
     location: BuildToolchain<'_>,
     recipe: &BuildRecipe,
     layout: SourceLayout,
-) -> Result<Toolchain> {
+    worker: &BuildWorker,
+) -> Result<(ToolchainTree, Toolchain)> {
     let inputs = work.join("sources");
     fs::create_dir(&inputs).with_context(|| format!("creating {}", inputs.display()))?;
     stage_sources(
@@ -402,9 +429,15 @@ fn prepare_workspace(
     fs::write(&script, &recipe.script).with_context(|| format!("writing {}", script.display()))?;
     set_mode(&script, 0o444)?;
     normalize(&script, recipe.epoch)?;
-    let toolchain = work.join("toolchain");
-    fs::create_dir(&toolchain).with_context(|| format!("creating {}", toolchain.display()))?;
-    prepare_toolchain(&toolchain, location, recipe)
+    let resolved = resolve_toolchain(location, recipe)?;
+    let tree = ToolchainTree::prepare(
+        &resolved,
+        work,
+        worker.toolchain_cache.as_deref(),
+        recipe.epoch,
+    )
+    .context("materializing the toolchain")?;
+    Ok((tree, resolved.evidence()))
 }
 
 fn parent(path: &Path) -> &Path {
@@ -553,19 +586,19 @@ fn resolve_toolchain(
                 .map(|publisher| (spec.name.to_owned(), publisher))
         })
         .collect();
-    let mut candidates = CandidateSet::default();
+    let mut offered = CandidateSet::default();
     let mut builds = BTreeMap::new();
     for source in &repositories {
         let pin = &source.pin;
-        let release = snapshot(
+        let release = candidates(
             &source.repository,
             &pin.name,
             &source.key,
             Some(&pin.catalog_sha256),
         )
         .with_context(|| format!("loading pinned toolchain catalog for {}", pin.name))?;
-        candidates.add_obsoletions(&mut sources, &pin.name, &release.obsoletions);
-        candidates.add_packages(&mut sources, &pin.name, &recipe.arch, release.packages);
+        offered.add_obsoletions(&mut sources, &pin.name, &release.obsoletions);
+        offered.add_packages(&mut sources, &pin.name, &recipe.arch, release.packages);
         if let Some(trust) = &source.build_trust {
             builds.insert(
                 pin.name.as_str(),
@@ -577,7 +610,7 @@ fn resolve_toolchain(
     // attestation records that it was absent.
     let mut absent = BTreeSet::new();
     requested.retain(|name, _| {
-        if candidates.offers(name) || !recipe.is_bootstrap(name) {
+        if offered.offers(name) || !recipe.is_bootstrap(name) {
             return true;
         }
         absent.insert((*name).to_owned());
@@ -586,8 +619,8 @@ fn resolve_toolchain(
     let (installed, paths) = resolve_packages(
         &BTreeMap::new(),
         Candidates {
-            packages: &candidates.packages,
-            obsoletions: &candidates.obsoletions,
+            packages: &offered.packages,
+            obsoletions: &offered.obsoletions,
             freezes: &BTreeMap::new(),
             profile_packages: &BTreeMap::new(),
         },
@@ -697,119 +730,6 @@ fn packaged_payload(repo: &Root, hash: &str) -> Result<Option<File>> {
     }
 }
 
-fn prepare_toolchain(
-    path: &Path,
-    location: BuildToolchain<'_>,
-    recipe: &BuildRecipe,
-) -> Result<Toolchain> {
-    let selection = resolve_toolchain(location, recipe)?;
-    let roots_by_publisher: BTreeMap<_, _> = selection
-        .repositories
-        .iter()
-        .map(|source| Ok((source.pin.name.as_str(), Root::open(&source.repository)?)))
-        .collect::<Result<_>>()?;
-    let stores_by_publisher: BTreeMap<_, _> = selection
-        .repositories
-        .iter()
-        .map(|source| {
-            Ok((
-                source.pin.name.as_str(),
-                crate::repo::release::pack_cache::PayloadStore::open(&source.repository)?,
-            ))
-        })
-        .collect::<Result<_>>()?;
-    let paths = &selection.paths;
-    type RepoFileTargets<'a> = BTreeMap<&'a str, (&'a Node, Vec<(PathBuf, u32)>)>;
-    let mut repo_files: BTreeMap<&str, RepoFileTargets<'_>> = BTreeMap::new();
-    for (name, managed) in paths {
-        let (top, _) = name.split_once('/').unwrap_or((name, ""));
-        if MOUNTS.contains(&top) {
-            continue;
-        }
-        let file = path.join(name);
-        match &managed.node {
-            Node::Dir { .. } => {
-                fs::create_dir(&file).with_context(|| format!("creating {}", file.display()))?;
-                set_mode(&file, 0o755)?;
-            }
-            Node::Symlink { target, .. } => symlink(target, &file)?,
-            Node::Hardlink { .. } => {}
-            Node::File {
-                mode, sha256, size, ..
-            } => {
-                let publisher = selection.file_publisher(managed)?;
-                let mode = if mode & 0o111 == 0 { 0o444 } else { 0o555 };
-                if let Some(compressed) = packaged_payload(&roots_by_publisher[publisher], sha256)?
-                {
-                    let mut destination = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(&file)?;
-                    copy_compressed_payload(compressed, &mut destination, sha256, *size)
-                        .with_context(|| format!("materializing toolchain file {name}"))?;
-                    destination.set_permissions(fs::Permissions::from_mode(mode))?;
-                } else {
-                    repo_files
-                        .entry(publisher)
-                        .or_default()
-                        .entry(sha256.as_str())
-                        .or_insert_with(|| (&managed.node, Vec::new()))
-                        .1
-                        .push((file, mode));
-                }
-            }
-            Node::Special => bail!("unexpected special file in toolchain"),
-        }
-    }
-    for (publisher, by_hash) in repo_files {
-        let store = &stores_by_publisher[publisher];
-        let items: Vec<(&str, &Node)> = by_hash.iter().map(|(&h, &(node, _))| (h, node)).collect();
-        store.stage_blobs(&items, path, |mut temp, hash| {
-            let targets = &by_hash[hash].1;
-            let (last, rest) = targets
-                .split_last()
-                .context("toolchain blob has no target path")?;
-            for (dest_path, mode) in rest {
-                temp.rewind()?;
-                let mut copy = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dest_path)
-                    .with_context(|| format!("creating {}", dest_path.display()))?;
-                io::copy(temp.as_file_mut(), &mut copy)
-                    .with_context(|| format!("materializing {}", dest_path.display()))?;
-                copy.set_permissions(fs::Permissions::from_mode(*mode))?;
-            }
-            temp.as_file()
-                .set_permissions(fs::Permissions::from_mode(last.1))?;
-            temp.persist_noclobber(&last.0)
-                .with_context(|| format!("materializing {}", last.0.display()))?;
-            Ok(())
-        })?;
-    }
-    for (name, managed) in paths {
-        if let Node::Hardlink { target } = &managed.node {
-            fs::hard_link(path.join(target), path.join(name))
-                .with_context(|| format!("linking toolchain file {name} to {target}"))?;
-        }
-    }
-    for mount in MOUNTS {
-        fs::create_dir(path.join(mount))?;
-        set_mode(&path.join(mount), 0o755)?;
-        normalize(&path.join(mount), recipe.epoch)?;
-    }
-    // The mount destination must exist before the root is mounted read-only.
-    File::create(path.join("recipe/build.sh"))?;
-    normalize(&path.join("recipe"), recipe.epoch)?;
-    for name in paths.keys().rev() {
-        normalize(&path.join(name), recipe.epoch)?;
-    }
-    set_mode(path, 0o755)?;
-    normalize(path, recipe.epoch)?;
-    Ok(selection.evidence())
-}
-
 impl ResolvedToolchain {
     fn file_publisher(&self, managed: &Managed) -> Result<&str> {
         let owner = managed.owners.first().context("unowned toolchain file")?;
@@ -851,6 +771,7 @@ struct Built {
 
 fn run(
     work: &Path,
+    toolchain: &Path,
     recipe: &BuildRecipe,
     templates: &[Template],
     jobs: u32,
@@ -859,6 +780,7 @@ fn run(
     let output = TempDir::new_in(work)?;
     let status = sandbox::run(
         work,
+        toolchain,
         output.path(),
         recipe,
         &recipe.sandbox,
@@ -879,12 +801,13 @@ fn run(
             if script.symlink_metadata().is_ok() {
                 fs::remove_file(&script)?;
             }
-            fs::write(&script, strip::script(&splits))
+            fs::write(&script, strip::script(&splits, jobs))
                 .with_context(|| format!("writing {}", script.display()))?;
             set_mode(&script, 0o444)?;
             normalize(&script, epoch)?;
             let status = sandbox::run(
                 work,
+                toolchain,
                 output.path(),
                 recipe,
                 // Stripping runs only the toolchain's objcopy.
@@ -916,34 +839,37 @@ fn run(
         }
     }
     let paths: BTreeSet<&str> = manifests.iter().flat_map(Manifest::payload_paths).collect();
-    let mut artifacts = BTreeMap::new();
     let mut tree = proto
         .map(|proto| StagedTree::open(proto, epoch))
         .transpose()?;
+    let mut files = Vec::with_capacity(paths.len());
     for path in paths {
+        if let Some(tree) = &mut tree {
+            tree.create_parents(path)?;
+        }
         let source = root
             .file(path)
             .with_context(|| format!("opening declared build output {path}"))?;
-        let size = source.metadata()?.len();
-        let mut source = source.take(size.saturating_add(1));
-        let artifact = if let Some(tree) = &mut tree {
-            let mut file = tree.create(path)?;
-            ensure!(
-                io::copy(&mut source, &mut file)? == size,
-                "build output changed size at {path}"
-            );
-            file.rewind()?;
-            let hash = digest_reader(&mut file)?;
-            tree.normalize_file(&file, 0o644)?;
-            FileDigest { sha256: hash, size }
-        } else {
-            FileDigest {
-                sha256: digest_reader(&mut source)?,
-                size,
-            }
-        };
-        artifacts.insert(path.to_owned(), artifact);
+        files.push((path, source.metadata()?.len()));
     }
+    // Start the largest files first, so that none of them finishes alone.
+    files.sort_by_key(|&(_, size)| Reverse(size));
+    let artifacts = parallel::map(&files, |&(path, size)| {
+        let source = root.file(path)?;
+        let sha256 = match &tree {
+            Some(tree) => {
+                let mut file = tree.create_file(path)?;
+                let (copied, sha256) = copy_and_digest(&source, &mut file, size)?;
+                ensure!(copied == size, "build output changed size at {path}");
+                tree.normalize_file(&file, 0o644)?;
+                sha256
+            }
+            None => digest_reader(source.take(size.saturating_add(1)))?,
+        };
+        Ok((path.to_owned(), FileDigest { sha256, size }))
+    })?
+    .into_iter()
+    .collect();
     if let Some(tree) = tree {
         tree.finish()?;
     }
