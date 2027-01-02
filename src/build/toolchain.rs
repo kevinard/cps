@@ -8,8 +8,8 @@
 //! Payloads are verified when they enter a tree. A later build trusts them if
 //! the inode and change time of every path are still those recorded after the
 //! last update. Programs cannot set a change time, and since Linux 6.13 a write
-//! gets a new one even in the clock tick of that update. Trees are not flushed
-//! to disk, so they are trusted only until the next boot.
+//! gets a new one even in the clock tick of that update. New contents are
+//! flushed to disk before they are recorded, and trusted until the next boot.
 
 use std::{
     collections::BTreeMap,
@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{AtFlags, FlockOperation, flock, statat, utimensat};
+use rustix::fs::{AtFlags, FlockOperation, flock, statat, syncfs, utimensat};
 use serde::{Deserialize, Serialize};
 
 use super::{MOUNTS, ResolvedToolchain, build_times, packaged_payload, sandbox::remove_tree};
@@ -133,7 +133,8 @@ impl Slot {
         let mut free = Vec::new();
         let mut unused = None;
         for number in 0.. {
-            let directory = cache.join(number.to_string());
+            // The name keeps CPS from reusing a directory that it did not create.
+            let directory = cache.join(format!("toolchain-{number}"));
             if !directory.try_exists()? {
                 unused = Some(directory);
                 break;
@@ -228,13 +229,19 @@ impl Slot {
             }
             create_dir(&root)?;
         }
+        // Opened first, to learn of any failed write since.
+        let filesystem = File::open(&root)?;
         let none = Entries::new();
-        update(
+        let wrote = update(
             toolchain,
             &root,
             previous.map_or(&none, |index| &index.entries),
             &wanted,
         )?;
+        // A later build must not trust contents that could not be written back.
+        if wrote {
+            syncfs(&filesystem).context("flushing the toolchain to disk")?;
+        }
         let timed = previous
             .filter(|index| index.epoch == epoch)
             .map_or(&none, |index| &index.entries);
@@ -316,13 +323,14 @@ fn entry(node: &Node) -> Result<Entry> {
     })
 }
 
-/// Change the tree at `root` from `previous` to `wanted`.
+/// Change the tree at `root` from `previous` to `wanted`. Returns whether that
+/// wrote file contents.
 fn update(
     toolchain: &ResolvedToolchain,
     root: &Path,
     previous: &Entries,
     wanted: &Entries,
-) -> Result<()> {
+) -> Result<bool> {
     let (directories, files): (Vec<_>, Vec<_>) = previous
         .iter()
         .filter(|(path, entry)| wanted.get(*path) != Some(entry))
@@ -365,6 +373,7 @@ fn update(
             Entry::Hardlink(..) => {}
         }
     }
+    let wrote = !files.is_empty();
     for source in &toolchain.repositories {
         if let Some(targets) = files.remove(source.pin.name.as_str()) {
             write_payloads(&source.repository, &targets).with_context(|| {
@@ -382,7 +391,7 @@ fn update(
                 .with_context(|| format!("linking toolchain file {path} to {target}"))?;
         }
     }
-    Ok(())
+    Ok(wrote)
 }
 
 fn create_dir(path: &Path) -> Result<()> {
