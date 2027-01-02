@@ -232,14 +232,14 @@ impl Slot {
         // Opened first, to learn of any failed write since.
         let filesystem = File::open(&root)?;
         let none = Entries::new();
-        let wrote = update(
+        let added = update(
             toolchain,
             &root,
             previous.map_or(&none, |index| &index.entries),
             &wanted,
         )?;
         // A later build must not trust contents that could not be written back.
-        if wrote {
+        if added {
             syncfs(&filesystem).context("flushing the toolchain to disk")?;
         }
         let timed = previous
@@ -324,7 +324,7 @@ fn entry(node: &Node) -> Result<Entry> {
 }
 
 /// Change the tree at `root` from `previous` to `wanted`. Returns whether that
-/// wrote file contents.
+/// added anything.
 fn update(
     toolchain: &ResolvedToolchain,
     root: &Path,
@@ -373,7 +373,6 @@ fn update(
             Entry::Hardlink(..) => {}
         }
     }
-    let wrote = !files.is_empty();
     for source in &toolchain.repositories {
         if let Some(targets) = files.remove(source.pin.name.as_str()) {
             write_payloads(&source.repository, &targets).with_context(|| {
@@ -391,7 +390,7 @@ fn update(
                 .with_context(|| format!("linking toolchain file {path} to {target}"))?;
         }
     }
-    Ok(wrote)
+    Ok(added().next().is_some())
 }
 
 fn create_dir(path: &Path) -> Result<()> {
