@@ -1229,10 +1229,22 @@ fn read_publish_policy(
     }))
 }
 
-/// Blobs this process has already checked under a repository, so a batch
-/// that reuses a payload many times reads the stored copy once.
-static VERIFIED_BLOBS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
+/// Payloads and source archives this process has already checked under a
+/// repository, so a publication that uses one many times reads it once.
+static VERIFIED: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
     std::sync::LazyLock::new(Default::default);
+
+fn is_verified(path: &Path) -> bool {
+    VERIFIED
+        .lock()
+        .is_ok_and(|verified| verified.contains(path))
+}
+
+fn mark_verified(path: PathBuf) {
+    if let Ok(mut verified) = VERIFIED.lock() {
+        verified.insert(path);
+    }
+}
 
 const SMALL_BLOB_IN_MEMORY: u64 = 256 * 1024;
 
@@ -1278,10 +1290,7 @@ fn store_blob(
             let rel = format!("blobs/{hash}");
             let path = parent.join(&hash);
             let exists = repo_dir.exists(&rel);
-            let already_verified = exists
-                && VERIFIED_BLOBS
-                    .lock()
-                    .is_ok_and(|verified| verified.contains(&path));
+            let already_verified = exists && is_verified(&path);
             if !already_verified {
                 let intact = if exists {
                     match repo_dir.optional_file(&rel)? {
@@ -1299,9 +1308,7 @@ fn store_blob(
                     temp.write_all(&bytes)?;
                     temp.persist(&path)?;
                 }
-                if let Ok(mut verified) = VERIFIED_BLOBS.lock() {
-                    verified.insert(path);
-                }
+                mark_verified(path);
             }
             return Ok((FileDigest { sha256: hash, size }, is_elf));
         }
@@ -1390,10 +1397,7 @@ fn store_blob(
     let rel = format!("blobs/{hash}");
     let path = parent.join(&hash);
     let exists = repo_dir.exists(&rel);
-    let already_verified = exists
-        && VERIFIED_BLOBS
-            .lock()
-            .is_ok_and(|verified| verified.contains(&path));
+    let already_verified = exists && is_verified(&path);
     if !already_verified {
         let intact = if exists {
             match repo_dir.optional_file(&rel)? {
@@ -1409,9 +1413,7 @@ fn store_blob(
         if !intact {
             temp.persist(&path)?;
         }
-        if let Ok(mut verified) = VERIFIED_BLOBS.lock() {
-            verified.insert(path);
-        }
+        mark_verified(path);
     }
     Ok((FileDigest { sha256: hash, size }, is_elf))
 }

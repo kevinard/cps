@@ -26,7 +26,19 @@ impl StagedTree {
     }
 
     pub(super) fn create(&mut self, path: &str) -> Result<File> {
+        self.create_parents(path)?;
+        self.create_file(path)
+    }
+
+    /// Create the directories above `path`.
+    pub(super) fn create_parents(&mut self, path: &str) -> Result<()> {
         validate_path(path)?;
+        if path
+            .rsplit_once('/')
+            .is_none_or(|(parent, _)| self.directories.contains(parent))
+        {
+            return Ok(());
+        }
         let mut start = 0;
         let mut parent = None;
         for (slash, _) in path.match_indices('/') {
@@ -46,10 +58,20 @@ impl StagedTree {
             self.directories.insert(directory.to_owned());
             start = slash + 1;
         }
-        let parent = parent.as_ref().unwrap_or_else(|| self.root.as_file());
+        Ok(())
+    }
+
+    /// Create a file whose directories [`Self::create_parents`] made, so that
+    /// threads can fill one tree together.
+    pub(super) fn create_file(&self, path: &str) -> Result<File> {
+        validate_path(path)?;
+        let (parent, name) = match path.rsplit_once('/') {
+            Some((parent, name)) => (Some(self.root.dir(parent)?), name),
+            None => (None, path),
+        };
         openat(
-            parent,
-            &path[start..],
+            parent.as_ref().unwrap_or_else(|| self.root.as_file()),
+            name,
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )

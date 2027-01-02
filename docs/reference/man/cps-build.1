@@ -29,6 +29,9 @@
 .B \&\-\-worker\-config <WORKER_CONFIG>
 \&Build worker settings: jobs and the default toolchain environment [default: $CPS_WORKER_CONFIG]
 .TP
+.B \&\-\-toolchain\-cache <TOOLCHAIN_CACHE>
+\&Directory that keeps toolchain trees between builds, which makes builds start and finish faster; only the build user may be able to write to it [default: $CPS_TOOLCHAIN_CACHE, or no cache]
+.TP
 .B \&\-o, \-\-output <OUTPUT>
 \&New directory for the build bundle: recipe, templates, manifests, and proto tree
 .TP

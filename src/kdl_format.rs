@@ -203,6 +203,13 @@ pub(crate) fn document(text: &str) -> Result<KdlDocument> {
     KdlDocument::parse_v2(text).map_err(|error| anyhow::anyhow!("invalid KDL: {error:?}"))
 }
 
+/// Like [`document`], but fast for text in the form that [`canonical::write`]
+/// produces. The result does not keep the formatting, so use it for documents
+/// that are not written back.
+pub(crate) fn read_document(text: &str) -> Result<KdlDocument> {
+    canonical::read(text).map_or_else(|| document(text), Ok)
+}
+
 pub(crate) fn parse_manifest(text: &str) -> Result<Manifest> {
     if let Some(manifest) = canonical::parse_manifest_direct(text) {
         return Ok(manifest);
@@ -218,7 +225,7 @@ pub(crate) fn parse_package(
     mut extra: impl FnMut(&KdlNode) -> Result<bool>,
     default_version: Option<&crate::model::Version>,
 ) -> Result<(Manifest, bool)> {
-    let doc = canonical::read(text).map_or_else(|| document(text), Ok)?;
+    let doc = read_document(text)?;
     schema(&doc, Kind::PackageManifest)?;
     let package = one(&doc, "package")?;
     ensure!(

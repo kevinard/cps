@@ -571,19 +571,34 @@ pub(crate) fn copy_payload(source: &File, node: &Node, destination: &mut File) -
         source.metadata()?.len() == *size,
         "payload length mismatch for {sha256}"
     );
-    if *size >= 256 * 1024 && rustix::fs::ioctl_ficlone(&*destination, source).is_ok() {
-        destination.rewind()?;
-        let (len, actual) =
-            crate::io_util::hash_reader(destination.by_ref().take(size.saturating_add(1)))?;
-        ensure!(len == *size, "payload length mismatch for {sha256}");
-        ensure!(actual == *sha256, "payload digest mismatch for {sha256}");
-        return Ok(());
-    }
-    let (copied, actual) =
-        crate::io_util::copy_and_hash(&mut source.take(size.saturating_add(1)), destination)?;
+    let (copied, actual) = copy_and_digest(source, destination, *size)?;
     ensure!(copied == *size, "payload length mismatch for {sha256}");
     ensure!(actual == *sha256, "payload digest mismatch for {sha256}");
     Ok(())
+}
+
+/// Copy `source` into the empty file `destination` and return the length and
+/// SHA-256 of what it then holds, at most one byte more than `limit`. Large
+/// files share their blocks where the filesystem can; cloning a small file
+/// costs more than copying it.
+pub(crate) fn copy_and_digest(
+    source: &File,
+    destination: &mut File,
+    limit: u64,
+) -> Result<(u64, String)> {
+    let limit = limit.saturating_add(1);
+    if source.metadata()?.len() >= 256 * 1024
+        && rustix::fs::ioctl_ficlone(&*destination, source).is_ok()
+    {
+        destination.rewind()?;
+        return Ok(crate::io_util::hash_reader(
+            destination.by_ref().take(limit),
+        )?);
+    }
+    Ok(crate::io_util::copy_and_hash(
+        &mut source.take(limit),
+        destination,
+    )?)
 }
 
 pub(crate) fn parse_mode(mode: &str) -> Result<u32> {

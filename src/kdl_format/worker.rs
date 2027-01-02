@@ -41,6 +41,7 @@ fn parse(text: &str) -> Result<BuildWorker> {
     let worker = BuildWorker {
         jobs: fields.integer("jobs")?,
         environment,
+        toolchain_cache: None,
     };
     ensure!(
         worker.jobs.is_none_or(|jobs| (1..=1024).contains(&jobs)),

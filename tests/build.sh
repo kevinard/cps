@@ -261,6 +261,13 @@ develop --workspace workspace build.kdl -- /bin/sh -eu -c '
     printf "%s" "$input" > result
 '
 cmp workspace/result <(tr -d '\n' < sources/input)
+# A writable workspace must not expose the toolchains of other builds.
+if develop --workspace workspace --toolchain-cache workspace/toolchains build.kdl -- /bin/true 2> develop-cache.log; then
+    echo 'develop mounted a toolchain cache read-write' >&2
+    exit 1
+fi
+grep -F 'cannot contain the toolchain cache' develop-cache.log
+rmdir workspace/toolchains
 if develop build.kdl -- /bin/sh -c 'exit 37'; then
     echo 'Development command lost its exit status' >&2
     exit 1

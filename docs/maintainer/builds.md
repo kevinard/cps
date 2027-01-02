@@ -255,7 +255,7 @@ publisher "tools" { repository "cache/tools"; trust-root "keys/tools.trust.json"
 
 > **Warning:** `toolchain.kdl` must list the exact set of publishers pinned by the recipe. CPS rejects a `toolchain-config` containing extra publishers the recipe does not pin, so a shared `CPS_TOOLCHAIN_CONFIG` only matches recipes pinning that exact set.
 
-Busy workers can export `CPS_TOOLCHAIN_CONFIG`, `CPS_SOURCE_CACHE`, and `CPS_WORKER_CONFIG` as defaults for `cps build` and `cps develop` (explicit `--repo`/`--trust-root` or `--sources` flags override them, and CPS never auto-loads config files from the current directory). When a toolchain catalog advances, refresh recipes with [`cps recipe repin --toolchain-catalog`](orchestration.md#refresh-recipe-pins).
+Busy workers can export `CPS_TOOLCHAIN_CONFIG`, `CPS_SOURCE_CACHE`, `CPS_WORKER_CONFIG`, and [`CPS_TOOLCHAIN_CACHE`](#sizing-the-build-worker) as defaults for `cps build` and `cps develop` (explicit `--repo`/`--trust-root` or `--sources` flags override them, and CPS never auto-loads config files from the current directory). When a toolchain catalog advances, refresh recipes with [`cps recipe repin --toolchain-catalog`](orchestration.md#refresh-recipe-pins).
 
 > **Warning:** `cps recipe fetch-toolchain` requires `--toolchain-config` explicitly and ignores `CPS_TOOLCHAIN_CONFIG`.
 
@@ -361,6 +361,7 @@ The attestation is an [in-toto statement](https://github.com/in-toto/attestation
 CPS imposes no time, memory, CPU, or disk limits on a build. The host sizes the worker, so the same CPS can build a small library and a web browser:
 
 - **Scratch space:** each run's `/build`, `/tmp`, and `/run` live in a work directory under `$TMPDIR`, next to the staged toolchain and outputs. Point `TMPDIR` at a disk for large builds, or at a tmpfs mounted with `size=` to build in RAM with that cap.
+- **Toolchain cache:** by default each build creates its toolchain under `$TMPDIR` and removes it afterwards, which can take longer than a small build. With `--toolchain-cache DIR` (or `CPS_TOOLCHAIN_CACHE`), CPS keeps a few toolchain trees in `DIR` and changes only the files that differ. Builds see the same read-only toolchain either way, and CPS creates a tree again if anything else changed it, or after a reboot. Concurrent builds use separate trees. Put `DIR` on the filesystem of the toolchain repository so that large files can share their blocks, let only the build user write to it, and delete it at any time when no build is running. `cps develop` refuses a `--workspace` that contains it.
 - **Time and resources:** run CPS under the limits you want, such as a systemd unit with `RuntimeMaxSec=`, `MemoryMax=`, `TasksMax=`, and `CPUQuota=`, or `timeout`. Every build process lives in the sandbox's PID namespace, which dies with CPS, so killing CPS ends the whole build.
 
 `--worker-config worker.kdl` (or `CPS_WORKER_CONFIG`) holds what is not part of a recipe: an explicit job count (default: available CPUs) and a default [build environment](#the-build-environment), which becomes part of the effective recipe:

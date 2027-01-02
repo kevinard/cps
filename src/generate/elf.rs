@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     model::{Action, Dependency, DependencyTarget, FileDigest, Manifest},
+    parallel,
     repo::profiles::{
         elf::{self, Elf, library_capability, needed_capabilities, version_capability},
         runtime::{PathKind, expand_absolute, walk_path},
@@ -94,7 +95,7 @@ pub(crate) fn unconditional(manifest: &Manifest, action: &Action) -> bool {
 pub(crate) fn published_manifest(
     manifest: Manifest,
     artifacts: &BTreeMap<String, FileDigest>,
-    open: impl Fn(&str, &FileDigest) -> Result<File>,
+    open: impl Fn(&str, &FileDigest) -> Result<File> + Sync,
 ) -> Result<Manifest> {
     published_manifest_with_filter(manifest, artifacts, |_| true, open)
 }
@@ -104,8 +105,8 @@ pub(crate) fn published_manifest(
 pub(crate) fn published_manifest_with_filter(
     mut manifest: Manifest,
     artifacts: &BTreeMap<String, FileDigest>,
-    maybe_elf: impl Fn(&str) -> bool,
-    open: impl Fn(&str, &FileDigest) -> Result<File>,
+    maybe_elf: impl Fn(&str) -> bool + Sync,
+    open: impl Fn(&str, &FileDigest) -> Result<File> + Sync,
 ) -> Result<Manifest> {
     payload_declarations(&manifest, artifacts, maybe_elf, open)?.attach(&mut manifest);
     manifest.with_payloads(artifacts)
@@ -114,8 +115,8 @@ pub(crate) fn published_manifest_with_filter(
 fn payload_declarations(
     manifest: &Manifest,
     artifacts: &BTreeMap<String, FileDigest>,
-    maybe_elf: impl Fn(&str) -> bool,
-    open: impl Fn(&str, &FileDigest) -> Result<File>,
+    maybe_elf: impl Fn(&str) -> bool + Sync,
+    open: impl Fn(&str, &FileDigest) -> Result<File> + Sync,
 ) -> Result<Declarations> {
     Payloads::scan(manifest, |path| {
         if !maybe_elf(path) {
@@ -149,13 +150,14 @@ impl<'a> Payloads<'a> {
     /// `None` for a file that is not a loadable ELF object.
     pub(crate) fn scan(
         manifest: &'a Manifest,
-        mut inspect: impl FnMut(&str) -> Result<Option<Elf>>,
+        inspect: impl Fn(&str) -> Result<Option<Elf>> + Sync,
     ) -> Result<Self> {
         let mut payloads = Self {
             actions: BTreeMap::new(),
             dirs: BTreeSet::new(),
             elf: BTreeMap::new(),
         };
+        let mut files = Vec::new();
         for action in &manifest.action {
             if !unconditional(manifest, action) {
                 continue;
@@ -165,13 +167,18 @@ impl<'a> Payloads<'a> {
                 payloads.dirs.insert(&path[..separator]);
             }
             payloads.actions.insert(path, action);
-            if let Action::File { .. } = action
-                && let Some(info) =
-                    inspect(path).with_context(|| format!("inspecting ELF payload {path}"))?
-            {
-                payloads.elf.insert(path, info);
+            if let Action::File { .. } = action {
+                files.push(path);
             }
         }
+        let inspected = parallel::map(&files, |path| {
+            inspect(path).with_context(|| format!("inspecting ELF payload {path}"))
+        })?;
+        payloads.elf = files
+            .into_iter()
+            .zip(inspected)
+            .filter_map(|(path, info)| Some((path, info?)))
+            .collect();
         Ok(payloads)
     }
 
@@ -344,9 +351,9 @@ mod tests {
             "libc.so.6".into(),
             BTreeMap::from([("GLIBC_2.34".into(), 2)]),
         );
-        let mut seen = Vec::new();
+        let seen = std::sync::Mutex::new(BTreeSet::new());
         let payloads = Payloads::scan(&manifest, |path| {
-            seen.push(path.to_owned());
+            seen.lock().unwrap().insert(path.to_owned());
             Ok(match path {
                 "usr/lib/libdemo.so.1.0" => Some(library.clone()),
                 "usr/lib/private/libhidden.so.2" => Some(object(Some("libhidden.so.2"), &[])),
@@ -368,13 +375,16 @@ mod tests {
             })
         })?;
         assert_eq!(
-            seen,
-            [
-                "usr/lib/libdemo.so.1.0",
-                "usr/lib/private/libhidden.so.2",
-                "usr/lib/loader-copy",
-                "usr/bin/demo"
-            ]
+            seen.into_inner().unwrap(),
+            BTreeSet::from(
+                [
+                    "usr/lib/libdemo.so.1.0",
+                    "usr/lib/private/libhidden.so.2",
+                    "usr/lib/loader-copy",
+                    "usr/bin/demo"
+                ]
+                .map(str::to_owned)
+            )
         );
         let declarations = payloads.declarations()?;
         assert_eq!(

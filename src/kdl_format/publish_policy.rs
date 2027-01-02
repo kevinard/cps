@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::{Fields, PublisherConfig, document, one, publisher_config, schema};
+use super::{Fields, PublisherConfig, one, publisher_config, read_document, schema};
 
 pub(crate) struct PublishPolicy {
     pub publisher: String,
@@ -347,7 +347,7 @@ fn profile(node: &KdlNode, publisher: &str, parent: &Path) -> Result<(String, Pr
 }
 
 pub(crate) fn parse(text: &str, parent: &Path) -> Result<PublishPolicy> {
-    let doc = document(text)?;
+    let doc = read_document(text)?;
     schema(&doc, super::Kind::PublishPolicy)?;
     ensure!(
         doc.nodes().len() == 2,
